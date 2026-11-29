@@ -10,14 +10,15 @@ use gpui::{
     AbsoluteLength, AnyElement, App, AvailableSpace, Bounds, DefiniteLength, Element, ElementId,
     GlobalElementId, Hsla, ImageSource, InspectorElementId, InteractiveElement as _, IntoElement,
     LayoutId, LineFragment as WrapLineFragment, ObjectFit, Pixels, Refineable as _, ShapedLine,
-    SharedString, Size, StatefulInteractiveElement as _, Styled, StyledImage as _, TextRun,
-    TextStyle, WhiteSpace, Window, img, point, prelude::FluentBuilder as _, px, relative, size,
+    SharedString, Size, StyleRefinement, Styled, StyledImage as _, TextRun, TextStyle, WhiteSpace,
+    Window, img, point, prelude::FluentBuilder as _, px, relative, size,
 };
 
-use crate::text::text_view::{LinkClickHandlerFn, handle_link_click};
+use super::state::ParagraphRows;
+use crate::text::text_view::{LinkClickHandlerFn, linked_image};
 
 use super::{
-    inline::{Inline, InlineHighlight, InlineState, text_runs, text_size_ranges},
+    inline::{Inline, InlineHighlight, InlineState, code_insets, text_runs, text_size_ranges},
     inline_object::{InlineObject, MeasuredInlineObject},
     node::LinkMark,
     range_highlight::RevealAt,
@@ -31,6 +32,9 @@ pub(super) struct InlineFlow {
     items: Vec<InlineFlowItem>,
     link_click_handler: Option<Arc<LinkClickHandlerFn>>,
 }
+
+/// Bytes an image or custom inline node occupies in an editor leaf (one
+/// U+FFFC).
 
 pub(super) type InlineRenderer = dyn Fn(&super::InlineRenderContext, &mut Window, &mut App) -> Option<super::InlineElement>
     + Send
@@ -51,9 +55,10 @@ pub(super) enum InlineFlowItem {
         text: SharedString,
         links: Vec<(Range<usize>, LinkMark)>,
         highlights: Vec<(Range<usize>, InlineHighlight)>,
-
+        /// Range highlight backgrounds, in this item's byte space. They are
+        /// only painted, so unlike `highlights` they take no part in layout.
         backgrounds: Vec<(Range<usize>, Hsla)>,
-
+        /// The start of a pending reveal, when it is in this item.
         reveal: Option<RevealAt>,
     },
     Image {
@@ -68,20 +73,40 @@ pub(super) enum InlineFlowItem {
 pub(crate) struct InlineFlowLayoutState {
     typography: InlineFlowTypography,
     frame_state: Rc<RefCell<InlineFlowFrameState>>,
-
+    /// The layout this element's last measurement returned, which is the
+    /// one to paint. Per element, not per state: two flows under the same
+    /// id (the same document shown twice) share the state's layouts but
+    /// paint their own.
     current: Rc<RefCell<Option<Rc<InlineFlowLayout>>>>,
 }
 
+/// What a flow keeps from one frame to the next, as GPUI element state under
+/// the flow's id.
 #[derive(Default)]
 struct InlineFlowFrameState {
+    /// One state per text fragment, by text-fragment index. A fragment's `Inline`
+    /// retains its shaped text under its state (see `RetainedLayout`), so
+    /// the state has to be the same one next frame for the text to be
+    /// found; a fresh state per frame shaped every fragment again and left
+    /// an entry in the table that nobody would take.
     fragment_states: Vec<Arc<Mutex<InlineState>>>,
-
+    /// What `layouts` were laid out from. A frame whose items or typography
+    /// differ starts over.
     key: Option<FlowLayoutKey>,
-
+    /// The layouts of `key`, one per wrap width the flow was measured at,
+    /// least recently used first. A frame that changes nothing finds every
+    /// width here and wraps and shapes nothing; a resize replaces the
+    /// widths it changes, not the ones still measured.
     layouts: Vec<Rc<InlineFlowLayout>>,
 }
 
-const LAYOUTS_PER_FLOW: usize = 3;
+/// How many wrap widths a flow keeps a layout for. In one frame taffy
+/// measures a flow at up to four: unconstrained, at its max-content width,
+/// at its container's width and, in a box that shrinks to its text, at the
+/// width it shrinks to. The same document shown twice shares the first two
+/// and adds two of its own. A frame that measures more widths than are kept
+/// evicts each one before it is measured again, and finds none.
+const LAYOUTS_PER_FLOW: usize = 6;
 
 impl InlineFlowFrameState {
     fn fragment_state(&mut self, fragment_ix: usize) -> Arc<Mutex<InlineState>> {
@@ -92,6 +117,7 @@ impl InlineFlowFrameState {
         self.fragment_states[fragment_ix].clone()
     }
 
+    /// Makes `key` the current one, dropping the layouts of another key.
     fn set_key(&mut self, key: FlowLayoutKey) {
         if !self
             .key
@@ -103,13 +129,20 @@ impl InlineFlowFrameState {
         self.key = Some(key);
     }
 
-    fn layout_at(&self, wrap_width: Option<Pixels>) -> Option<Rc<InlineFlowLayout>> {
-        self.layouts
+    /// The layout at `wrap_width`, if the key was laid out there already,
+    /// which becomes the most recently used.
+    fn layout_at(&mut self, wrap_width: Option<Pixels>) -> Option<Rc<InlineFlowLayout>> {
+        let ix = self
+            .layouts
             .iter()
-            .find(|layout| layout.wrap_width == wrap_width)
-            .cloned()
+            .position(|layout| layout.wrap_width == wrap_width)?;
+        self.layouts[ix..].rotate_left(1);
+        self.layouts.last().cloned()
     }
 
+    /// Keeps `layout` as the most recently used, in place of the least
+    /// recently used when the flow has been measured at more widths than it
+    /// keeps.
     fn push_layout(&mut self, layout: Rc<InlineFlowLayout>) {
         if self.layouts.len() >= LAYOUTS_PER_FLOW {
             self.layouts.remove(0);
@@ -118,6 +151,7 @@ impl InlineFlowFrameState {
     }
 }
 
+/// Everything but the wrap width that a flow's layout depends on.
 struct FlowLayoutKey {
     items: Vec<MeasureItem>,
     image_sizes: Vec<Option<Size<Pixels>>>,
@@ -137,6 +171,8 @@ impl FlowLayoutKey {
     }
 }
 
+/// Resolved before `request_measured_layout`, while the parent's text-style
+/// and rem stacks are still active.
 #[derive(Clone, PartialEq)]
 struct InlineFlowTypography {
     text_style: TextStyle,
@@ -147,6 +183,7 @@ struct InlineFlowTypography {
 #[derive(Default)]
 struct InlineFlowLayout {
     fragments: Vec<PositionedFragment>,
+    empty_lines: Vec<(usize, Bounds<Pixels>)>,
     size: Size<Pixels>,
     wrap_width: Option<Pixels>,
 }
@@ -168,14 +205,49 @@ enum PositionedFragment {
         links: Vec<(Range<usize>, LinkMark)>,
         highlights: Vec<(Range<usize>, InlineHighlight)>,
         selection_bounds: Bounds<Pixels>,
-
-        code_background: Option<(Bounds<Pixels>, Hsla)>,
+        /// The rounded box behind a code span, relative to the flow.
+        code_background: Option<CodeBox>,
     },
     Image {
         item_ix: usize,
         origin: gpui::Point<Pixels>,
         size: Size<Pixels>,
     },
+}
+
+/// The union of the flow's rows, in window coordinates, spanning the flow's
+/// width, with the heights of its first and last rows.
+fn paragraph_rows(fragments: &[PositionedFragment], bounds: Bounds<Pixels>) -> ParagraphRows {
+    let rows = fragments.iter().filter_map(|fragment| match fragment {
+        PositionedFragment::Object {
+            selection_bounds, ..
+        }
+        | PositionedFragment::Text {
+            selection_bounds, ..
+        } => Some(*selection_bounds),
+        PositionedFragment::Image { .. } => None,
+    });
+    let mut first: Option<Bounds<Pixels>> = None;
+    let mut last: Option<Bounds<Pixels>> = None;
+    for row in rows {
+        if first.is_none_or(|first| row.top() < first.top()) {
+            first = Some(row);
+        }
+        if last.is_none_or(|last| row.bottom() > last.bottom()) {
+            last = Some(row);
+        }
+    }
+    let (Some(first), Some(last)) = (first, last) else {
+        return ParagraphRows::single(bounds);
+    };
+    ParagraphRows {
+        bounds: Bounds::from_corners(
+            point(bounds.left(), bounds.top() + first.top()),
+            point(bounds.right(), bounds.top() + last.bottom()),
+        ),
+        first_row_height: first.size.height,
+        last_row_height: last.size.height,
+    }
 }
 
 enum MeasureItem {
@@ -212,10 +284,33 @@ enum LineFragmentKind {
         text: SharedString,
         links: Vec<(Range<usize>, LinkMark)>,
         highlights: Vec<(Range<usize>, InlineHighlight)>,
-
-        code_background: Option<(Bounds<Pixels>, Hsla)>,
+        /// The code span's box, relative to the fragment.
+        code_background: Option<CodeBox>,
     },
     Image,
+}
+
+/// The rounded box behind an inline code span, with its optional ring.
+#[derive(Clone, Debug)]
+struct CodeBox {
+    bounds: Bounds<Pixels>,
+    style: Arc<StyleRefinement>,
+}
+
+impl CodeBox {
+    fn offset(self, by: gpui::Point<Pixels>) -> Self {
+        Self {
+            bounds: Bounds::new(by + self.bounds.origin, self.bounds.size),
+            ..self
+        }
+    }
+}
+
+/// Atom decorations are overlays so they remain visible over opaque content.
+pub(super) struct FlowPaintItem {
+    element: AnyElement,
+    background: Option<CodeBox>,
+    overlays: Vec<(Bounds<Pixels>, Hsla)>,
 }
 
 impl InlineFlow {
@@ -246,31 +341,7 @@ impl InlineFlow {
             .w(size.width)
             .h(size.height)
             .when_some(link.clone(), |this, link| {
-                let aux_link = link.clone();
-                let aux_link_click_handler = link_click_handler.clone();
-                this.cursor_pointer()
-                    .on_click(move |event, window, cx| {
-                        crate::TextSelection::end(window, cx);
-                        cx.stop_propagation();
-                        handle_link_click(
-                            &link_click_handler,
-                            link.url.clone(),
-                            event.clone(),
-                            window,
-                            cx,
-                        );
-                    })
-                    .on_aux_click(move |event, window, cx| {
-                        crate::TextSelection::end(window, cx);
-                        cx.stop_propagation();
-                        handle_link_click(
-                            &aux_link_click_handler,
-                            aux_link.url.clone(),
-                            event.clone(),
-                            window,
-                            cx,
-                        );
-                    })
+                linked_image(this, link.url, link_click_handler)
             })
             .into_any_element()
     }
@@ -286,7 +357,7 @@ impl IntoElement for InlineFlow {
 
 impl Element for InlineFlow {
     type RequestLayoutState = InlineFlowLayoutState;
-    type PrepaintState = Vec<(AnyElement, Option<(Bounds<Pixels>, gpui::Hsla)>)>;
+    type PrepaintState = Vec<FlowPaintItem>;
 
     fn id(&self) -> Option<ElementId> {
         Some(self.id.clone())
@@ -440,6 +511,9 @@ impl Element for InlineFlow {
             .reduce(|found, next| if found.1 { found } else { next })
             .map(|(ix, _)| ix);
 
+        // A triple click anywhere in the flow selects the whole paragraph,
+        // every row of it, as it does in a paragraph of plain text.
+        let paragraph_rows = paragraph_rows(&layout.fragments, bounds);
         let mut text_fragment_count = 0;
         for (fragment_ix, fragment) in layout.fragments.iter().enumerate() {
             match fragment {
@@ -471,10 +545,7 @@ impl Element for InlineFlow {
                             bounds.origin + selection_bounds.origin,
                             selection_bounds.size,
                         ),
-                        Bounds::new(
-                            point(bounds.left(), bounds.top() + selection_bounds.top()),
-                            size(bounds.size.width, selection_bounds.size.height),
-                        ),
+                        paragraph_rows,
                     )
                     .link(link.clone(), self.link_click_handler.clone())
                     .into_any_element();
@@ -487,7 +558,11 @@ impl Element for InlineFlow {
                         window,
                         cx,
                     );
-                    elements.push((element, None));
+                    elements.push(FlowPaintItem {
+                        element,
+                        background: None,
+ overlays: Vec::new(),
+                    });
                 }
                 PositionedFragment::Text {
                     item_ix,
@@ -517,26 +592,19 @@ impl Element for InlineFlow {
                         state.set_text(text.clone());
                     }
 
-                    let is_code = highlights.iter().any(|(_, h)| h.font_size_scale.is_some());
-                    let padding = if is_code {
-                        px(INLINE_CODE_PADDING)
-                    } else {
-                        Pixels::ZERO
-                    };
-                    let background = code_background.map(|(background, color)| {
-                        (
-                            Bounds::new(bounds.origin + background.origin, background.size),
-                            color,
-                        )
-                    });
+                    let insets = code_insets(highlights, font_size, window.rem_size());
+                    let background = code_background
+                        .as_ref()
+                        .map(|code| code.clone().offset(bounds.origin));
                     // The fragment's typography: the flow's style at the
                     // fragment's size, on one line. Fragments are already
                     // wrapped, so this leaf must not wrap independently.
                     let mut fragment_style = text_style.clone();
                     fragment_style.font_size = font_size.into();
-                    fragment_style.line_height = fragment_size.height.into();
+                    fragment_style.line_height =
+                        (fragment_size.height - insets.top - insets.bottom).into();
                     fragment_style.white_space = WhiteSpace::Nowrap;
-                    let mut element = Inline::new(
+                    let element = Inline::new(
                         state,
                         links.clone(),
                         highlights.clone(),
@@ -555,13 +623,15 @@ impl Element for InlineFlow {
                             .filter(|_| reveal_fragment == Some(fragment_ix))
                             .map(|reveal| reveal.clamp(source_range.start, source_range.end)),
                     )
-                    .text_style(fragment_style.clone())
-                    .selection_bounds(Bounds::new(
-                        point(bounds.left(), bounds.top() + selection_bounds.top()),
-                        size(bounds.size.width, selection_bounds.size.height),
-                    ))
-                    .paint_origin(bounds.origin + origin + point(padding, Pixels::ZERO))
-                    .into_any_element();
+                    .text_style(fragment_style.clone());
+                    let mut element = element
+                        .selection_bounds(Bounds::new(
+                            point(bounds.left(), bounds.top() + selection_bounds.top()),
+                            size(bounds.size.width, selection_bounds.size.height),
+                        ))
+                        .paragraph_rows(paragraph_rows)
+                        .paint_origin(bounds.origin + origin + point(insets.left, insets.top))
+                        .into_any_element();
                     // The `Inline` is its own layout root, with no box around
                     // it: its text measures with the window's text style, so
                     // the fragment's style is pushed for the layout.
@@ -570,12 +640,14 @@ impl Element for InlineFlow {
                             Some(fragment_style.subtract(&Default::default())),
                             |window| {
                                 element.prepaint_as_root(
-                                    bounds.origin + origin + point(padding, Pixels::ZERO),
+                                    bounds.origin + origin + point(insets.left, insets.top),
                                     size(
                                         AvailableSpace::Definite(
-                                            fragment_size.width - padding * 2.,
+                                            fragment_size.width - insets.left - insets.right,
                                         ),
-                                        AvailableSpace::Definite(fragment_size.height),
+                                        AvailableSpace::Definite(
+                                            fragment_size.height - insets.top - insets.bottom,
+                                        ),
                                     ),
                                     window,
                                     cx,
@@ -583,7 +655,11 @@ impl Element for InlineFlow {
                             },
                         );
                     });
-                    elements.push((element, background));
+                    elements.push(FlowPaintItem {
+                        element,
+                        background,
+                        overlays: Vec::new(),
+                    });
                 }
                 PositionedFragment::Image {
                     item_ix,
@@ -617,7 +693,11 @@ impl Element for InlineFlow {
                         window,
                         cx,
                     );
-                    elements.push((element, None));
+                    elements.push(FlowPaintItem {
+                        element,
+                        background: None,
+ overlays: Vec::new(),
+                    });
                 }
             }
         }
@@ -652,11 +732,27 @@ impl Element for InlineFlow {
             }
         }
         let radius = crate::Theme::global(cx).tokens.radius.sm;
-        for (element, background) in prepaint {
-            if let Some((bounds, color)) = background {
-                window.paint_quad(gpui::fill(*bounds, *color).corner_radii(radius));
+        for FlowPaintItem {
+            element,
+            background,
+            overlays,
+        } in prepaint
+        {
+            if let Some(code) = background {
+                let mut style = gpui::Style::default();
+                style.corner_radii = gpui::Corners {
+                    top_left: radius.into(),
+                    top_right: radius.into(),
+                    bottom_left: radius.into(),
+                    bottom_right: radius.into(),
+                };
+                style.refine(&code.style);
+                style.paint(code.bounds, window, cx, |_, _| {});
             }
             element.paint(window, cx);
+            for (bounds, color) in overlays {
+                window.paint_quad(gpui::fill(*bounds, *color));
+            }
         }
     }
 }
@@ -709,6 +805,8 @@ impl MeasureItem {
         }
     }
 
+    /// Whether `other` lays out the same as this item. An object is
+    /// rendered anew every frame, so a flow with one is never reused.
     fn same_layout_input(&self, other: &Self) -> bool {
         match (self, other) {
             (
@@ -736,6 +834,7 @@ impl MeasureItem {
     }
 }
 
+/// Intrinsic width for table sizing, using the same objects and wrapping inputs as painting.
 pub(super) fn intrinsic_width(
     items: &[InlineFlowItem],
     window: &mut Window,
@@ -829,10 +928,9 @@ fn layout_flow(
     )
 }
 
-#[cfg(test)]
-thread_local! {
-
-    pub(super) static FLOW_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+/// Counts `units` of line work for the tests (`LINE_WORK`).
+fn count_line_work(units: usize) {
+    let _ = units;
 }
 
 fn layout_measured_flow(
@@ -844,12 +942,11 @@ fn layout_measured_flow(
     window: &mut Window,
     _cx: &mut App,
 ) -> InlineFlowLayout {
-    #[cfg(test)]
-    FLOW_LAYOUTS.with(|layouts| layouts.set(layouts.get() + 1));
     let rem_size = window.rem_size();
     let line_height = plain_line_height(text_style, rem_size, window);
-    let total_len = items.iter().map(MeasureItem::len).sum::<usize>();
-    if total_len == 0 {
+    let font_size = text_style.font_size.to_pixels(rem_size);
+    let flow = FlowItems::new(items, font_size, rem_size);
+    if flow.len() == 0 {
         return InlineFlowLayout::default();
     }
 
@@ -857,75 +954,90 @@ fn layout_measured_flow(
         .iter()
         .map(|object| object.clone().map(|object| object.fit_text(wrap_width)))
         .collect::<Vec<_>>();
-    let line_ranges = line_ranges(items, image_sizes, &objects, text_style, wrap_width, window);
-    let font_size = text_style.font_size.to_pixels(rem_size);
+    // An image wider than the wrap is narrowed to it, in its ratio, the way
+    // the image-alone path narrows with `max_w(relative(1.))`; text objects
+    // already fit above. The measured sizes stay cached: this makes a
+    // per-layout copy, as `fit_text` does for objects.
+    let image_sizes = image_sizes
+        .iter()
+        .map(|image_size| {
+            image_size.map(|mut size| {
+                if let Some(wrap_width) = wrap_width
+                    && size.width > wrap_width
+                {
+                    size.height *= wrap_width / size.width;
+                    size.width = wrap_width;
+                }
+                size
+            })
+        })
+        .collect::<Vec<_>>();
+    let line_ranges = line_ranges(
+        &flow,
+        &image_sizes,
+        &objects,
+        text_style,
+        wrap_width,
+        window,
+    );
     let mut fragments = Vec::new();
+    let mut empty_lines = Vec::new();
     let mut max_width = Pixels::ZERO;
     let mut y = Pixels::ZERO;
+
+    // `LineLayout` is the metric source used by the text paint path. Its
+    // descent is normalized positive by native backends, whereas
+    // `FontMetrics::descent` remains signed. Start with the same shaped
+    // body metrics used below for every text fragment rather than mixing
+    // those two conventions through `TextSystem::baseline_offset`.
+    let body_runs = text_runs(1, text_style, &[]);
+    let body_line = shape_line(" ".into(), font_size, &body_runs, window);
+    let body_baseline = centered_baseline(&body_line, line_height);
+    // Like a plain text line, the body line box is the line height even
+    // when the font's glyphs are taller; runs may overflow it as far as
+    // body glyphs do.
+    let body_overflow_above = (body_line.ascent - body_baseline).max(Pixels::ZERO);
+    let body_overflow_below = (body_line.descent - (line_height - body_baseline)).max(Pixels::ZERO);
 
     for line_range in line_ranges {
         let mut line_fragments = Vec::new();
         let mut line_width = Pixels::ZERO;
-        // `LineLayout` is the metric source used by the text paint path. Its
-        // descent is normalized positive by native backends, whereas
-        // `FontMetrics::descent` remains signed. Start with the same shaped
-        // body metrics used below for every text fragment rather than mixing
-        // those two conventions through `TextSystem::baseline_offset`.
-        let body_runs = text_runs(1, text_style, &[]);
-        let body_line = shape_line(" ".into(), font_size, &body_runs, window);
-        let body_baseline = centered_baseline(&body_line, line_height);
-        // Like a plain text line, the body line box is the line height even
-        // when the font's glyphs are taller; runs may overflow it as far as
-        // body glyphs do.
-        let body_overflow_above = (body_line.ascent - body_baseline).max(Pixels::ZERO);
-        let body_overflow_below =
-            (body_line.descent - (line_height - body_baseline)).max(Pixels::ZERO);
         let mut line_ascent = body_baseline;
         let mut line_descent = line_height - body_baseline;
-        let mut item_start = 0;
 
-        for (item_ix, item) in items.iter().enumerate() {
-            let item_end = item_start + item.len();
-            if item_end <= line_range.start {
-                item_start = item_end;
-                continue;
-            }
-            if item_start >= line_range.end {
-                break;
-            }
-
+        for (item_ix, item, item_range) in flow.over(&line_range) {
+            let (item_start, item_end) = (item_range.start, item_range.end);
             match item {
-                MeasureItem::Text {
-                    text,
-                    links,
-                    highlights,
-                } => {
+                MeasureItem::Text { text, .. } => {
+                    let ranges = flow.text_ranges(item_ix);
                     let local_start = line_range.start.max(item_start) - item_start;
                     let local_end = line_range.end.min(item_end) - item_start;
-                    for (segment, scale) in text_size_ranges(text.len(), highlights) {
+                    for (segment, scale) in ranges.sizes().overlapping(local_start..local_end) {
                         let start = local_start.max(segment.start);
                         let end = local_end.min(segment.end);
                         if start >= end {
                             continue;
                         }
                         let subtext = SharedString::from(text[start..end].to_string());
-                        let mut highlights =
-                            slice_ranges(highlights, start, end, |range, style| {
-                                (range, style.clone())
-                            });
-                        let links =
-                            slice_ranges(links, start, end, |range, link| (range, link.clone()));
+                        let mut highlights = slice_ranges(
+                            ranges.highlights.overlapping(start..end),
+                            start,
+                            end,
+                            |range, style| (range, style.clone()),
+                        );
+                        let links = slice_ranges(
+                            ranges.links.overlapping(start..end),
+                            start,
+                            end,
+                            |range, link| (range, link.clone()),
+                        );
                         let runs = text_runs(subtext.len(), text_style, &highlights);
-                        let segment_font_size = font_size * scale;
+                        let segment_font_size = font_size * *scale;
                         let shaped_line =
                             shape_line(subtext.clone(), segment_font_size, &runs, window);
                         let is_code = highlights.iter().any(|(_, h)| h.font_size_scale.is_some());
-                        let padding = if is_code {
-                            px(INLINE_CODE_PADDING * 2.)
-                        } else {
-                            Pixels::ZERO
-                        };
-                        let width = shaped_line.width() + padding;
+                        let insets = code_insets(&highlights, segment_font_size, window.rem_size());
+                        let width = shaped_line.width() + insets.left + insets.right;
                         // Measure the run by its glyph box. The body strut already
                         // carries the line's leading, so a run only has to fit its
                         // glyphs: leading of its own would make a smaller or
@@ -933,8 +1045,11 @@ fn layout_measured_flow(
                         // its line taller than a plain one. Positioning grows the
                         // box back to the line. The compact code background is
                         // painted independently.
-                        let glyph_size = size(width, shaped_line.ascent + shaped_line.descent);
-                        let baseline = shaped_line.ascent;
+                        let glyph_size = size(
+                            width,
+                            shaped_line.ascent + shaped_line.descent + insets.top + insets.bottom,
+                        );
+                        let baseline = shaped_line.ascent + insets.top;
                         let code_background = is_code
                             .then(|| {
                                 code_background(
@@ -951,7 +1066,14 @@ fn layout_measured_flow(
                         line_ascent = line_ascent.max(baseline - body_overflow_above);
                         line_descent =
                             line_descent.max(glyph_size.height - baseline - body_overflow_below);
-                        line_width += width;
+                        let trailing = subtext.len() - subtext.trim_end_matches(' ').len();
+                        line_width += if trailing > 0 && item_start + end == line_range.end {
+                            shaped_line.x_for_index(subtext.len() - trailing)
+                                + insets.left
+                                + insets.right
+                        } else {
+                            width
+                        };
                         line_fragments.push(LineFragmentLayout {
                             item_ix,
                             kind: LineFragmentKind::Text {
@@ -1001,10 +1123,17 @@ fn layout_measured_flow(
                     }
                 }
             }
-
-            item_start = item_end;
         }
 
+        if line_range.is_empty() {
+            empty_lines.push((
+                line_range.start,
+                Bounds::new(
+                    point(Pixels::ZERO, y),
+                    size(Pixels::ZERO, line_ascent + line_descent),
+                ),
+            ));
+        }
         let mut x = Pixels::ZERO;
         for mut fragment in line_fragments {
             // Give a text run's glyph box equal leading on both sides, as
@@ -1048,15 +1177,8 @@ fn layout_measured_flow(
                     text,
                     links,
                     highlights,
-                    code_background: code_background.map(|(background, color)| {
-                        (
-                            Bounds::new(
-                                origin + point(Pixels::ZERO, leading) + background.origin,
-                                background.size,
-                            ),
-                            color,
-                        )
-                    }),
+                    code_background: code_background
+                        .map(|code| code.offset(origin + point(Pixels::ZERO, leading))),
                 },
                 LineFragmentKind::Image => PositionedFragment::Image {
                     item_ix: fragment.item_ix,
@@ -1074,11 +1196,17 @@ fn layout_measured_flow(
 
     InlineFlowLayout {
         fragments,
+        empty_lines,
         size: size(max_width, y),
         wrap_width,
     }
 }
 
+/// The rounded box behind a code span, relative to the fragment: centered on
+/// the capital-height body of the text, with the descender room shared
+/// between both sides instead of added only below. Takes the background
+/// color out of `highlights`, so the text does not paint it a second time
+/// at the full line height.
 fn code_background(
     shaped_line: &ShapedLine,
     runs: &[TextRun],
@@ -1087,7 +1215,7 @@ fn code_background(
     fragment_size: Size<Pixels>,
     baseline: Pixels,
     window: &Window,
-) -> Option<(Bounds<Pixels>, Hsla)> {
+) -> Option<CodeBox> {
     let cap_height = runs
         .iter()
         .map(|run| {
@@ -1099,34 +1227,210 @@ fn code_background(
     let color = highlights
         .iter()
         .find_map(|(_, h)| h.style.background_color);
+    let mut style = highlights
+        .iter()
+        .find_map(|(_, h)| h.code_style.clone())
+        .unwrap_or_default();
+    if style.background.is_none() {
+        style.background = color.map(Into::into);
+    }
     for (_, highlight) in highlights.iter_mut() {
         highlight.style.background_color = None;
     }
-    color.map(|color| {
-        (
-            Bounds::new(
-                point(Pixels::ZERO, baseline - cap_height - vertical_padding),
-                size(fragment_size.width, cap_height + vertical_padding * 2.),
-            ),
-            color,
-        )
+    let insets = code_insets(highlights, font_size, window.rem_size());
+    let top = if style.padding.top.is_some() {
+        shaped_line.ascent - cap_height + insets.top
+    } else {
+        vertical_padding
+            + style
+                .border_widths
+                .top
+                .map(|width| width.to_pixels(window.rem_size()))
+                .unwrap_or_default()
+    };
+    let bottom = if style.padding.bottom.is_some() {
+        shaped_line.descent + insets.bottom
+    } else {
+        vertical_padding
+            + style
+                .border_widths
+                .bottom
+                .map(|width| width.to_pixels(window.rem_size()))
+                .unwrap_or_default()
+    };
+    Some(CodeBox {
+        bounds: Bounds::new(
+            point(Pixels::ZERO, baseline - cap_height - top),
+            size(fragment_size.width, cap_height + top + bottom),
+        ),
+        style: Arc::new(style),
     })
 }
 
+/// A flow's items with what laying their lines out looks up, worked out once
+/// per layout: where each item starts, and each text item's ranges. A line
+/// finds what is on it by binary search, so it costs what it holds rather
+/// than what follows it in the paragraph.
+struct FlowItems<'a> {
+    items: &'a [MeasureItem],
+    /// Where each item starts in the flow, then where the last one ends.
+    starts: Vec<usize>,
+    /// Each text item's ranges, `None` for an object or an image.
+    text_ranges: Vec<Option<TextRanges<'a>>>,
+}
+
+impl<'a> FlowItems<'a> {
+    fn new(items: &'a [MeasureItem], font_size: Pixels, rem_size: Pixels) -> Self {
+        let starts = std::iter::once(0)
+            .chain(items.iter().scan(0, |end, item| {
+                *end += item.len();
+                Some(*end)
+            }))
+            .collect();
+        let text_ranges = items
+            .iter()
+            .map(|item| match item {
+                MeasureItem::Text {
+                    text,
+                    links,
+                    highlights,
+                } => Some(TextRanges::new(
+                    text, highlights, links, font_size, rem_size,
+                )),
+                MeasureItem::Object { .. } | MeasureItem::Image { .. } => None,
+            })
+            .collect();
+        Self {
+            items,
+            starts,
+            text_ranges,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.starts[self.items.len()]
+    }
+
+    fn text_ranges(&self, ix: usize) -> &TextRanges<'a> {
+        self.text_ranges[ix]
+            .as_ref()
+            .expect("only a text item has text ranges")
+    }
+
+    /// The items `range` overlaps, in order, each with its index and its
+    /// range in the flow.
+    fn over(
+        &self,
+        range: &Range<usize>,
+    ) -> impl Iterator<Item = (usize, &'a MeasureItem, Range<usize>)> {
+        let items = self.items;
+        let first = self.starts[1..].partition_point(|end| *end <= range.start);
+        let end = range.end;
+        (first..items.len())
+            .map(move |ix| (ix, &items[ix], self.starts[ix]..self.starts[ix + 1]))
+            .take_while(move |(_, _, item)| item.start < end)
+            .inspect(|_| count_line_work(1))
+    }
+}
+
+/// A text item's highlights, links and runs of one font size.
+struct TextRanges<'a> {
+    highlights: Ranges<'a, InlineHighlight>,
+    links: Ranges<'a, LinkMark>,
+    /// The runs of one font size (`text_size_ranges`), each shaped on its own.
+    sizes: Vec<(Range<usize>, f32)>,
+    sizes_sorted: bool,
+}
+
+impl<'a> TextRanges<'a> {
+    fn new(
+        text: &str,
+        highlights: &'a [(Range<usize>, InlineHighlight)],
+        links: &'a [(Range<usize>, LinkMark)],
+        font_size: Pixels,
+        rem_size: Pixels,
+    ) -> Self {
+        let sizes = text_size_ranges(text.len(), highlights, font_size, rem_size);
+        Self {
+            highlights: Ranges::new(highlights),
+            links: Ranges::new(links),
+            sizes_sorted: are_sorted(&sizes, |(range, _)| range),
+            sizes,
+        }
+    }
+
+    fn sizes(&self) -> Ranges<'_, f32> {
+        Ranges {
+            ranges: &self.sizes,
+            sorted: self.sizes_sorted,
+        }
+    }
+}
+
+/// Ranges over a text, with whether they are sorted. Highlights and links
+/// are built in order without overlapping, so the ones over a line are found
+/// by binary search; ranges that are not are all looked at.
+struct Ranges<'a, T> {
+    ranges: &'a [(Range<usize>, T)],
+    sorted: bool,
+}
+
+impl<'a, T> Ranges<'a, T> {
+    fn new(ranges: &'a [(Range<usize>, T)]) -> Self {
+        Self {
+            ranges,
+            sorted: are_sorted(ranges, |(range, _)| range),
+        }
+    }
+
+    /// The ranges `range` can overlap, in order.
+    fn overlapping(&self, range: Range<usize>) -> &'a [(Range<usize>, T)] {
+        let ranges = overlapping(self.ranges, self.sorted, &range, |(range, _)| range);
+        count_line_work(ranges.len());
+        ranges
+    }
+}
+
+/// Whether `entries` are in order without overlapping, so that the ones a
+/// range overlaps can be found by binary search.
+fn are_sorted<T>(entries: &[T], range: impl Fn(&T) -> &Range<usize>) -> bool {
+    entries
+        .iter()
+        .all(|entry| range(entry).start <= range(entry).end)
+        && entries
+            .windows(2)
+            .all(|pair| range(&pair[0]).end <= range(&pair[1]).start)
+}
+
+/// The entries of `entries` that `range` can overlap: when they are sorted,
+/// the run between those that end before it and those that start after it;
+/// otherwise all of them.
+fn overlapping<'a, T>(
+    entries: &'a [T],
+    sorted: bool,
+    range: &Range<usize>,
+    range_of: impl Fn(&T) -> &Range<usize>,
+) -> &'a [T] {
+    if !sorted {
+        return entries;
+    }
+    let first = entries.partition_point(|entry| range_of(entry).end <= range.start);
+    let len = entries[first..].partition_point(|entry| range_of(entry).start < range.end);
+    &entries[first..first + len]
+}
+
 fn line_ranges(
-    items: &[MeasureItem],
+    flow: &FlowItems,
     image_sizes: &[Option<Size<Pixels>>],
     objects: &[Option<MeasuredInlineObject>],
     text_style: &TextStyle,
     wrap_width: Option<Pixels>,
     window: &mut Window,
 ) -> Vec<Range<usize>> {
-    let total_len = items.iter().map(MeasureItem::len).sum::<usize>();
     let mut hard_lines = Vec::new();
     let mut line_start = 0;
-    let mut item_start = 0;
 
-    for item in items {
+    for (item, item_start) in flow.items.iter().zip(&flow.starts) {
         if let MeasureItem::Text { text, .. } = item {
             for (newline, _) in text.match_indices('\n') {
                 let newline = item_start + newline;
@@ -1134,9 +1438,8 @@ fn line_ranges(
                 line_start = newline + 1;
             }
         }
-        item_start += item.len();
     }
-    hard_lines.push(line_start..total_len);
+    hard_lines.push(line_start..flow.len());
 
     let Some(wrap_width) = wrap_width else {
         return hard_lines;
@@ -1149,61 +1452,59 @@ fn line_ranges(
     let mut ranges = Vec::new();
 
     for hard_line in hard_lines {
-        let mut item_start = 0;
+        if hard_line.is_empty() {
+            ranges.push(hard_line);
+            continue;
+        }
         let mut wrap_fragments = Vec::new();
-        for (ix, item) in items.iter().enumerate() {
-            let item_end = item_start + item.len();
-            if item_end > hard_line.start && item_start < hard_line.end {
-                match item {
-                    MeasureItem::Text {
-                        text, highlights, ..
-                    } => {
-                        let start = hard_line.start.max(item_start) - item_start;
-                        let end = hard_line.end.min(item_end) - item_start;
-                        if start < end {
-                            push_text_wrap_fragments(
-                                &mut wrap_fragments,
-                                text,
-                                highlights,
-                                start..end,
-                                text_style,
-                                wrap_width,
-                                window,
-                            );
-                        }
+        for (ix, item, item_range) in flow.over(&hard_line) {
+            match item {
+                MeasureItem::Text { text, .. } => {
+                    let start = hard_line.start.max(item_range.start) - item_range.start;
+                    let end = hard_line.end.min(item_range.end) - item_range.start;
+                    if start < end {
+                        push_text_wrap_fragments(
+                            &mut wrap_fragments,
+                            text,
+                            flow.text_ranges(ix).highlights.overlapping(start..end),
+                            start..end,
+                            text_style,
+                            wrap_width,
+                            window,
+                        );
                     }
-                    MeasureItem::Object { .. } => {
+                }
+                MeasureItem::Object { .. } => {
+                    wrap_fragments.push(WrapLineFragment::element(
+                        objects[ix].as_ref().unwrap().metrics.size.width,
+                        IMAGE_LEN,
+                    ));
+                }
+                MeasureItem::Image { .. } => {
+                    if hard_line.start <= item_range.start && item_range.end <= hard_line.end {
                         wrap_fragments.push(WrapLineFragment::element(
-                            objects[ix].as_ref().unwrap().metrics.size.width,
+                            image_sizes[ix]
+                                .expect("image size should be measured before wrapping")
+                                .width,
                             IMAGE_LEN,
                         ));
                     }
-                    MeasureItem::Image { .. } => {
-                        if hard_line.start <= item_start && item_end <= hard_line.end {
-                            wrap_fragments.push(WrapLineFragment::element(
-                                image_sizes[ix]
-                                    .expect("image size should be measured before wrapping")
-                                    .width,
-                                IMAGE_LEN,
-                            ));
-                        }
-                    }
                 }
             }
-            item_start = item_end;
         }
 
         // The wrapper sums per-character widths, which can be narrower than the
         // shaped run (CoreText sets an isolated full-width `，` at half width).
         // Check each line against the shaped spans and re-wrap it tighter when
         // it overflows, so the painted line never exceeds `wrap_width`.
-        let spans = shaped_spans(items, image_sizes, objects, text_style, &hard_line, window);
+        let spans = shaped_spans(flow, image_sizes, objects, text_style, &hard_line, window);
+        let mut fragments = WrapFragments::new(wrap_fragments);
         let mut start = hard_line.start;
         while start < hard_line.end {
-            let rest = fragments_from(&wrap_fragments, start - hard_line.start);
+            fragments.start_line(start - hard_line.start);
             let mut budget = wrap_width;
-            let mut end = next_wrap(&mut wrapper, &rest, budget, start, hard_line.end);
-            let mut overflow = spans_width(&spans, start..end) - wrap_width;
+            let mut end = fragments.next_wrap(&mut wrapper, budget, start, hard_line.end);
+            let mut overflow = spans.width(start..end) - wrap_width;
             // Shrink the wrapper's budget by the overflow until it breaks earlier,
             // doubling the step while the break stays put. A single glyph wider
             // than the line keeps its line and overflows as before.
@@ -1213,10 +1514,10 @@ fn line_ranges(
                 if budget <= Pixels::ZERO {
                     break;
                 }
-                let tighter = next_wrap(&mut wrapper, &rest, budget, start, hard_line.end);
+                let tighter = fragments.next_wrap(&mut wrapper, budget, start, hard_line.end);
                 if tighter < end {
                     end = tighter;
-                    overflow = spans_width(&spans, start..end) - wrap_width;
+                    overflow = spans.width(start..end) - wrap_width;
                     step = overflow;
                 } else {
                     step = step * 2.;
@@ -1225,8 +1526,11 @@ fn line_ranges(
             // The wrapper can also break a rest that fits: kerning makes a
             // shaped run narrower than its summed characters. A table column
             // sized to its measured text would drop its last character.
-            if end < hard_line.end && spans_width(&spans, start..hard_line.end) <= wrap_width {
+            if end < hard_line.end && spans.fit(start..hard_line.end, wrap_width) {
                 end = hard_line.end;
+            }
+            if end > start && end < hard_line.end {
+                end += hanging_len(flow, end, hard_line.end);
             }
             ranges.push(start..end);
             start = end;
@@ -1240,52 +1544,198 @@ fn line_ranges(
     ranges
 }
 
-fn next_wrap(
-    wrapper: &mut gpui::LineWrapperHandle,
-    fragments: &[WrapLineFragment],
-    wrap_width: Pixels,
-    start: usize,
-    end: usize,
-) -> usize {
-    wrapper
-        .wrap_line(fragments, wrap_width, gpui::IndentAdjustment::SameIndent)
-        .next()
-        .map_or(end, |boundary| (start + boundary.ix).min(end))
-}
-
-fn fragments_from<'a>(
-    fragments: &[WrapLineFragment<'a>],
-    skip: usize,
-) -> Vec<WrapLineFragment<'a>> {
-    let mut offset = 0;
-    let mut out = Vec::with_capacity(fragments.len());
-    for fragment in fragments {
-        let len = match fragment {
-            WrapLineFragment::Text { text } => text.len(),
-            WrapLineFragment::Element { len_utf8, .. } => *len_utf8,
-        };
-        if offset + len <= skip {
-            offset += len;
-            continue;
-        }
-        out.push(match fragment {
-            WrapLineFragment::Text { text } => {
-                WrapLineFragment::text(&text[skip.saturating_sub(offset)..])
-            }
-            WrapLineFragment::Element { width, len_utf8 } => {
-                WrapLineFragment::element(*width, *len_utf8)
-            }
-        });
-        offset += len;
+fn hanging_len(flow: &FlowItems, ix: usize, end: usize) -> usize {
+    let Some((_, MeasureItem::Text { text, .. }, item)) = flow.over(&(ix..end)).next() else {
+        return 0;
+    };
+    if ix == item.start {
+        return 0;
     }
-    out
+    let rest = &text[ix - item.start..end.min(item.end) - item.start];
+    let marks: usize = rest
+        .chars()
+        .take(2)
+        .take_while(|c| {
+            matches!(
+                c,
+                '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '\u{201D}' | '\u{2019}'
+            )
+        })
+        .map(char::len_utf8)
+        .sum();
+    let after = &rest[marks..];
+    if after.starts_with(|c: char| !c.is_whitespace()) {
+        return 0;
+    }
+    marks + after.len() - after.trim_start_matches(' ').len()
 }
 
+/// How far past its start the first line of a hard line hands the wrapper
+/// fragments.
+const FIRST_WRAP_REACH: usize = 256;
+/// The least a line hands the wrapper past its start.
+const MIN_WRAP_REACH: usize = 32;
+
+/// A hard line's wrap fragments, handed to the line wrapper a line at a time.
+///
+/// The wrapper copies everything it is handed before it looks for a break.
+/// Each line hands it the fragments from where the line starts up to a cut a
+/// little past where the line can end, and a longer stretch only when it
+/// finds no break in that one, so a line costs about its own length.
+struct WrapFragments<'a> {
+    fragments: Vec<WrapLineFragment<'a>>,
+    /// Where the hard line can be cut without moving a break before the cut,
+    /// as offsets in it: after a space that follows an ASCII letter or digit,
+    /// and between two CJK ideographs. Neither a line break opportunity nor a
+    /// grapheme boundary before such a cut depends on the text after it.
+    cuts: Vec<usize>,
+    len: usize,
+    /// Where the current line starts in the hard line.
+    line_start: usize,
+    /// How far past its start the current line hands the wrapper fragments
+    /// at first: twice the previous line, which it is usually close to.
+    reach: usize,
+    /// The fragment the current line starts in, trimmed to start there, and
+    /// where that fragment starts in the hard line.
+    ix: usize,
+    ix_start: usize,
+    /// The fragments last handed to the wrapper, kept for their allocation.
+    input: Vec<WrapLineFragment<'a>>,
+}
+
+impl<'a> WrapFragments<'a> {
+    fn new(fragments: Vec<WrapLineFragment<'a>>) -> Self {
+        let mut cuts = Vec::new();
+        let mut len = 0;
+        for fragment in &fragments {
+            if let WrapLineFragment::Text { text } = fragment {
+                let mut previous = None;
+                for (ix, c) in text.char_indices() {
+                    if previous.is_some_and(|previous| is_wrap_cut(previous, c)) {
+                        cuts.push(len + ix + c.len_utf8());
+                    }
+                    previous = Some(c);
+                }
+            }
+            len += fragment_len(fragment);
+        }
+        Self {
+            fragments,
+            cuts,
+            len,
+            line_start: 0,
+            reach: FIRST_WRAP_REACH,
+            ix: 0,
+            ix_start: 0,
+            input: Vec::new(),
+        }
+    }
+
+    /// Starts the next line at `start`, an offset in the hard line. Lines
+    /// start in order, so the fragments before it are not looked at again.
+    fn start_line(&mut self, start: usize) {
+        if start > self.line_start {
+            self.reach = (2 * (start - self.line_start)).max(MIN_WRAP_REACH);
+            self.line_start = start;
+        }
+        while let Some(fragment) = self.fragments.get(self.ix) {
+            let len = fragment_len(fragment);
+            if self.ix_start + len > start {
+                break;
+            }
+            self.ix_start += len;
+            self.ix += 1;
+        }
+        // Wrap boundaries fall on character or element starts, so a text
+        // fragment is split on a char boundary.
+        if let Some(&WrapLineFragment::Text { text }) = self.fragments.get(self.ix)
+            && start > self.ix_start
+        {
+            self.fragments[self.ix] = WrapLineFragment::text(&text[start - self.ix_start..]);
+            self.ix_start = start;
+        }
+    }
+
+    /// Where the current line, which starts at flow offset `start`, wraps at
+    /// `wrap_width`; `end` when the rest of the hard line fits.
+    fn next_wrap(
+        &mut self,
+        wrapper: &mut gpui::LineWrapperHandle,
+        wrap_width: Pixels,
+        start: usize,
+        end: usize,
+    ) -> usize {
+        let mut reach = self.reach;
+        loop {
+            let cut = self
+                .cuts
+                .get(
+                    self.cuts
+                        .partition_point(|cut| *cut < self.line_start + reach),
+                )
+                .copied()
+                .filter(|cut| *cut < self.len);
+            self.input.clear();
+            let mut offset = self.ix_start;
+            for fragment in &self.fragments[self.ix..] {
+                if cut.is_some_and(|cut| offset >= cut) {
+                    break;
+                }
+                let len = fragment_len(fragment);
+                self.input.push(match *fragment {
+                    WrapLineFragment::Text { text } => WrapLineFragment::text(
+                        cut.filter(|cut| offset + len > *cut)
+                            .map_or(text, |cut| &text[..cut - offset]),
+                    ),
+                    WrapLineFragment::Element { width, len_utf8 } => {
+                        WrapLineFragment::element(width, len_utf8)
+                    }
+                });
+                offset += len;
+            }
+            count_line_work(self.input.len());
+            if let Some(boundary) = wrapper
+                .wrap_line(&self.input, wrap_width, gpui::IndentAdjustment::SameIndent)
+                .next()
+            {
+                return (start + boundary.ix).min(end);
+            }
+            if cut.is_none() {
+                return end;
+            }
+            reach *= 2;
+        }
+    }
+}
+
+/// Whether the wrapper can be handed text that ends in `previous` and `last`
+/// and break before them where it would given the text that follows: the
+/// line breaking and grapheme rules decide every boundary up to `last`
+/// without looking past it.
+fn is_wrap_cut(previous: char, last: char) -> bool {
+    let is_ideograph = |c: char| ('\u{4E00}'..='\u{9FFF}').contains(&c);
+    (previous.is_ascii_alphanumeric() && last == ' ')
+        || (is_ideograph(previous) && is_ideograph(last))
+}
+
+fn fragment_len(fragment: &WrapLineFragment) -> usize {
+    match fragment {
+        WrapLineFragment::Text { text } => text.len(),
+        WrapLineFragment::Element { len_utf8, .. } => *len_utf8,
+    }
+}
+
+/// One run of a hard line as the renderer lays it out: text shaped once in
+/// context, or an object / image of fixed width. Ranges are flow offsets.
 enum ShapedSpan {
     Text {
         range: Range<usize>,
         line: Box<ShapedLine>,
         padding: Pixels,
+        /// Each glyph's byte index and x, when the glyphs are in byte order,
+        /// to find an index's x by binary search: `ShapedLine::x_for_index`
+        /// scans the glyphs from the first.
+        glyphs: Option<Vec<(usize, Pixels)>>,
     },
     Fixed {
         range: Range<usize>,
@@ -1294,92 +1744,115 @@ enum ShapedSpan {
 }
 
 fn shaped_spans(
-    items: &[MeasureItem],
+    flow: &FlowItems,
     image_sizes: &[Option<Size<Pixels>>],
     objects: &[Option<MeasuredInlineObject>],
     text_style: &TextStyle,
     hard_line: &Range<usize>,
     window: &mut Window,
-) -> Vec<ShapedSpan> {
+) -> ShapedSpans {
     let font_size = text_style.font_size.to_pixels(window.rem_size());
     let mut spans = Vec::new();
-    let mut item_start = 0;
-    for (ix, item) in items.iter().enumerate() {
-        let item_end = item_start + item.len();
-        if item_end > hard_line.start && item_start < hard_line.end {
-            match item {
-                MeasureItem::Text {
-                    text, highlights, ..
-                } => {
-                    let local_start = hard_line.start.max(item_start) - item_start;
-                    let local_end = hard_line.end.min(item_end) - item_start;
-                    for (segment, scale) in text_size_ranges(text.len(), highlights) {
-                        let start = local_start.max(segment.start);
-                        let end = local_end.min(segment.end);
-                        if start >= end {
-                            continue;
-                        }
-                        let highlights = slice_ranges(highlights, start, end, |range, style| {
-                            (range, style.clone())
-                        });
-                        let runs = text_runs(end - start, text_style, &highlights);
-                        let line = Box::new(shape_line(
-                            SharedString::from(text[start..end].to_string()),
-                            font_size * scale,
-                            &runs,
-                            window,
-                        ));
-                        let padding = if highlights.iter().any(|(_, h)| h.font_size_scale.is_some())
-                        {
-                            px(INLINE_CODE_PADDING * 2.)
-                        } else {
-                            Pixels::ZERO
-                        };
-                        spans.push(ShapedSpan::Text {
-                            range: item_start + start..item_start + end,
-                            line,
-                            padding,
-                        });
+    for (ix, item, item_range) in flow.over(hard_line) {
+        let (item_start, item_end) = (item_range.start, item_range.end);
+        match item {
+            MeasureItem::Text { text, .. } => {
+                let ranges = flow.text_ranges(ix);
+                let local_start = hard_line.start.max(item_start) - item_start;
+                let local_end = hard_line.end.min(item_end) - item_start;
+                for (segment, scale) in ranges.sizes().overlapping(local_start..local_end) {
+                    let start = local_start.max(segment.start);
+                    let end = local_end.min(segment.end);
+                    if start >= end {
+                        continue;
                     }
+                    let highlights = slice_ranges(
+                        ranges.highlights.overlapping(start..end),
+                        start,
+                        end,
+                        |range, style| (range, style.clone()),
+                    );
+                    let runs = text_runs(end - start, text_style, &highlights);
+                    let line = shape_line(
+                        SharedString::from(text[start..end].to_string()),
+                        font_size * *scale,
+                        &runs,
+                        window,
+                    );
+                    let insets = code_insets(&highlights, font_size * *scale, window.rem_size());
+                    spans.push(ShapedSpan::text(
+                        item_start + start..item_start + end,
+                        line,
+                        insets.left + insets.right,
+                    ));
                 }
-                MeasureItem::Object { .. } => spans.push(ShapedSpan::Fixed {
-                    range: item_start..item_end,
-                    width: objects[ix].as_ref().unwrap().metrics.size.width,
-                }),
-                MeasureItem::Image { .. } => {
-                    if let Some(size) = image_sizes[ix] {
-                        spans.push(ShapedSpan::Fixed {
-                            range: item_start..item_end,
-                            width: size.width,
-                        });
-                    }
+            }
+            MeasureItem::Object { .. } => spans.push(ShapedSpan::Fixed {
+                range: item_range,
+                width: objects[ix].as_ref().unwrap().metrics.size.width,
+            }),
+            MeasureItem::Image { .. } => {
+                if let Some(size) = image_sizes[ix] {
+                    spans.push(ShapedSpan::Fixed {
+                        range: item_range,
+                        width: size.width,
+                    });
                 }
             }
         }
-        item_start = item_end;
     }
-    spans
+    ShapedSpans::new(spans)
 }
 
-fn spans_width(spans: &[ShapedSpan], range: Range<usize>) -> Pixels {
-    spans
-        .iter()
-        .map(|span| match span {
-            ShapedSpan::Text {
+impl ShapedSpan {
+    fn text(range: Range<usize>, line: ShapedLine, padding: Pixels) -> Self {
+        let glyphs = line
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .map(|glyph| (glyph.index, glyph.position.x))
+            .collect::<Vec<_>>();
+        Self::Text {
+            range,
+            line: Box::new(line),
+            padding,
+            glyphs: glyphs
+                .is_sorted_by_key(|(index, _)| *index)
+                .then_some(glyphs),
+        }
+    }
+
+    fn range(&self) -> &Range<usize> {
+        match self {
+            Self::Text { range, .. } | Self::Fixed { range, .. } => range,
+        }
+    }
+
+    /// The width the span adds to `range`: the advance of its glyphs in it
+    /// plus its padding, or its fixed width when `range` covers it.
+    fn width_in(&self, range: &Range<usize>) -> Pixels {
+        match self {
+            Self::Text {
                 range: span_range,
                 line,
                 padding,
+                glyphs,
             } => {
                 let start = range.start.max(span_range.start);
                 let end = range.end.min(span_range.end);
                 if start >= end {
                     return Pixels::ZERO;
                 }
-                line.x_for_index(end - span_range.start)
-                    - line.x_for_index(start - span_range.start)
+                let x_for_index = |index: usize| match glyphs {
+                    Some(glyphs) => glyphs
+                        .get(glyphs.partition_point(|(glyph, _)| *glyph < index))
+                        .map_or(line.width(), |(_, x)| *x),
+                    None => line.x_for_index(index),
+                };
+                x_for_index(end - span_range.start) - x_for_index(start - span_range.start)
                     + *padding
             }
-            ShapedSpan::Fixed {
+            Self::Fixed {
                 range: span_range,
                 width,
             } => {
@@ -1389,10 +1862,77 @@ fn spans_width(spans: &[ShapedSpan], range: Range<usize>) -> Pixels {
                     Pixels::ZERO
                 }
             }
-        })
-        .sum()
+        }
+    }
+
+    /// Whether the width the span adds to a range is never negative.
+    fn is_nonnegative(&self) -> bool {
+        match self {
+            Self::Text {
+                line,
+                padding,
+                glyphs,
+                ..
+            } => {
+                *padding >= Pixels::ZERO
+                    && glyphs.as_ref().is_some_and(|glyphs| {
+                        glyphs.is_sorted_by(|(_, x), (_, next)| x <= next)
+                            && glyphs.last().is_none_or(|(_, x)| *x <= line.width())
+                    })
+            }
+            Self::Fixed { width, .. } => *width >= Pixels::ZERO,
+        }
+    }
 }
 
+/// A hard line's shaped spans, measured over a line from the spans it
+/// overlaps instead of every span in the hard line.
+struct ShapedSpans {
+    spans: Vec<ShapedSpan>,
+    /// Whether the spans are in order without overlapping, as they are built.
+    sorted: bool,
+    /// Whether no span adds a negative width, so that a sum past a width
+    /// cannot come back under it.
+    nonnegative: bool,
+}
+
+impl ShapedSpans {
+    fn new(spans: Vec<ShapedSpan>) -> Self {
+        Self {
+            sorted: are_sorted(&spans, ShapedSpan::range),
+            nonnegative: spans.iter().all(ShapedSpan::is_nonnegative),
+            spans,
+        }
+    }
+
+    /// Painted width of `range`: in-context glyph advances of the shaped
+    /// spans it covers, plus the fixed spans that lie inside it.
+    fn width(&self, range: Range<usize>) -> Pixels {
+        let spans = overlapping(&self.spans, self.sorted, &range, ShapedSpan::range);
+        count_line_work(spans.len());
+        spans.iter().map(|span| span.width_in(&range)).sum()
+    }
+
+    /// Whether `range` fits in `width`, as `self.width(range) <= width`,
+    /// without measuring past the span that takes it over `width`.
+    fn fit(&self, range: Range<usize>, width: Pixels) -> bool {
+        let mut sum = Pixels::ZERO;
+        for span in overlapping(&self.spans, self.sorted, &range, ShapedSpan::range) {
+            count_line_work(1);
+            sum += span.width_in(&range);
+            if self.nonnegative && sum > width {
+                return false;
+            }
+        }
+        sum <= width
+    }
+}
+
+/// Appends the wrap fragments for `range` of `text`. The line wrapper
+/// measures text fragments in the body font, so a span whose highlight sets
+/// another family is shaped with the same run the renderer uses and enters
+/// the wrapper as measured elements. Oversized spans retain word boundaries;
+/// oversized words can break at grapheme boundaries without splitting Unicode.
 fn push_text_wrap_fragments<'a>(
     fragments: &mut Vec<WrapLineFragment<'a>>,
     text: &'a str,
@@ -1417,6 +1957,8 @@ fn push_text_wrap_fragments<'a>(
             fragments.push(WrapLineFragment::text(&text[cursor..start]));
         }
         let span = &text[start..end];
+        let rem_size = window.rem_size();
+        let measured_font_size = highlight.font_size(font_size, rem_size);
         let measure = |text: &str| {
             let runs = text_runs(
                 text.len(),
@@ -1425,33 +1967,26 @@ fn push_text_wrap_fragments<'a>(
             );
             window
                 .text_system()
-                .layout_line(
-                    text,
-                    font_size * highlight.font_size_scale.unwrap_or(1.),
-                    &runs,
-                    None,
-                )
+                .layout_line(text, measured_font_size, &runs, None)
                 .width
         };
-        let padding = if highlight.font_size_scale.is_some() {
-            px(INLINE_CODE_PADDING * 2.)
-        } else {
-            Pixels::ZERO
-        };
+        let insets = highlight.code_insets(measured_font_size, rem_size);
+        let padding = insets.left + insets.right;
         let width = measure(span) + padding;
         if width <= wrap_width {
             fragments.push(WrapLineFragment::element(width, span.len()));
         } else {
+            // The insets wrap each line of the span, not each piece of it, so
+            // the pieces go in without them and `line_ranges` shrinks a line
+            // that comes out too wide once its insets are added.
             for word in span.split_word_bounds() {
-                let width = measure(word) + padding;
-                if width <= wrap_width {
+                let width = measure(word);
+                if width + padding <= wrap_width {
                     fragments.push(WrapLineFragment::element(width, word.len()));
                 } else {
                     for grapheme in word.graphemes(true) {
-                        fragments.push(WrapLineFragment::element(
-                            measure(grapheme) + padding,
-                            grapheme.len(),
-                        ));
+                        fragments
+                            .push(WrapLineFragment::element(measure(grapheme), grapheme.len()));
                     }
                 }
             }
@@ -1539,23 +2074,16 @@ fn image_size(
                 .unwrap_or(height);
             size(width, height)
         }
-        (None, None) => inline_image_size_for_line(intrinsic_size, line_height),
+        (None, None) => intrinsic_size.unwrap_or_else(|| inline_image_size_for_line(line_height)),
     }
 }
 
-fn inline_image_size_for_line(
-    intrinsic_size: Option<Size<Pixels>>,
-    line_height: Pixels,
-) -> Size<Pixels> {
-    let height = line_height * 0.75;
-    let aspect_ratio = intrinsic_size
-        .and_then(|intrinsic_size| {
-            (intrinsic_size.width > Pixels::ZERO && intrinsic_size.height > Pixels::ZERO)
-                .then(|| intrinsic_size.width / intrinsic_size.height)
-        })
-        .unwrap_or(1.);
-
-    size((height * aspect_ratio).max(px(1.)), height.max(px(1.)))
+/// The size an inline image without explicit dimensions holds while it has
+/// not loaded: a compact square at three quarters of the line height, so the
+/// line keeps its height until the image's own size is known.
+fn inline_image_size_for_line(line_height: Pixels) -> Size<Pixels> {
+    let side = (line_height * 0.75).max(px(1.));
+    size(side, side)
 }
 
 fn shape_line(
@@ -1567,6 +2095,9 @@ fn shape_line(
     window.text_system().shape_line(text, font_size, runs, None)
 }
 
+/// The line height GPUI's text layout gives a plain line in `text_style`.
+/// Unlike `Window::line_height`, it is not first rounded to a whole logical
+/// pixel, which would make a flow line taller than a plain one.
 fn plain_line_height(text_style: &TextStyle, rem_size: Pixels, window: &Window) -> Pixels {
     window.pixel_snap(
         text_style
@@ -1575,6 +2106,10 @@ fn plain_line_height(text_style: &TextStyle, rem_size: Pixels, window: &Window) 
     )
 }
 
+/// Returns where GPUI text painting puts the baseline of `shaped_line` in a
+/// box `line_height` tall: centered, even when the glyphs overflow the box.
+/// `ShapedLine::descent` is positive; do not substitute the signed
+/// `FontMetrics::descent` exposed by `TextSystem::baseline_offset` here.
 fn centered_baseline(shaped_line: &ShapedLine, line_height: Pixels) -> Pixels {
     (line_height - shaped_line.ascent - shaped_line.descent) / 2. + shaped_line.ascent
 }

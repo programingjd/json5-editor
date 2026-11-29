@@ -11,6 +11,7 @@ use gpui::{
 use crate::button::{Button, ButtonVariants as _};
 use crate::context_menu::ContextMenu;
 use crate::input::clear_button;
+use crate::list::{ListDelegate, ListState};
 use crate::root::WindowState;
 use crate::spinner::Spinner;
 use crate::touch_selection::{EditMenuItem, TouchSelectionOverlay};
@@ -19,10 +20,12 @@ use crate::{IconName, Size};
 use crate::{RoleOverride, Selectable, StyledExt, h_flex};
 use crate::{Sizable, StyleSized};
 use gpui_base::InputBase as BaseInput;
+use gpui_base::input::Editor as BaseEditor;
+use gpui_base::{LayoutDirection, LogicalStyledExt as _};
 use rust_i18n::t;
 
 use super::state::{TextInputState, sync_focused_input_registry};
-use super::{InputContentType, InputState};
+use super::{GutterStyle, InputContentType, InputState};
 use crate::ThemeStyled as _;
 
 fn accessibility_role(
@@ -113,6 +116,7 @@ pub struct Input {
     token_hover_listener: Option<gpui_base::input::InlineTokenHoverListener>,
     id: Option<ElementId>,
     state: TextInputState,
+    gutter_style: GutterStyle,
     style: StyleRefinement,
     size: Size,
     prefix: Option<AnyElement>,
@@ -136,6 +140,7 @@ pub struct Input {
 
     paste_handler: Option<Rc<dyn Fn(&gpui::ClipboardItem, &mut Window, &mut App) -> bool>>,
     highlight_style_resolver: Option<gpui_base::input::SharedHighlightStyleResolver>,
+    list: Option<Rc<dyn super::list_popup::InputList>>,
 }
 
 impl Sizable for Input {
@@ -218,6 +223,7 @@ impl Input {
 
     fn with_state(state: TextInputState) -> Self {
         Self {
+            gutter_style: GutterStyle::default(),
             id: None,
             state,
             size: Size::default(),
@@ -244,7 +250,13 @@ impl Input {
             token_renderer: None,
             token_click_listener: None,
             token_hover_listener: None,
+            list: None,
         }
+    }
+
+    pub(crate) fn gutter_style(mut self, style: GutterStyle) -> Self {
+        self.gutter_style = style;
+        self
     }
 
     pub(crate) fn state(&self) -> &TextInputState {
@@ -253,6 +265,13 @@ impl Input {
 
     pub(crate) fn is_disabled(&self) -> bool {
         self.disabled
+    }
+
+    /// Offer a [`List`](crate::list::List) under the field while the user
+    /// types, as an HTML `<input list>` does.
+    pub fn list<D: ListDelegate>(mut self, list: &Entity<ListState<D>>) -> Self {
+        self.list = Some(Rc::new(list.clone()));
+        self
     }
 
     pub fn accessibility_id(mut self, id: impl Into<SharedString>) -> Self {
@@ -459,6 +478,7 @@ impl Input {
 
     fn render_editor(
         input_state: TextInputState,
+        gutter_style: GutterStyle,
         search_panel: Option<AnyElement>,
         disabled: bool,
         _: &Window,
@@ -475,7 +495,12 @@ impl Input {
                         WindowState::arm_context_menu(window, cx);
                     }
                 })
-                .child(input_state.into_any_element()),
+                .child(match input_state {
+                    TextInputState::Editor(state) => BaseEditor::new(&state)
+                        .with_line_number_renderer(gutter_style)
+                        .into_any_element(),
+                    state => state.into_any_element(),
+                }),
         )
     }
 }
@@ -486,10 +511,24 @@ impl Styled for Input {
     }
 }
 
+/// The text alignment of the start edge in the global layout direction.
+fn start_text_align(cx: &App) -> TextAlign {
+    if LayoutDirection::global(cx).is_rtl() {
+        TextAlign::Right
+    } else {
+        TextAlign::Left
+    }
+}
+
 impl RenderOnce for Input {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         const LINE_HEIGHT: Rems = Rems(1.25);
-        let text_align = self.style.text.text_align.unwrap_or(TextAlign::Left);
+        // Unless the caller aligns the text, it starts on the start edge.
+        let text_align = self
+            .style
+            .text
+            .text_align
+            .unwrap_or_else(|| start_text_align(cx));
         let state = self.state.clone();
         state.install_token_presentation(
             Some(self.token_renderer.unwrap_or_else(|| {
@@ -651,6 +690,18 @@ impl RenderOnce for Input {
         let presentation = state.presentation(cx);
         let content_type = self.content_type;
         let disabled = self.disabled;
+        // A list belongs to a single-line input, like an HTML `<input list>`.
+        let list_popup = match (&state, self.list.take()) {
+            (TextInputState::Input(input), Some(list)) => Some(super::list_popup::ListPopup::new(
+                input,
+                list,
+                !self.disabled && !self.readonly,
+                self.size,
+                window,
+                cx,
+            )),
+            _ => None,
+        };
         let is_multi_line = presentation.is_multi_line();
         let accessibility_role = accessibility_role(is_multi_line, content_type, self.role);
         let accessibility_state = state.clone();
@@ -758,7 +809,7 @@ impl RenderOnce for Input {
                     Self::handle_accessibility_set_value(&accessibility_state, data, window, cx);
                 })
             })
-            .flex()
+            .flex_row_dir(cx)
             .size_full()
             .line_height(LINE_HEIGHT)
             .when(!is_multi_line, |this| {
@@ -780,6 +831,9 @@ impl RenderOnce for Input {
             })
             .items_center()
             .gap(gap_x)
+            // The text element paints in the color it inherits, and a host
+            // other than `Root` may hand down none.
+            .text_color(cx.theme().foreground)
             .refine_style(&self.style)
             .when(
                 focused && self.appearance && self.bordered && self.focus_bordered,
@@ -793,6 +847,7 @@ impl RenderOnce for Input {
             .when(presentation.is_multi_line(), |this| {
                 this.child(Self::render_editor(
                     state.clone(),
+                    self.gutter_style,
                     overlays.search,
                     disabled,
                     window,
@@ -802,8 +857,9 @@ impl RenderOnce for Input {
                 this.child(state.clone().into_any_element())
             })
             .when(has_suffix, |this| {
-                this.pr(self.size.input_px()).child(
+                this.pe(self.size.input_px(), cx).child(
                     h_flex()
+                        .flex_row_dir(cx)
                         .id("suffix")
                         .gap(gap_x)
                         .items_center()
@@ -829,6 +885,7 @@ impl RenderOnce for Input {
             })
             .relative()
             .children(overlays.floating)
+            .when_some(list_popup, |this, popup| popup.attach(this, cx))
             .when_some(paste_handler, |this, handler| {
                 this.capture_action(move |_: &gpui_base::input::Paste, window, cx| {
                     if let Some(clipboard) = cx.read_from_clipboard() {

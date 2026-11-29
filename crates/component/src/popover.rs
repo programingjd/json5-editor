@@ -1,17 +1,60 @@
 use gpui::{
-    Anchor, AnyElement, App, Bounds, Context, ElementId, FocusHandle, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement, PathBuilder, Pixels, Point, RenderOnce,
-    StyleRefinement, Styled, Window, canvas, point, prelude::FluentBuilder as _, px,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, Bounds, Context, ElementId,
+    FocusHandle, InteractiveElement as _, IntoElement, MouseButton, ParentElement, PathBuilder,
+    Pixels, Point, RenderOnce, StyleRefinement, Styled, Window, canvas, point,
+    prelude::FluentBuilder as _, px,
 };
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use crate::{ActiveTheme as _, ThemeStyled as _};
-use crate::{Selectable, StyledExt as _, styled::popover_ring, v_flex};
+use crate::{
+    Selectable, StyledExt as _,
+    animation::ease_out_cubic,
+    styled::{popover_ring, popover_shadow},
+    v_flex,
+};
 use gpui_base::Placement;
 use gpui_base::Popover as BasePopover;
 pub use gpui_base::PopoverState;
 
 pub(crate) fn init(_: &mut App) {}
+
+/// How long a dropdown takes to settle into place after it opens.
+const DROPDOWN_ENTER_DURATION: Duration = Duration::from_millis(150);
+
+/// Where a dropdown starts out, relative to where it comes to rest.
+const DROPDOWN_ENTER_OFFSET: Pixels = px(-8.);
+
+fn dropdown_positioner(bounds: Bounds<Pixels>) -> gpui_base::Positioner {
+    gpui_base::Positioner::side(bounds)
+        .placement(gpui_base::Placement::Bottom)
+        .align(gpui_base::Align::Start)
+        .offset(px(6.))
+        .margin(px(8.))
+}
+
+/// Positions a dropdown surface under its trigger and animates it in.
+pub(crate) fn dropdown_popup(
+    id: impl Into<ElementId>,
+    bounds: Bounds<Pixels>,
+    surface: impl IntoElement + Styled + 'static,
+    cx: &App,
+) -> gpui_base::Positioner {
+    let travel: f32 = DROPDOWN_ENTER_OFFSET.into();
+    // Read out here: the animation runs long after `cx` is gone.
+    let ring = popover_ring(cx);
+
+    dropdown_positioner(bounds).child(surface.with_animation(
+        id,
+        Animation::new(DROPDOWN_ENTER_DURATION).with_easing(ease_out_cubic),
+        move |surface, delta| {
+            surface
+                .top(px(travel * (1. - delta)))
+                .opacity(delta)
+                .shadow(popover_shadow(ring, delta * delta * delta))
+        },
+    ))
+}
 
 #[derive(IntoElement)]
 pub struct Popover {
@@ -158,7 +201,8 @@ impl Popover {}
 
 impl RenderOnce for Popover {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let anchor = self.anchor;
+        // The arrow points at the physical corner the popup resolved to.
+        let anchor = gpui_base::logical_anchor(self.anchor, gpui_base::LayoutDirection::global(cx));
         let arrow_size = if self.arrow {
             window.rem_size() * 0.375
         } else {

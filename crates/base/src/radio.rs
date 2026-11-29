@@ -8,10 +8,15 @@ use gpui::{
 };
 use smallvec::SmallVec;
 
-use crate::{StateStyle, StyledExt as _, TestSupportExt as _};
+use crate::{StateStyle, StyledExt as _, TestSupportExt as _, a11y_disabled::A11yDisabledExt as _};
 
 type ChangeHandler = Rc<dyn Fn(bool, &ClickEvent, &mut Window, &mut App)>;
 
+/// An unstyled radio control that owns activation, focus, and accessibility behavior.
+///
+/// The application owns its indicator, label, layout, colors, and state styling.
+/// Selection is controlled through [`Radio::checked`]; activating an unchecked
+/// radio requests `true` through [`Radio::on_change`].
 #[derive(IntoElement)]
 pub struct Radio {
     id: ElementId,
@@ -30,6 +35,7 @@ pub struct Radio {
     size_of_set: Option<usize>,
 }
 
+/// Semantic root styles supported by [`Radio`].
 #[derive(Default)]
 pub struct RadioStyles {
     checked: StyleRefinement,
@@ -71,6 +77,10 @@ impl Radio {
         }
     }
 
+    /// Updates the element identity used when the radio is rendered.
+    ///
+    /// A group that assigns positional ids after construction needs this so
+    /// each radio keeps a distinct element identity.
     pub fn id(mut self, id: impl Into<ElementId>) -> Self {
         let id = id.into();
         self.base.interactivity().element_id = Some(id.clone());
@@ -88,6 +98,7 @@ impl Radio {
         self
     }
 
+    /// Configures application-owned styles for the radio's semantic states.
     pub fn styles(mut self, build: impl FnOnce(RadioStyles) -> RadioStyles) -> Self {
         self.semantic_styles = build(self.semantic_styles);
         self
@@ -110,6 +121,10 @@ impl Radio {
         self
     }
 
+    /// Handles a requested selection change.
+    ///
+    /// The callback receives `true`. Activating an already checked radio is a
+    /// no-op because a radio cannot deselect itself.
     pub fn on_change(
         mut self,
         handler: impl Fn(bool, &ClickEvent, &mut Window, &mut App) + 'static,
@@ -118,11 +133,17 @@ impl Radio {
         self
     }
 
+    /// Uses a caller-owned focus handle instead of creating keyed state.
+    ///
+    /// A styled radio needs this to draw its own focus ring from the same
+    /// handle the primitive tracks.
     pub fn track_focus(mut self, focus_handle: &FocusHandle) -> Self {
         self.provided_focus_handle = Some(focus_handle.clone());
         self
     }
 
+    /// Sets this radio's one-based position and its group's total size, so
+    /// assistive technology can announce "option 2 of 5".
     pub fn set_position(mut self, position: usize, size: usize) -> Self {
         self.position_in_set = Some(position);
         self.size_of_set = Some(size);
@@ -196,11 +217,13 @@ impl RenderOnce for Radio {
                 this.aria_position_in_set(position)
             })
             .when_some(self.size_of_set, |this, size| this.aria_size_of_set(size))
-            .when(!disabled, |this| {
+            // Keep the current focus in the dispatch tree when activation
+            // disables this control, so Tab can still leave in either direction.
+            .when(!disabled || focus_handle.is_focused(window), |this| {
                 this.track_focus(
                     &focus_handle
                         .tab_index(self.tab_index)
-                        .tab_stop(self.tab_stop),
+                        .tab_stop(self.tab_stop && !disabled),
                 )
             })
             .when_some(
@@ -213,5 +236,6 @@ impl RenderOnce for Radio {
             )
             .children(self.children)
             .refine_style(&style)
+            .a11y_disabled(disabled)
     }
 }

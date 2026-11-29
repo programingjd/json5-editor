@@ -8,6 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct SemanticThemeTokens {
     pub colors: ColorTokens,
     pub radius: RadiusTokens,
@@ -17,6 +18,7 @@ pub struct SemanticThemeTokens {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct ColorTokens {
     pub background: Hsla,
     pub foreground: Hsla,
@@ -35,7 +37,11 @@ pub struct ColorTokens {
     pub border: Hsla,
     pub input: Hsla,
     pub ring: Hsla,
-
+    /// Background painted behind selected text.
+    ///
+    /// Selection quads are painted under the glyphs, so this is a translucent
+    /// wash that leaves the text legible. It carries a serde default so
+    /// palettes written before the token existed still load.
     #[serde(default = "ColorTokens::default_selection")]
     pub selection: Hsla,
 }
@@ -47,6 +53,7 @@ impl Default for ColorTokens {
 }
 
 impl ColorTokens {
+    /// Default light palette, aligned with gpui-component's Default Light theme.
     pub fn light() -> Self {
         Self {
             background: hsla(0., 0., 1., 1.),
@@ -70,6 +77,7 @@ impl ColorTokens {
         }
     }
 
+    /// Default dark palette, aligned with gpui-component's Default Dark theme.
     pub fn dark() -> Self {
         Self {
             background: hsla(0., 0., 0.039, 1.),
@@ -93,12 +101,14 @@ impl ColorTokens {
         }
     }
 
+    /// The selection color a palette falls back to when it predates the token.
     fn default_selection() -> Hsla {
         Self::light().selection
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct RadiusTokens {
     pub none: Pixels,
     pub sm: Pixels,
@@ -122,6 +132,7 @@ impl Default for RadiusTokens {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct SpacingTokens {
     pub xxs: Pixels,
     pub xs: Pixels,
@@ -147,13 +158,22 @@ impl Default for SpacingTokens {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct TextStyleToken {
     pub size: Pixels,
     pub line_height: Pixels,
     pub weight: FontWeight,
 }
 
+impl Default for TextStyleToken {
+    /// The body text style, matching [`TypographyTokens::md`].
+    fn default() -> Self {
+        text_style(16., 24.)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct TypographyTokens {
     pub sans: SharedString,
     pub mono: SharedString,
@@ -181,6 +201,7 @@ impl Default for TypographyTokens {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct ShadowTokens {
     pub sm: Vec<BoxShadow>,
     pub md: Vec<BoxShadow>,
@@ -206,7 +227,13 @@ fn text_style(size: f32, line_height: f32) -> TextStyleToken {
 }
 
 fn default_mono_font_family() -> SharedString {
-    "DejaVu Sans Mono".into()
+    if cfg!(target_os = "macos") {
+        "Menlo".into()
+    } else if cfg!(target_os = "windows") {
+        "Consolas".into()
+    } else {
+        "DejaVu Sans Mono".into()
+    }
 }
 
 fn box_shadow(x: f32, y: f32, blur: f32, spread: f32, color: Hsla) -> BoxShadow {

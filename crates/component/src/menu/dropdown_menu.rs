@@ -8,7 +8,9 @@ use gpui::{
 
 use crate::{Selectable, button::Button, menu::PopupMenu, popover::Popover};
 
+/// A dropdown menu trait for buttons and other interactive elements
 pub trait DropdownMenu: Styled + Selectable + InteractiveElement + IntoElement + 'static {
+    /// Create a dropdown menu with the given items, anchored to the TopLeft corner
     fn dropdown_menu(
         self,
         f: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
@@ -16,6 +18,7 @@ pub trait DropdownMenu: Styled + Selectable + InteractiveElement + IntoElement +
         self.dropdown_menu_with_anchor(Anchor::TopLeft, f)
     }
 
+    /// Create a dropdown menu with the given items, anchored to the given corner
     fn dropdown_menu_with_anchor(
         mut self,
         anchor: impl Into<Anchor>,
@@ -57,11 +60,15 @@ where
         }
     }
 
+    /// Set the anchor corner for the dropdown menu popover.
     pub fn anchor(mut self, anchor: impl Into<Anchor>) -> Self {
         self.anchor = anchor.into();
         self
     }
 
+    /// Add a callback to be called when the menu opens or closes.
+    ///
+    /// The `&bool` parameter is the **new open state**.
     pub fn on_open_change(
         mut self,
         callback: impl Fn(&bool, &mut Window, &mut App) + 'static,
@@ -157,17 +164,22 @@ where
                             })
                             .detach();
 
-                        menu.clone()
+                        menu
                     }
                 };
 
-                menu.clone()
+                menu
             })
     }
 }
 
 type TriggerFocusBuild = Box<dyn FnOnce(FocusHandle, &mut Window, &mut App) -> AnyElement>;
 
+/// Registers a focus handle on the trigger's dispatch node without ever
+/// focusing it, so the menu opened from the trigger can resolve its shortcut
+/// hints against the trigger's key contexts on the frame it opens. GPUI looks
+/// a handle up in the previously rendered frame; the trigger was in it when
+/// the menu was not yet.
 struct TriggerFocus {
     id: ElementId,
     build: Option<TriggerFocusBuild>,

@@ -4,7 +4,6 @@ mod inline;
 mod inline_element;
 mod inline_flow;
 mod inline_object;
-
 mod markdown_ext;
 mod node;
 mod range_highlight;
@@ -27,15 +26,18 @@ pub use style::*;
 pub use text_view::*;
 
 pub(crate) fn init(cx: &mut App) {
+    inline::init(cx);
     state::init(cx);
 }
 
+/// Create a new markdown text view with code location as id.
 #[track_caller]
 pub fn markdown(source: impl Into<SharedString>) -> TextView {
     let id: ElementId = ElementId::CodeLocation(*std::panic::Location::caller());
     TextView::markdown(id, source)
 }
 
+/// Create a new html text view with code location as id.
 #[track_caller]
 pub fn html(source: impl Into<SharedString>) -> TextView {
     let id: ElementId = ElementId::CodeLocation(*std::panic::Location::caller());
@@ -73,6 +75,9 @@ impl From<TextView> for Text {
 }
 
 impl Text {
+    /// Set the style for [`TextView`].
+    ///
+    /// Do nothing if this is `String`.
     pub fn style(self, style: TextViewStyle) -> Self {
         match self {
             Self::String(s) => Self::String(s),
@@ -80,6 +85,7 @@ impl Text {
         }
     }
 
+    /// Get the text content.
     #[doc(hidden)]
     pub fn get_text(&self, cx: &App) -> SharedString {
         match self {

@@ -1644,7 +1644,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-base"
-version = "0.9.1"
+version = "0.11.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -1667,6 +1667,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tracing",
+ "unicode-bidi",
  "unicode-linebreak",
  "unicode-segmentation",
  "wasm-bindgen",
@@ -1676,7 +1677,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-component"
-version = "0.9.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "gpui-base",
@@ -1712,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-kit"
-version = "0.9.1"
+version = "0.11.0"
 dependencies = [
  "gpui-base",
  "gpui-component",
@@ -1723,7 +1724,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-kit-assets"
-version = "0.9.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "gpui-pre",

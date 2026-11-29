@@ -1,6 +1,6 @@
 use gpui_kit::base::{
-    Scrollbar,
-    input::{DiagnosticEntry, DiagnosticSeverity, InputScrollbarContext, RopeExt as _},
+    Scrollbar, ScrollbarPlacement,
+    input::{DiagnosticEntry, DiagnosticSeverity, EditorScrollbarContext, RopeExt as _},
 };
 use gpui_kit::component::{input::EditorState, tooltip::Tooltip};
 use gpui_kit::{
@@ -15,8 +15,7 @@ const ERROR_MARKER_HIT_PADDING: Pixels = px(2.);
 
 pub(super) fn render(
     editor: &WeakEntity<EditorState>,
-    scrollbar: Scrollbar,
-    context: &InputScrollbarContext,
+    context: EditorScrollbarContext,
     _: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -41,14 +40,18 @@ pub(super) fn render(
                 .collect()
         })
         .unwrap_or_default();
+    let placement = context.placement();
     ErrorScrollbar {
         editor: editor.clone(),
-        scrollbar: scrollbar
+        placement,
+        scrollbar: Scrollbar::new(&context)
+            .axis(context.axis())
+            .placement(placement)
             .track_clickable_when_hidden(true)
             .styles(|styles| {
-                // Keep the track transparent in every thumb visibility state.
+                // Keep the track transparent and aligned with ErrorScrollbar's marker width.
                 styles
-                    .track(|style| style.bg(transparent_black()))
+                    .track(|style| style.bg(transparent_black()).width(Scrollbar::width()))
                     .track_hover(|style| style.bg(transparent_black()))
                     .track_active(|style| style.bg(transparent_black()))
             })
@@ -61,6 +64,7 @@ pub(super) fn render(
 
 struct ErrorScrollbar {
     editor: WeakEntity<EditorState>,
+    placement: ScrollbarPlacement,
     scrollbar: AnyElement,
     errors: Vec<(f32, DiagnosticEntry)>,
     error_color: Hsla,
@@ -116,8 +120,12 @@ impl Element for ErrorScrollbar {
         self.scrollbar
             .prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
         let width = Scrollbar::width().min(bounds.size.width);
+        let track_left = match self.placement {
+            ScrollbarPlacement::BottomLeft | ScrollbarPlacement::TopLeft => bounds.left(),
+            ScrollbarPlacement::BottomRight | ScrollbarPlacement::TopRight => bounds.right() - width,
+        };
         let track = Bounds::new(
-            point(bounds.right() - width, bounds.top()),
+            point(track_left, bounds.top()),
             size(width, bounds.size.height),
         );
         let scale = window.scale_factor();

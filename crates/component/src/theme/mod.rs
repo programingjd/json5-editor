@@ -73,6 +73,17 @@ fn scrollbar_motion(mode: ScrollbarMode) -> gpui_base::ScrollbarMotion {
         })
 }
 
+/// Windows reveals auto-hidden scrollbars on hover and otherwise always shows
+/// them; macOS reveals auto-hidden ones only while scrolling.
+fn system_scrollbar_mode(auto_hide: bool, is_windows: bool) -> ScrollbarMode {
+    match (auto_hide, is_windows) {
+        (true, true) => ScrollbarMode::Hover,
+        (true, false) => ScrollbarMode::Scrolling,
+        (false, true) => ScrollbarMode::Always,
+        (false, false) => ScrollbarMode::Hover,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Theme {
     pub colors: ThemeColor,
@@ -213,11 +224,10 @@ impl Theme {
     }
 
     pub fn sync_scrollbar_appearance(cx: &mut App) {
-        let mode = if cx.should_auto_hide_scrollbars() {
-            ScrollbarMode::Scrolling
-        } else {
-            ScrollbarMode::Hover
-        };
+        let mode = system_scrollbar_mode(
+            cx.should_auto_hide_scrollbars(),
+            cfg!(target_os = "windows"),
+        );
         Self::set_scrollbar_mode(mode, cx);
     }
 
@@ -238,38 +248,36 @@ impl Theme {
     }
 
     fn base_theme(&self) -> gpui_base::Theme {
-        gpui_base::Theme {
-            appearance: if self.mode.is_dark() {
-                gpui_base::ThemeAppearance::Dark
-            } else {
-                gpui_base::ThemeAppearance::Light
-            },
-            tokens: self.semantic_tokens(),
-            scrollbar: gpui_base::ScrollbarTheme::new()
-                .with_mode(self.scrollbar_mode)
-                .with_motion(scrollbar_motion(self.scrollbar_mode))
-                .with_styles(
-                    gpui_base::ScrollbarStyles::default()
-                        .track(|style| style.bg(self.scrollbar))
-                        .track_hover(|style| style.bg(self.scrollbar))
-                        .track_active(|style| style.bg(self.scrollbar).border_color(self.border))
-                        .thumb(|style| style.bg(self.tokens.scrollbar_thumb).radius(self.radius))
-                        .thumb_hover(|style| {
-                            style
-                                .bg(self.tokens.scrollbar_thumb_hover)
-                                .radius(self.radius)
-                        })
-                        .thumb_active(|style| {
-                            style
-                                .bg(self.tokens.scrollbar_thumb_hover)
-                                .radius(self.radius)
-                        }),
-                ),
-            resizable: gpui_base::ResizableTheme {
-                handle: Some(self.border),
-                active_handle: Some(self.drag_border),
-            },
-        }
+        let mut theme = gpui_base::Theme::default();
+        theme.appearance = if self.mode.is_dark() {
+            gpui_base::ThemeAppearance::Dark
+        } else {
+            gpui_base::ThemeAppearance::Light
+        };
+        theme.tokens = self.semantic_tokens();
+        theme.scrollbar = gpui_base::ScrollbarTheme::new()
+            .with_mode(self.scrollbar_mode)
+            .with_motion(scrollbar_motion(self.scrollbar_mode))
+            .with_styles(
+                gpui_base::ScrollbarStyles::default()
+                    .track(|style| style.bg(self.scrollbar))
+                    .track_hover(|style| style.bg(self.scrollbar))
+                    .track_active(|style| style.bg(self.scrollbar).border_color(self.border))
+                    .thumb(|style| style.bg(self.tokens.scrollbar_thumb).radius(self.radius))
+                    .thumb_hover(|style| {
+                        style
+                            .bg(self.tokens.scrollbar_thumb_hover)
+                            .radius(self.radius)
+                    })
+                    .thumb_active(|style| {
+                        style
+                            .bg(self.tokens.scrollbar_thumb_hover)
+                            .radius(self.radius)
+                    }),
+            );
+        theme.resizable.handle = Some(self.border);
+        theme.resizable.active_handle = Some(self.drag_border);
+        theme
     }
 
     pub fn sync_base(cx: &mut App) {
@@ -297,13 +305,13 @@ impl Theme {
     }
 
     pub fn semantic_tokens(&self) -> SemanticThemeTokens {
-        SemanticThemeTokens {
-            colors: self.color_tokens(),
-            radius: self.radius_tokens(),
-            spacing: self.spacing_tokens(),
-            typography: self.typography_tokens(),
-            shadow: self.shadow_tokens(),
-        }
+        let mut tokens = SemanticThemeTokens::default();
+        tokens.colors = self.color_tokens();
+        tokens.radius = self.radius_tokens();
+        tokens.spacing = self.spacing_tokens();
+        tokens.typography = self.typography_tokens();
+        tokens.shadow = self.shadow_tokens();
+        tokens
     }
 
     pub fn motion_tokens(&self) -> &MotionTokens {
@@ -311,26 +319,26 @@ impl Theme {
     }
 
     pub fn color_tokens(&self) -> ColorTokens {
-        ColorTokens {
-            background: self.background,
-            foreground: self.foreground,
-            surface: self.popover,
-            surface_foreground: self.popover_foreground,
-            primary: self.primary,
-            primary_foreground: self.primary_foreground,
-            secondary: self.secondary,
-            secondary_foreground: self.secondary_foreground,
-            muted: self.muted,
-            muted_foreground: self.muted_foreground,
-            accent: self.accent,
-            accent_foreground: self.accent_foreground,
-            destructive: self.danger,
-            destructive_foreground: self.danger_foreground,
-            border: self.border,
-            input: self.input,
-            ring: self.ring,
-            selection: self.selection,
-        }
+        let mut colors = ColorTokens::default();
+        colors.background = self.background;
+        colors.foreground = self.foreground;
+        colors.surface = self.popover;
+        colors.surface_foreground = self.popover_foreground;
+        colors.primary = self.primary;
+        colors.primary_foreground = self.primary_foreground;
+        colors.secondary = self.secondary;
+        colors.secondary_foreground = self.secondary_foreground;
+        colors.muted = self.muted;
+        colors.muted_foreground = self.muted_foreground;
+        colors.accent = self.accent;
+        colors.accent_foreground = self.accent_foreground;
+        colors.destructive = self.danger;
+        colors.destructive_foreground = self.danger_foreground;
+        colors.border = self.border;
+        colors.input = self.input;
+        colors.ring = self.ring;
+        colors.selection = self.selection;
+        colors
     }
 
     pub fn radius_full(&self) -> Pixels {
@@ -354,14 +362,14 @@ impl Theme {
     }
 
     pub fn radius_tokens(&self) -> RadiusTokens {
-        RadiusTokens {
-            none: px(0.),
-            sm: self.radius / 2.,
-            md: self.radius,
-            lg: self.radius_lg,
-            xl: self.radius * 2.,
-            full: self.radius_full(),
-        }
+        let mut radius = RadiusTokens::default();
+        radius.none = px(0.);
+        radius.sm = self.radius / 2.;
+        radius.md = self.radius;
+        radius.lg = self.radius_lg;
+        radius.xl = self.radius * 2.;
+        radius.full = self.radius_full();
+        radius
     }
 
     pub fn spacing_tokens(&self) -> SpacingTokens {

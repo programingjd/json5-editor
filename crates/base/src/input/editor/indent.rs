@@ -1,4 +1,4 @@
-use crate::input::InputModeKind;
+use crate::input::{EditorLineNumberRenderer, InputModeKind};
 use crate::input::{
     Indent, IndentInline, InputBaseState, Outdent, OutdentInline, RopeExt, cursor::CursorSelection,
     element::TextElement, layout::LastLayout, mode::LayoutMode,
@@ -11,8 +11,9 @@ use ropey::RopeSlice;
 
 #[derive(Debug, Copy, Clone)]
 pub struct TabSize {
+    /// Default is 2
     pub tab_size: usize,
-
+    /// Set true to use `\t` as tab indent, default is false
     pub hard_tabs: bool,
 }
 
@@ -34,11 +35,16 @@ impl TabSize {
         }
     }
 
+    /// Count the indent size of the line in spaces.
     pub fn indent_count(&self, line: &RopeSlice) -> usize {
         let mut count = 0;
         for ch in line.chars() {
             match ch {
-                '\t' => count += self.tab_size,
+                '\t' => {
+                    if self.tab_size > 0 {
+                        count += self.tab_size - count % self.tab_size;
+                    }
+                }
                 ' ' => count += 1,
                 _ => break,
             }
@@ -48,6 +54,10 @@ impl TabSize {
 }
 
 impl LayoutMode {
+    /// Whether this layout indents blocks.
+    ///
+    /// Callers gate this on the input being multi-line: indenting a one-line
+    /// text field has nothing to indent.
     #[inline]
     pub(super) fn is_indentable(&self) -> bool {
         matches!(
@@ -74,7 +84,8 @@ impl LayoutMode {
     }
 }
 
-impl<M: InputModeKind> TextElement<M> {
+impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+    /// Measure the indent width in pixels for given column count.
     fn measure_indent_width(&self, style: &TextStyle, column: usize, window: &Window) -> Pixels {
         let font_size = style.font_size.to_pixels(window.rem_size());
         let layout = window.text_system().shape_line(
@@ -112,7 +123,7 @@ impl<M: InputModeKind> TextElement<M> {
         let tab_size = state.mode.tab_size();
         let line_height = last_layout.line_height;
         let mut builder = PathBuilder::stroke(px(1.));
-        let mut offset_y = last_layout.visible_top;
+        let mut row_offset: isize = 0;
         let mut last_indents = vec![];
 
         for (&buffer_line, line_layout) in last_layout
@@ -120,9 +131,8 @@ impl<M: InputModeKind> TextElement<M> {
             .iter()
             .zip(last_layout.lines.iter())
         {
+            let offset_y = last_layout.local_row_y(row_offset);
             let line = state.text.slice_line(buffer_line);
-            // A logical line can occupy several visual rows. Carry its scope
-            // guides through every continuation, using the same height as text.
             let height = line_layout.size(line_height).height;
             let mut current_indents = vec![];
             if line.len() > 0 {
@@ -149,7 +159,7 @@ impl<M: InputModeKind> TextElement<M> {
                 current_indents = last_indents.clone();
             }
 
-            offset_y += height;
+            row_offset += line_layout.wrapped_lines.len() as isize;
             last_indents = current_indents;
         }
 
@@ -159,6 +169,7 @@ impl<M: InputModeKind> TextElement<M> {
     }
 }
 
+/// Indent guides are a code-editor affordance.
 impl InputBaseState<crate::input::EditorMode> {
     pub fn set_indent_guide_offset(&mut self, offset: Pixels, cx: &mut Context<Self>) {
         if self.indent_guide_offset != offset {
@@ -167,6 +178,7 @@ impl InputBaseState<crate::input::EditorMode> {
         }
     }
 
+    /// Set whether to show indent guides, default is true.
     #[doc(hidden)]
     pub fn indent_guides(mut self, indent_guides: bool) -> Self {
         if let LayoutMode::CodeEditor {
@@ -178,6 +190,7 @@ impl InputBaseState<crate::input::EditorMode> {
         self
     }
 
+    /// Set indent guides at runtime.
     pub fn set_indent_guides(
         &mut self,
         indent_guides: bool,
@@ -238,6 +251,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.apply_indent(IndentDirection::Outdent, block, window, cx);
     }
 
+    /// Apply an indent or outdent across all selections as one batch edit.
+    ///
+    /// A batch keeps the whole operation a single undo transaction (instead of
+    /// one push per line) and restores the correct multi-selection extents on
+    /// undo/redo.
     fn apply_indent(
         &mut self,
         direction: IndentDirection,
@@ -280,6 +298,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
+    /// Build the per-line edits and resulting selections for a block
+    /// indent/outdent across every selection.
     fn compute_block_indent(
         &self,
         direction: IndentDirection,
@@ -348,6 +368,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         (edits, new_selections)
     }
 
+    /// Build the per-cursor edits and resulting cursors for a collapsed inline
+    /// indent/outdent.
     fn compute_inline_indent(
         &self,
         direction: IndentDirection,
@@ -432,7 +454,9 @@ enum IndentDirection {
     Outdent,
 }
 
+/// Tab size only means something where there is more than one line to indent.
 impl<M: crate::input::MultiLineMode> InputBaseState<M> {
+    /// Set the tab size for the input.
     #[doc(hidden)]
     pub fn tab_size(mut self, tab: TabSize) -> Self {
         match &mut self.mode {

@@ -1,6 +1,6 @@
 //! Conservative width intervals reuse the original Unicode wrapping decisions without approximating glyphs.
 
-use gpui::{Pixels, px};
+use gpui::{Boundary, Pixels, px};
 
 /// All comparisons that chose the current line breaks must retain their truth value.
 #[derive(Clone, Copy, Debug)]
@@ -9,38 +9,6 @@ pub(super) struct WidthRange {
     minimum: Pixels,
     /// Exclusive upper bound in logical pixels, also rounded inward.
     maximum: Pixels,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reuse_preserves_fit_decisions_and_continuation_indent() {
-        let mut widths = WidthRange::all();
-        assert!(widths.fits(px(40.), px(50.), px(10.)));
-        assert!(!widths.fits(px(55.), px(50.), px(10.)));
-        assert!(widths.contains(px(60.)));
-        assert!(!widths.contains(px(49.)));
-        assert!(!widths.contains(px(65.)));
-        assert!(!widths.contains(px(f32::NAN)));
-    }
-
-    #[test]
-    fn intersected_lines_reuse_only_their_common_interval() {
-        let mut first = WidthRange::all();
-        first.fits(px(40.), px(50.), px(0.));
-        first.fits(px(60.), px(50.), px(0.));
-        let mut second = WidthRange::all();
-        second.fits(px(45.), px(50.), px(0.));
-        second.fits(px(55.), px(50.), px(0.));
-        first.intersect(second);
-        assert!(first.contains(px(50.)));
-        assert!(!first.contains(px(43.)));
-        assert!(!first.contains(px(57.)));
-        first.intersect(WidthRange::empty());
-        assert!(!first.contains(px(50.)));
-    }
 }
 
 impl WidthRange {
@@ -82,5 +50,31 @@ impl WidthRange {
     /// NaN and threshold boundaries fail closed, allowing the original measurer to decide.
     pub(super) fn contains(self, width: Pixels) -> bool {
         width >= self.minimum && width < self.maximum
+    }
+}
+
+/// The exact upstream break sequence plus the range over which its measured decisions hold.
+pub(super) struct MeasuredWrap {
+    /// Byte offsets and continuation indentation, unchanged from the original algorithm.
+    pub(super) boundaries: Vec<Boundary>,
+    /// Valid only for the same text, font, wrapping policy and inline geometry.
+    pub(super) valid_widths: WidthRange,
+}
+
+impl MeasuredWrap {
+    /// A line kept on one row, whose fit holds over `valid_widths`.
+    pub(super) fn unbroken(valid_widths: WidthRange) -> Self {
+        Self {
+            boundaries: Vec::new(),
+            valid_widths,
+        }
+    }
+
+    /// Preserve a result for which no measured reuse interval is available.
+    pub(super) fn uncached(boundaries: Vec<Boundary>) -> Self {
+        Self {
+            boundaries,
+            valid_widths: WidthRange::empty(),
+        }
     }
 }

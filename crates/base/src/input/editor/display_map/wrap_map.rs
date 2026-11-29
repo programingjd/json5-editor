@@ -124,6 +124,14 @@ impl WrapMap {
         self.wrapper.set_wrapping_indent(wrapping_indent, cx)
     }
 
+    pub(super) fn set_tab_size(&mut self, tab_size: usize, cx: &mut App) -> bool {
+        self.wrapper.set_tab_size(tab_size, cx)
+    }
+
+    pub(super) fn prepare_wrap_width(&mut self, wrap_width: Pixels) {
+        self.wrapper.prepare_wrap_width(wrap_width);
+    }
+
     pub(super) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) -> bool {
         self.wrapper.set_font(font, font_size, cx)
     }

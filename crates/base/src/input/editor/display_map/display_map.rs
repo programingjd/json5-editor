@@ -187,6 +187,14 @@ impl DisplayMap {
         self.fold_map.fold_candidates()
     }
 
+    pub(crate) fn set_folded_lines(&mut self, start_lines: impl IntoIterator<Item = usize>) {
+        self.fold_map.clear_folds();
+        for line in start_lines {
+            self.fold_map.set_folded(line, true);
+        }
+        self.rebuild_fold_projection();
+    }
+
     pub(crate) fn set_scope_folded(
         &mut self,
         scope: FoldRange,
@@ -293,6 +301,24 @@ impl DisplayMap {
         }
     }
 
+    pub(crate) fn set_tab_size(&mut self, tab_size: usize, cx: &mut App) {
+        if self.wrap_map.set_tab_size(tab_size, cx) {
+            self.rebuild_fold_projection();
+        }
+    }
+
+    pub(crate) fn wrap_width(&self) -> Option<Pixels> {
+        self.wrap_map.wrapper().wrap_width()
+    }
+
+    pub(crate) fn prepare_wrap_width(&mut self, wrap_width: Pixels) {
+        self.wrap_map.prepare_wrap_width(wrap_width);
+    }
+
+    pub(crate) fn font(&self) -> (&Font, Pixels) {
+        self.wrap_map.wrapper().font()
+    }
+
     pub fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
         if self.wrap_map.set_font(font, font_size, cx) {
             self.rebuild_fold_projection();
@@ -328,7 +354,8 @@ impl DisplayMap {
 
     pub(crate) fn offset_to_display_row(&self, offset: usize, line_end_affinity: bool) -> usize {
         let point = self.offset_to_wrap_display_point_with_affinity(offset, line_end_affinity);
-        self.nearest_visible_display_row(point.row)
+        self.wrap_row_to_display_row(point.row)
+            .unwrap_or_else(|| self.nearest_visible_display_row(point.row))
     }
 
     #[inline]

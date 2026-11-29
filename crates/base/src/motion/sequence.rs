@@ -2,6 +2,7 @@ use gpui::{App, ElementId, Window};
 
 use super::{Instant, Interpolate, MotionStatus, Transition, TransitionId};
 
+/// One target of a [`Sequence`] and the transition that reaches it.
 #[derive(Clone)]
 pub struct SequenceStep<T> {
     target: T,
@@ -22,6 +23,7 @@ impl<T> SequenceStep<T> {
     }
 }
 
+/// What a [`Sequence`] reports for the current frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SequenceSample<T> {
     value: T,
@@ -30,6 +32,7 @@ pub struct SequenceSample<T> {
 }
 
 impl<T> SequenceSample<T> {
+    /// The interpolated value for this frame.
     pub fn value(&self) -> &T {
         &self.value
     }
@@ -38,10 +41,15 @@ impl<T> SequenceSample<T> {
         self.value
     }
 
+    /// The index of the step being played. A finished sequence reports its
+    /// last step; an empty one reports `0`.
     pub fn step(&self) -> usize {
         self.step
     }
 
+    /// The status of the step being played. `Finished` is reported only once
+    /// the last step has completed: a step that hands over to the next one
+    /// reports that next step's `Delayed` or `Running` instead.
     pub fn status(&self) -> MotionStatus {
         self.status
     }
@@ -55,6 +63,31 @@ impl<T> SequenceSample<T> {
     }
 }
 
+/// A chain of value transitions, each starting when the previous one ends.
+///
+/// A sequence begins at `from` on the frame it is first sampled and runs its
+/// steps in order. A step ends at an absolute instant — its start plus its
+/// delay and duration — and the next step starts at that same instant, so a
+/// frame that lands past a boundary samples the next step where it would have
+/// been rather than starting it late. Steps of zero duration complete within
+/// the frame that reaches them.
+///
+/// State is keyed by `id` exactly as [`super::transition`] keys its own, and
+/// the sequence plays once per key. Re-rendering with the same ID continues
+/// it; to replay, include an application-owned generation in the ID, for
+/// example `("toast-enter", generation)`.
+///
+/// A step's target and transition are captured when the step starts. Handing
+/// the step being played a different target restarts the sequence: it begins
+/// again at its first step from the value sampled at that instant, as a
+/// retargeted transition continues from its current value. Steps other than
+/// the one being played are read when the sequence reaches them and are not
+/// compared, so a change to an earlier step has no effect on its own. A
+/// sequence does not reverse; play a second sequence back to the start under
+/// its own key when that is wanted.
+///
+/// Under reduced motion the sequence adopts its last target at once, reports
+/// `Finished`, and requests no frame.
 #[derive(Clone)]
 pub struct Sequence<T> {
     id: TransitionId,
@@ -66,6 +99,7 @@ impl<T> Sequence<T>
 where
     T: Interpolate + PartialEq + 'static,
 {
+    /// Starts a sequence at `from`, with no steps yet.
     pub fn new(id: impl Into<TransitionId>, from: T) -> Self {
         Self {
             id: id.into(),
@@ -74,11 +108,13 @@ where
         }
     }
 
+    /// Appends a step that transitions to `target` once the previous step ends.
     pub fn with_step(mut self, target: T, transition: Transition) -> Self {
         self.steps.push(SequenceStep::new(target, transition));
         self
     }
 
+    /// Appends steps built elsewhere, in order.
     pub fn with_steps(mut self, steps: impl IntoIterator<Item = SequenceStep<T>>) -> Self {
         self.steps.extend(steps);
         self
@@ -92,6 +128,7 @@ where
         &self.steps
     }
 
+    /// Samples the sequence and requests a frame while a step is active.
     pub fn sample(self, window: &mut Window, cx: &mut App) -> SequenceSample<T> {
         let Some(last) = self.steps.last() else {
             return SequenceSample {
@@ -171,6 +208,8 @@ where
     }
 }
 
+/// The step a sequence is playing, complete enough to sample without the
+/// caller's steps: those are only needed to hand over to the next one.
 #[derive(Clone)]
 struct SequenceState<T> {
     step: usize,
@@ -203,6 +242,9 @@ impl<T: Interpolate> SequenceState<T> {
             .interpolate(&self.target, self.transition.sample(progress))
     }
 
+    /// Starts the next step where this finished one ended. The caller has
+    /// checked that this step is finished and is not the last, so the end lies
+    /// no later than `now` and the addition cannot overflow the clock.
     fn hand_over(&self, steps: &[SequenceStep<T>]) -> Self {
         Self::start(
             self.step + 1,

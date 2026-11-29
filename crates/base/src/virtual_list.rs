@@ -25,16 +25,19 @@ use gpui::{
 };
 use smallvec::SmallVec;
 
-use crate::AxisExt;
+use crate::{AxisExt, InteractiveElementExt as _};
 
 struct VirtualListScrollHandleState {
     axis: Axis,
     items_count: usize,
-
+    /// Content bounds size (excluding padding and border) from the last frame.
     last_content_size: Option<Size<Pixels>>,
     pub deferred_scroll_to_item: Option<DeferredScrollToItem>,
 }
 
+/// A scroll handle for [`VirtualList`].
+///
+/// See also [`ScrollHandle`].
 #[derive(Clone)]
 pub struct VirtualListScrollHandle {
     state: Rc<RefCell<VirtualListScrollHandleState>>,
@@ -82,6 +85,7 @@ impl Deref for VirtualListScrollHandle {
 }
 
 impl VirtualListScrollHandle {
+    /// Create a new VirtualListScrollHandle.
     pub fn new() -> Self {
         VirtualListScrollHandle {
             state: Rc::new(RefCell::new(VirtualListScrollHandleState {
@@ -94,14 +98,17 @@ impl VirtualListScrollHandle {
         }
     }
 
+    /// Get the base scroll handle.
     pub fn base_handle(&self) -> &ScrollHandle {
         &self.base_handle
     }
 
+    /// Scroll to the item at the given index.
     pub fn scroll_to_item(&self, ix: usize, strategy: ScrollStrategy) {
         self.scroll_to_item_with_offset(ix, strategy, 0);
     }
 
+    /// Scroll to the item at the given index, with an additional offset items.
     fn scroll_to_item_with_offset(&self, ix: usize, strategy: ScrollStrategy, offset: usize) {
         let mut state = self.state.borrow_mut();
         state.deferred_scroll_to_item = Some(DeferredScrollToItem {
@@ -112,12 +119,22 @@ impl VirtualListScrollHandle {
         });
     }
 
+    /// Scrolls to the bottom of the list.
     pub fn scroll_to_bottom(&self) {
         let items_count = self.state.borrow().items_count;
         self.scroll_to_item(items_count.saturating_sub(1), ScrollStrategy::Top);
     }
 }
 
+/// Create a [`VirtualList`] in vertical direction.
+///
+/// This is like `uniform_list` in GPUI, but support two axis.
+///
+/// The `item_sizes` is the size of each row. Only the `height` is used; `width` is inferred
+/// by measuring the item selected with [`VirtualList::with_item_to_measure_index`], defaulting
+/// to the first item.
+///
+/// See also [`h_virtual_list`]
 #[inline]
 pub fn v_virtual_list<R, V>(
     view: Entity<V>,
@@ -132,6 +149,13 @@ where
     virtual_list(view, id, Axis::Vertical, item_sizes, f)
 }
 
+/// Create a [`VirtualList`] in horizontal direction.
+///
+/// The `item_sizes` is the size of each column. Only the `width` is used; `height` is inferred
+/// by measuring the item selected with [`VirtualList::with_item_to_measure_index`], defaulting
+/// to the first item.
+///
+/// See also [`v_virtual_list`]
 #[inline]
 pub fn h_virtual_list<R, V>(
     view: Entity<V>,
@@ -176,6 +200,7 @@ where
             .id(id)
             .size_full()
             .overflow_scroll()
+            .lock_scroll_axis()
             .track_scroll(&scroll_handle),
         scroll_handle,
         items_count: item_sizes.len(),
@@ -183,9 +208,11 @@ where
         render_items: Box::new(render_range),
         sizing_behavior: ListSizingBehavior::default(),
         item_to_measure_index: 0,
+        measure_cross_axis: true,
     }
 }
 
+/// VirtualList component for rendering a large number of differently sized items.
 pub struct VirtualList {
     id: ElementId,
     axis: Axis,
@@ -198,6 +225,9 @@ pub struct VirtualList {
     >,
     sizing_behavior: ListSizingBehavior,
     item_to_measure_index: usize,
+    /// Whether to render and lay out an item each frame to infer the
+    /// cross-axis content size.
+    measure_cross_axis: bool,
 }
 
 impl Styled for VirtualList {
@@ -213,20 +243,31 @@ impl VirtualList {
         self
     }
 
+    /// Set the sizing behavior for the list.
     pub fn with_sizing_behavior(mut self, behavior: ListSizingBehavior) -> Self {
         self.sizing_behavior = behavior;
         self
     }
 
+    /// Set the item index used to infer the list's cross-axis size.
     pub fn with_item_to_measure_index(mut self, index: usize) -> Self {
         self.item_to_measure_index = index;
         self
     }
 
+    /// Specify for table.
+    ///
+    /// Table is special, because the `scroll_handle` is based on Table head (That is not a virtual list).
+    ///
+    /// Such a list only follows the shared handle along its axis and never
+    /// scrolls across it: it fills the size its parent gives it, so the
+    /// cross-axis content size is not measured. That saves rendering and
+    /// laying out one extra item per list every frame, i.e. one per table row.
     #[doc(hidden)]
     pub fn with_scroll_handle(mut self, scroll_handle: &VirtualListScrollHandle) -> Self {
         self.base = div().id(self.id.clone()).size_full();
         self.scroll_handle = scroll_handle.clone();
+        self.measure_cross_axis = false;
         self
     }
 
@@ -279,13 +320,14 @@ impl VirtualList {
         scroll_offset
     }
 
+    /// Ref from: https://github.com/zed-industries/zed/blob/83f9f9d9e3f5914392cab9a09e3472711a1d7b38/crates/gpui/src/elements/uniform_list.rs#L660
     fn measure_item(
         &self,
         list_width: Option<Pixels>,
         window: &mut Window,
         cx: &mut App,
     ) -> Size<Pixels> {
-        if self.items_count == 0 {
+        if self.items_count == 0 || !self.measure_cross_axis {
             return Size::default();
         }
 
@@ -304,14 +346,21 @@ impl VirtualList {
     }
 }
 
+/// Frame state used by the [VirtualItem].
 pub struct VirtualListFrameState {
+    /// Visible items to be painted.
     items: SmallVec<[AnyElement; 32]>,
     size_layout: ItemSizeLayout,
 }
 
+/// Per-item sizes along the list axis, gap included, and their prefix sums.
+///
+/// Shared between the element state and the frame state so that carrying
+/// them across a frame is a reference count, not a copy of every item.
 #[derive(Default, Clone)]
 pub struct ItemSizeLayout {
     items_sizes: Rc<Vec<Size<Pixels>>>,
+    axis_and_gap: Option<(Axis, Pixels)>,
     content_size: Size<Pixels>,
     sizes: Rc<[Pixels]>,
     origins: Rc<[Pixels]>,
@@ -319,6 +368,8 @@ pub struct ItemSizeLayout {
 }
 
 impl ItemSizeLayout {
+    /// The bounds of item `ix` in the list's content space: offset from the
+    /// content origin along the list axis, filling it on the other.
     fn item_bounds(
         &self,
         ix: usize,
@@ -340,6 +391,10 @@ impl ItemSizeLayout {
     }
 }
 
+/// The items that intersect `viewport` along the list axis, plus one item of
+/// overdraw past its end, given each item's origin and size (gap included).
+///
+/// Both edges are binary searches.
 fn visible_range(origins: &[Pixels], sizes: &[Pixels], viewport: Range<Pixels>) -> Range<usize> {
     let count = origins.len();
     // Item ends grow with the index, so the first item ending past `edge` is
@@ -430,8 +485,11 @@ impl Element for VirtualList {
                             .along(self.axis)
                             .to_pixels(font_size.into(), rem_size);
 
-                        if state.items_sizes != self.item_sizes {
+                        if state.items_sizes != self.item_sizes
+                            || state.axis_and_gap != Some((self.axis, gap))
+                        {
                             state.items_sizes = self.item_sizes.clone();
+                            state.axis_and_gap = Some((self.axis, gap));
                             // Prepare each item's size by axis
                             state.sizes = self
                                 .item_sizes
@@ -496,7 +554,7 @@ impl Element for VirtualList {
                                                     }
                                                 },
                                             );
-                                            size.height = known_dimensions.width.unwrap_or(
+                                            size.height = known_dimensions.height.unwrap_or(
                                                 match available_space.height {
                                                     AvailableSpace::Definite(x) => x,
                                                     AvailableSpace::MinContent

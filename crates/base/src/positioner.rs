@@ -6,30 +6,37 @@
 
 use gpui::{
     Anchor, AnyElement, App, Bounds, Decorations, Display, Edges, Element, GlobalElementId,
-    Half as _, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels,
-    Point, Position, Size, Style, Window, point, px,
+    Half as _, HitboxBehavior, InspectorElementId, LayoutId, ParentElement, Pixels, Point,
+    Position, Size, Style, Window, point, px,
 };
 
-use crate::Placement;
+use crate::{LayoutDirection, Placement};
 use std::{cell::Cell, rc::Rc};
 
+/// Alignment of a popup along the side it is placed on.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Align {
+    /// Align with the trigger's leading edge.
     Start,
-
+    /// Center on the trigger.
     #[default]
     Center,
-
+    /// Align with the trigger's trailing edge.
     End,
 }
 
+/// How a popup derives its position.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Strategy {
+    /// Place `anchor`'s corner of the popup at `position`, then clamp into the
+    /// viewport. This reproduces GPUI's `anchored` corner behavior and does not
+    /// flip to the opposite side.
     Corner {
         anchor: Anchor,
         position: Point<Pixels>,
     },
-
+    /// Place the popup on `placement`'s side of the trigger, flipping to the
+    /// opposite side when it does not fit, then clamp into the viewport.
     Side {
         trigger_bounds: Bounds<Pixels>,
         placement: Option<Placement>,
@@ -38,13 +45,33 @@ enum Strategy {
     },
 }
 
+impl Align {
+    /// The physical alignment along the horizontal axis: `Start` is the
+    /// left edge in LTR and the right edge in RTL.
+    fn horizontal(self, direction: LayoutDirection) -> Self {
+        match (self, direction) {
+            (Align::Start, LayoutDirection::Rtl) => Align::End,
+            (Align::End, LayoutDirection::Rtl) => Align::Start,
+            (align, _) => align,
+        }
+    }
+}
+
+/// The bounds a popup resolved to, and the side it ended up on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedPosition {
+    /// Final popup bounds in window coordinates.
     pub bounds: Bounds<Pixels>,
-
+    /// The side the popup was placed on. `None` for corner positioning, which
+    /// has no notion of a side.
     pub placement: Option<Placement>,
 }
 
+/// An unstyled element that positions its children as an anchored popup.
+///
+/// This owns measurement, side selection, alignment, and viewport clamping. It
+/// installs no presentation of its own and adds no wrapper element around its
+/// children.
 pub struct Positioner {
     strategy: Strategy,
     corner_position: Option<Rc<Cell<Point<Pixels>>>>,
@@ -60,6 +87,7 @@ pub struct PositionerState {
 }
 
 impl Positioner {
+    /// Places the popup on a side of `trigger_bounds`, flipping when needed.
     pub fn side(trigger_bounds: Bounds<Pixels>) -> Self {
         Self {
             strategy: Strategy::Side {
@@ -76,6 +104,11 @@ impl Positioner {
         }
     }
 
+    /// Places `anchor`'s corner of the popup at `position`.
+    ///
+    /// This is the corner-anchoring path used by triggers that were written
+    /// against GPUI's `anchored` element. It clamps into the viewport without
+    /// changing the requested anchor.
     pub fn corner(anchor: Anchor, position: Point<Pixels>) -> Self {
         Self {
             strategy: Strategy::Corner { anchor, position },
@@ -87,6 +120,10 @@ impl Positioner {
         }
     }
 
+    /// Updates the requested corner position.
+    ///
+    /// This is useful when an animation moves an already-composed popup. It
+    /// has no effect on a side-positioned popup.
     pub fn position(mut self, position: Point<Pixels>) -> Self {
         if let Strategy::Corner {
             position: current, ..
@@ -97,6 +134,7 @@ impl Positioner {
         self
     }
 
+    /// Sets the preferred side. Only meaningful for [`Positioner::side`].
     pub fn placement(mut self, placement: Placement) -> Self {
         if let Strategy::Side {
             placement: slot, ..
@@ -107,6 +145,8 @@ impl Positioner {
         self
     }
 
+    /// Sets the alignment along the chosen side. Only meaningful for
+    /// [`Positioner::side`].
     pub fn align(mut self, align: Align) -> Self {
         if let Strategy::Side { align: slot, .. } = &mut self.strategy {
             *slot = align;
@@ -114,6 +154,8 @@ impl Positioner {
         self
     }
 
+    /// Sets the gap between the trigger and the popup. Only meaningful for
+    /// [`Positioner::side`].
     pub fn offset(mut self, offset: Pixels) -> Self {
         if let Strategy::Side { offset: slot, .. } = &mut self.strategy {
             *slot = offset;
@@ -127,22 +169,40 @@ impl Positioner {
         self
     }
 
+    /// Observe resolved geometry before children prepaint.
     pub fn on_position(mut self, callback: impl Fn(ResolvedPosition) + 'static) -> Self {
         self.on_position = Some(Box::new(callback));
         self
     }
 
+    /// Blocks the mouse over the positioned popup.
+    ///
+    /// Off by default, because a tooltip that swallowed the pointer would
+    /// un-hover the very trigger keeping it open. An interactive surface — a
+    /// popover, a menu, a dropdown — wants it on: what the surface covers is
+    /// the surface's, not the panel underneath.
     pub fn occlude(mut self) -> Self {
         self.occlude = true;
         self
     }
 
+    /// Sets the minimum distance kept between the popup and the viewport edge.
     pub fn margin(mut self, margin: Pixels) -> Self {
         self.margin = margin;
         self
     }
 }
 
+/// The part of the window's viewport that is frame rather than content, per
+/// side.
+///
+/// A window drawn with client-side decorations pads its content by the client
+/// inset to make room for a shadow, except along an edge that is tiled against
+/// the screen, where the frame draws no shadow and the content runs to the
+/// viewport edge. `Window::client_inset` is the one value on every side (the
+/// platform needs it stable across tiling changes to size the window), so the
+/// tiling is what says where it actually applies. A server-decorated window
+/// has no frame of its own.
 fn frame_insets(decorations: Decorations, client_inset: Pixels) -> Edges<Pixels> {
     match decorations {
         Decorations::Server => Edges::default(),
@@ -155,11 +215,20 @@ fn frame_insets(decorations: Decorations, client_inset: Pixels) -> Edges<Pixels>
     }
 }
 
-fn resolve(
+/// Resolves the bounds of a popup of `popup_size`.
+///
+/// Side placement picks the preferred side when the popup fits, otherwise the
+/// opposite side, otherwise whichever side has more room. The result is always
+/// clamped into the viewport, keeping `margin` from each edge.
+
+/// [`resolve`] for a layout direction: horizontal [`Align::Start`] and
+/// [`Align::End`] follow it, while [`Placement`] sides stay physical.
+fn resolve_in(
     strategy: Strategy,
     popup_size: Size<Pixels>,
     viewport_size: Size<Pixels>,
     margin: Edges<Pixels>,
+    direction: LayoutDirection,
 ) -> ResolvedPosition {
     match strategy {
         Strategy::Corner { anchor, position } => ResolvedPosition {
@@ -178,7 +247,14 @@ fn resolve(
         } => {
             let placement =
                 resolve_placement(trigger_bounds, popup_size, viewport_size, margin, placement);
-            let origin = side_origin(trigger_bounds, popup_size, placement, align, offset);
+            let origin = side_origin(
+                trigger_bounds,
+                popup_size,
+                placement,
+                align,
+                offset,
+                direction,
+            );
             ResolvedPosition {
                 bounds: clamp(Bounds::new(origin, popup_size), viewport_size, margin),
                 placement: Some(placement),
@@ -227,8 +303,9 @@ fn side_origin(
     placement: Placement,
     align: Align,
     offset: Pixels,
+    direction: LayoutDirection,
 ) -> Point<Pixels> {
-    let aligned_x = match align {
+    let aligned_x = match align.horizontal(direction) {
         Align::Start => trigger_bounds.left(),
         Align::Center => trigger_bounds.center().x - popup_size.width.half(),
         Align::End => trigger_bounds.right() - popup_size.width,
@@ -346,11 +423,12 @@ impl Element for Positioner {
         {
             *position = tracked.get();
         }
-        let position = resolve(
+        let position = resolve_in(
             strategy,
             popup_size,
             window.viewport_size(),
             frame.map(|inset| *inset + self.margin),
+            LayoutDirection::global(cx),
         );
         if let Some(callback) = &self.on_position {
             callback(position);
@@ -387,7 +465,7 @@ impl Element for Positioner {
     }
 }
 
-impl IntoElement for Positioner {
+impl gpui::IntoElement for Positioner {
     type Element = Self;
 
     fn into_element(self) -> Self::Element {

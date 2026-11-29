@@ -151,12 +151,9 @@ impl Json5EditorApp {
             state.set_gutter_reserved_digits(Some(7), cx);
             state.set_gutter_line_number_font_size(Some(GUTTER_LINE_NUMBER_FONT_SIZE), cx);
             state.set_indent_guide_offset(px(-3.), cx);
-            state.set_scrollbar_renderer(
-                Some(Rc::new(move |scrollbar, context, window, cx| {
-                    error_scrollbar::render(&editor_for_scrollbar, scrollbar, context, window, cx)
-                })),
-                cx,
-            );
+            state.set_scrollbar_renderer(Some(Rc::new(move |context, window, cx| {
+                error_scrollbar::render(&editor_for_scrollbar, context, window, cx)
+            })));
         });
 
         let save_overlay = save_overlay::SaveOverlay::new(&editor, filename.clone(), window, cx);

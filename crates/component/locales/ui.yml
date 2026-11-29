@@ -101,6 +101,8 @@ List:
   search_placeholder:
     en: Search...
 Input:
+  Clear:
+    en: Clear
   Decrement:
     en: Decrement
   Increment:

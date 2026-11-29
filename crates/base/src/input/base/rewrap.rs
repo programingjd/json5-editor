@@ -126,29 +126,36 @@ impl<M: InputModeKind> InputBaseState<M> {
                         if !current.advance(cx) {
                             return false;
                         }
-                        let offset = state
+                        let offset_x = state
                             .deferred_scroll_offset
-                            .unwrap_or_else(|| state.scroll_handle.offset());
+                            .map(|offset| offset.x)
+                            .unwrap_or_else(|| state.scroll_handle.offset().x);
+                        let offset_y_f64 = state
+                            .deferred_scroll_y_f64
+                            .unwrap_or_else(|| state.effective_scroll_y_f64());
                         let anchor = state.last_layout.as_ref().map(|layout| {
-                            let height = layout.line_height.max(px(1.));
-                            let top = (-offset.y / height).max(0.);
+                            let height_f64 = f64::from(f32::from(layout.line_height.max(px(1.))));
+                            let top = (-offset_y_f64 / height_f64).max(0.0);
                             let row = top.floor() as usize;
                             (
                                 state
                                     .display_map
                                     .display_pos_to_buffer_pos(DisplayPoint::new(row, 0)),
-                                height,
-                                top - row as f32,
+                                height_f64,
+                                top - row as f64,
                             )
                         });
                         current.report_timing(restarts);
                         let installing = web_time::Instant::now();
                         // Install the complete layout atomically. Source positions and undo stay untouched.
                         state.display_map.finish_rewrap(job.take().unwrap());
-                        if let Some((anchor, height, fraction)) = anchor {
+                        let mut target_y_f64 = offset_y_f64;
+                        if let Some((anchor, height_f64, fraction)) = anchor {
                             let row = state.display_map.buffer_pos_to_display_pos(anchor).row;
+                            target_y_f64 = -height_f64 * (row as f64 + fraction);
+                            state.deferred_scroll_y_f64 = Some(target_y_f64);
                             state.deferred_scroll_offset =
-                                Some(point(offset.x, -height * (row as f32 + fraction)));
+                                Some(point(offset_x, px(target_y_f64 as f32)));
                         }
                         if reveal_caret && let Some(layout) = state.last_layout.as_ref() {
                             let row = state.display_map.offset_to_display_row(
@@ -164,15 +171,17 @@ impl<M: InputModeKind> InputBaseState<M> {
                                 ),
                                 layout.line_height,
                             );
-                            let mut offset = state.deferred_scroll_offset.unwrap_or(offset);
-                            offset.y = super::element::reveal_row(
-                                offset.y,
-                                layout.line_height * row,
-                                layout.line_height,
-                                state.input_bounds.size.height,
-                                padding,
+                            let line_height_f64 = f64::from(f32::from(layout.line_height));
+                            target_y_f64 = super::element::reveal_row_f64(
+                                target_y_f64,
+                                line_height_f64 * row as f64,
+                                line_height_f64,
+                                f64::from(f32::from(state.input_bounds.size.height)),
+                                f64::from(f32::from(padding)),
                             );
-                            state.deferred_scroll_offset = Some(offset);
+                            state.deferred_scroll_y_f64 = Some(target_y_f64);
+                            state.deferred_scroll_offset =
+                                Some(point(offset_x, px(target_y_f64 as f32)));
                         }
                         state.mode.update_auto_grow(&state.display_map);
                         tracing::info!(

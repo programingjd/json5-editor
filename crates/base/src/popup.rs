@@ -6,10 +6,12 @@ use gpui::{
     StyleRefinement, Styled, Window, canvas, deferred, div, point, px,
 };
 
-use crate::{Positioner, ResolvedPosition, StyledExt as _};
+use crate::{LayoutDirection, Positioner, ResolvedPosition, StyledExt as _};
 
+/// Distance kept between a popup and the window edge.
 const WINDOW_MARGIN: Pixels = px(8.);
 
+/// Deferred paint priority for interactive surfaces that must appear above dialogs.
 pub const POPUP_PRIORITY: usize = 100;
 
 #[derive(Default)]
@@ -18,6 +20,11 @@ struct PopupAnchorState {
     captured: bool,
 }
 
+/// An unstyled trigger and anchored popup host.
+///
+/// `Popup` owns trigger measurement, anchor-point calculation, first-frame
+/// synchronization, deferred rendering, and window-edge snapping. Callers own
+/// open state, interaction, popup content, appearance, and motion.
 #[derive(IntoElement)]
 pub struct Popup {
     id: ElementId,
@@ -50,11 +57,13 @@ impl Popup {
         self
     }
 
+    /// Gap from the trigger along the anchor's outward direction, zero by default.
     pub fn offset(mut self, offset: Pixels) -> Self {
         self.offset = offset;
         self
     }
 
+    /// Observe resolved popup and trigger bounds before content prepaint.
     pub fn on_position(
         mut self,
         callback: impl Fn(ResolvedPosition, Bounds<Pixels>) + 'static,
@@ -90,6 +99,27 @@ impl Popup {
     }
 }
 
+/// The physical anchor for `anchor` in `direction`.
+///
+/// Anchors are written for left-to-right layout; in RTL the horizontal side
+/// is mirrored, so a `TopLeft` popover that hangs from the trigger's start
+/// edge hangs from its right edge instead.
+pub fn logical_anchor(anchor: Anchor, direction: LayoutDirection) -> Anchor {
+    if !direction.is_rtl() {
+        return anchor;
+    }
+    match anchor {
+        Anchor::TopLeft => Anchor::TopRight,
+        Anchor::TopRight => Anchor::TopLeft,
+        Anchor::BottomLeft => Anchor::BottomRight,
+        Anchor::BottomRight => Anchor::BottomLeft,
+        Anchor::LeftCenter => Anchor::RightCenter,
+        Anchor::RightCenter => Anchor::LeftCenter,
+        Anchor::TopCenter | Anchor::BottomCenter => anchor,
+    }
+}
+
+/// Match the popup's anchor to the opposite edge of the measured trigger.
 fn anchor_position(anchor: Anchor, trigger: Bounds<Pixels>, offset: Pixels) -> Point<Pixels> {
     match anchor {
         Anchor::TopLeft => trigger.bottom_left() + point(px(0.), offset),
@@ -121,7 +151,7 @@ impl RenderOnce for Popup {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state =
             window.use_keyed_state((self.id, "anchor"), cx, |_, _| PopupAnchorState::default());
-        let anchor = self.anchor;
+        let anchor = logical_anchor(self.anchor, LayoutDirection::global(cx));
         let trigger_bounds = Rc::new(Cell::new(state.read(cx).bounds));
         let offset = self.offset;
         let position = Rc::new(Cell::new(anchor_position(
@@ -130,6 +160,9 @@ impl RenderOnce for Popup {
             offset,
         )));
 
+        // A closed popup places nothing: it notes its trigger's bounds, for when
+        // it opens, without asking for another frame.
+        let has_content = self.content.is_some();
         let root = self
             .base
             .child(self.trigger)
@@ -148,7 +181,7 @@ impl RenderOnce for Popup {
                                 state.captured = true;
                                 first
                             });
-                            if first {
+                            if first && has_content {
                                 window.request_animation_frame();
                             }
                         }

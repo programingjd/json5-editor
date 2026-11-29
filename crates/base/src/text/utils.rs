@@ -3,17 +3,16 @@ use std::sync::Arc;
 use data_url::DataUrl;
 use gpui::{Image, ImageFormat};
 
-const NUMBERED_PREFIXES_1: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-const NUMBERED_PREFIXES_2: &str = "abcdefghijklmnopqrstuvwxyz";
-
 const BULLETS: [&str; 5] = ["•", "◦", "▪", "‣", "⁃"];
 
+/// Returns an ordered-list item's ordinal, defaulting omitted starts to one.
 pub(super) fn ordered_list_ordinal(start: Option<u32>, ix: usize) -> u32 {
     start
         .unwrap_or(1)
         .saturating_add(u32::try_from(ix).unwrap_or(u32::MAX))
 }
 
+/// Returns the prefix for a list item.
 pub(super) fn list_item_prefix(
     ix: usize,
     start: Option<u32>,
@@ -26,24 +25,16 @@ pub(super) fn list_item_prefix(
             return format!("{ordinal}. ");
         }
 
-        let alpha_ix = ordinal.saturating_sub(1) as usize;
-        if depth == 1 {
-            return format!(
-                "{}. ",
-                NUMBERED_PREFIXES_1
-                    .chars()
-                    .nth(alpha_ix % NUMBERED_PREFIXES_1.len())
-                    .unwrap()
-            );
-        } else {
-            return format!(
-                "{}. ",
-                NUMBERED_PREFIXES_2
-                    .chars()
-                    .nth(alpha_ix % NUMBERED_PREFIXES_2.len())
-                    .unwrap()
-            );
+        let first_letter = if depth == 1 { b'A' } else { b'a' };
+        let mut remaining = ordinal;
+        let mut letters = Vec::new();
+        while remaining > 0 {
+            remaining -= 1;
+            letters.push((first_letter + (remaining % 26) as u8) as char);
+            remaining /= 26;
         }
+        let label: String = letters.into_iter().rev().collect();
+        return format!("{label}. ");
     } else {
         let depth = depth.min(BULLETS.len() - 1);
         let bullet = BULLETS[depth];
@@ -51,6 +42,10 @@ pub(super) fn list_item_prefix(
     }
 }
 
+/// Decodes a `data:` URL whose mime type names an image format GPUI can
+/// decode. Anything else (another scheme, a non-image body, malformed
+/// base64) yields `None`, and the caller keeps the URL URI-backed so GPUI's
+/// own loader reports the failure.
 pub(super) fn data_url_image(url: &str) -> Option<Arc<Image>> {
     let data_url = DataUrl::process(url).ok()?;
     let mime = data_url.mime_type();

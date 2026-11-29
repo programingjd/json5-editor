@@ -11,11 +11,11 @@ use markup5ever_rcdom::{Node, NodeData, RcDom};
 
 use crate::text::document::ParsedDocument;
 use crate::text::node::{
-    self, BlockNode, ImageNode, InlineNode, LinkMark, NodeContext, Paragraph, Table, TableRow,
-    TextMark,
+    self, BlockNode, CodeBlock, ImageNode, InlineNode, LinkMark, NodeContext, Paragraph, Span,
+    Table, TableRow, TextMark,
 };
 
-const BLOCK_ELEMENTS: [&str; 35] = [
+const BLOCK_ELEMENTS: [&str; 34] = [
     "html",
     "body",
     "head",
@@ -45,7 +45,6 @@ const BLOCK_ELEMENTS: [&str; 35] = [
     "nav",
     "ol",
     "p",
-    "pre",
     "section",
     "table",
     "ul",
@@ -53,6 +52,46 @@ const BLOCK_ELEMENTS: [&str; 35] = [
     "script",
 ];
 
+/// A paragraph under construction. A literal line feed is content; only a
+/// trailing HTML break is removed when the complete text block is taken.
+#[derive(Default)]
+struct HtmlParagraph {
+    content: Paragraph,
+    ends_with_break: bool,
+}
+
+impl HtmlParagraph {
+    fn push(&mut self, node: InlineNode) {
+        self.content.push(node);
+        self.ends_with_break = false;
+    }
+
+    fn push_str(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.content.push_str(text);
+            self.ends_with_break = false;
+        }
+    }
+
+    fn push_image(&mut self, image: ImageNode) {
+        self.push(InlineNode::image(image));
+    }
+
+    fn push_break(&mut self) {
+        self.content.push(InlineNode::new("\n"));
+        self.ends_with_break = true;
+    }
+
+    fn take(&mut self) -> Paragraph {
+        if self.ends_with_break {
+            trim_trailing_break(&mut self.content);
+        }
+        self.ends_with_break = false;
+        self.content.take()
+    }
+}
+
+/// Parse HTML into AST Node.
 pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument, SharedString> {
     let opts = ParseOpts {
         ..Default::default()
@@ -67,7 +106,7 @@ pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument
         .read_from(&mut cursor)
         .map_err(|e| SharedString::from(format!("{:?}", e)))?;
 
-    let mut paragraph = Paragraph::default();
+    let mut paragraph = HtmlParagraph::default();
     // NOTE: The outer paragraph is not used.
     let node: BlockNode =
         parse_node(&dom.document, &mut paragraph, cx).unwrap_or(BlockNode::Unknown);
@@ -101,10 +140,15 @@ fn attr_value(attrs: &RefCell<Vec<html5ever::Attribute>>, name: LocalName) -> Op
     })
 }
 
+/// Default `<mark>` background when the tag has no usable color.
 pub(super) fn default_mark_color() -> Hsla {
     gpui::rgb(0xfef08a).into()
 }
 
+/// Get the highlight background color for a `<mark>` element.
+///
+/// Reads the `color` attribute first, then the `background-color` declaration
+/// from the `style` attribute. Base accepts CSS hex plus common named colors.
 fn mark_color(attrs: &RefCell<Vec<html5ever::Attribute>>) -> Option<Hsla> {
     mark_color_from_values(
         attr_value(attrs, local_name!("color")).as_deref(),
@@ -112,6 +156,10 @@ fn mark_color(attrs: &RefCell<Vec<html5ever::Attribute>>) -> Option<Hsla> {
     )
 }
 
+/// Resolve a `<mark>` color from raw `color` / `style` attribute values.
+///
+/// Same rules as the block HTML path: `color` wins, then
+/// `style="background-color: …"`.
 pub(super) fn mark_color_from_values(color: Option<&str>, style: Option<&str>) -> Option<Hsla> {
     if let Some(value) = color
         && let Some(color) = parse_mark_color(value.trim())
@@ -135,21 +183,24 @@ fn parse_mark_color(value: &str) -> Option<Hsla> {
     }
 }
 
+/// Get style properties to HashMap
+/// TODO: Use cssparser to parse style attribute.
 fn style_attrs(css_text: &str) -> HashMap<String, String> {
     let mut styles = HashMap::new();
     for decl in css_text.split(';') {
         let mut parts = decl.splitn(2, ':');
         if let (Some(key), Some(value)) = (parts.next(), parts.next()) {
-            styles.insert(
-                key.trim().to_lowercase().to_string(),
-                value.trim().to_string(),
-            );
+            styles.insert(key.trim().to_lowercase(), value.trim().to_string());
         }
     }
 
     styles
 }
 
+/// Parse length value from style attribute.
+///
+/// When is percentage, it will be converted to relative length.
+/// Else, it will be converted to pixels.
 fn value_to_length(value: &str) -> Option<DefiniteLength> {
     if value.ends_with("%") {
         value
@@ -166,6 +217,7 @@ fn value_to_length(value: &str) -> Option<DefiniteLength> {
     }
 }
 
+/// Get width, height from attributes or parse them from style attribute.
 fn attr_width_height(
     attrs: &RefCell<Vec<html5ever::Attribute>>,
 ) -> (Option<DefiniteLength>, Option<DefiniteLength>) {
@@ -226,18 +278,22 @@ fn parse_table_cell(
     node: &Rc<Node>,
     attrs: &RefCell<Vec<html5ever::Attribute>>,
 ) {
-    let mut paragraph = Paragraph::default();
+    let mut paragraph = HtmlParagraph::default();
     for child in node.children.borrow().iter() {
         parse_paragraph(&mut paragraph, child);
     }
     let width = attr_width_height(attrs).0;
     let table_cell = node::TableCell {
-        children: paragraph,
+        children: paragraph.take(),
         width,
     };
     row.children.push(table_cell);
 }
 
+/// Trim text but leave at least one space.
+///
+/// - Before: " \r\n Hello world \t "
+/// - After: " Hello world "
 #[allow(dead_code)]
 fn trim_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -254,9 +310,9 @@ fn trim_text(text: &str) -> String {
     out
 }
 
-fn parse_paragraph(paragraph: &mut Paragraph, node: &Rc<Node>) {
+fn parse_paragraph(paragraph: &mut HtmlParagraph, node: &Rc<Node>) {
     fn push_merged(
-        paragraph: &mut Paragraph,
+        paragraph: &mut HtmlParagraph,
         text: String,
         marks: Vec<(Range<usize>, TextMark)>,
         new_mark: Option<TextMark>,
@@ -281,17 +337,21 @@ fn parse_paragraph(paragraph: &mut Paragraph, node: &Rc<Node>) {
 
     fn merge_children_with_mark(
         node: &Node,
-        paragraph: &mut Paragraph,
+        paragraph: &mut HtmlParagraph,
         new_mark: Option<TextMark>,
     ) {
         let mut merged_text = String::new();
         let mut merged_marks = Vec::new();
+        let mut ends_with_break = None;
 
         for child in node.children.borrow().iter() {
-            let mut child_paragraph = Paragraph::default();
+            let mut child_paragraph = HtmlParagraph::default();
             parse_paragraph(&mut child_paragraph, &child);
 
-            for node in child_paragraph.children {
+            if !child_paragraph.content.is_empty() {
+                ends_with_break = Some(child_paragraph.ends_with_break);
+            }
+            for node in child_paragraph.content.children {
                 let offset = merged_text.len();
                 merged_text.push_str(&node.text);
                 for (range, child_mark) in node.marks {
@@ -315,7 +375,10 @@ fn parse_paragraph(paragraph: &mut Paragraph, node: &Rc<Node>) {
             }
         }
 
-        push_merged(paragraph, merged_text, merged_marks, new_mark.clone());
+        push_merged(paragraph, merged_text, merged_marks, new_mark);
+        if let Some(ends_with_break) = ends_with_break {
+            paragraph.ends_with_break = ends_with_break;
+        }
     }
 
     match &node.data {
@@ -366,6 +429,9 @@ fn parse_paragraph(paragraph: &mut Paragraph, node: &Rc<Node>) {
                     Some(TextMark::default().link(link_mark)),
                 );
             }
+            local_name!("br") => {
+                paragraph.push_break();
+            }
             local_name!("img") => {
                 let Some(src) = attr_value(attrs, local_name!("src")) else {
                     if cfg!(debug_assertions) {
@@ -399,7 +465,7 @@ fn parse_paragraph(paragraph: &mut Paragraph, node: &Rc<Node>) {
 
 fn parse_node(
     node: &Rc<Node>,
-    paragraph: &mut Paragraph,
+    paragraph: &mut HtmlParagraph,
     cx: &mut NodeContext,
 ) -> Option<BlockNode> {
     match node.data {
@@ -416,10 +482,13 @@ fn parse_node(
             ref attrs,
             ..
         } => match name.local {
-            local_name!("br") => Some(BlockNode::Break {
-                html: true,
-                span: None,
-            }),
+            // A line break inside the paragraph being built, as a markdown
+            // hard break becomes. As a block of its own it landed apart from
+            // the text on both sides, which then stayed on one line.
+            local_name!("br") => {
+                paragraph.push_break();
+                None
+            }
             local_name!("h1")
             | local_name!("h2")
             | local_name!("h3")
@@ -437,14 +506,14 @@ fn parse_node(
                     .to_digit(10)
                     .unwrap_or(6) as u8;
 
-                let mut paragraph = Paragraph::default();
+                let mut paragraph = HtmlParagraph::default();
                 for child in node.children.borrow().iter() {
                     parse_paragraph(&mut paragraph, child);
                 }
 
                 let heading = BlockNode::Heading {
                     level,
-                    children: paragraph,
+                    children: paragraph.take(),
                     span: None,
                 };
                 if children.len() > 0 {
@@ -473,7 +542,7 @@ fn parse_node(
                 let title = attr_value(&attrs, local_name!("title"));
                 let (width, height) = attr_width_height(&attrs);
 
-                let mut paragraph = Paragraph::default();
+                let mut paragraph = HtmlParagraph::default();
                 paragraph.push_image(ImageNode {
                     url: src.into(),
                     title: title.map(Into::into),
@@ -484,13 +553,13 @@ fn parse_node(
                 });
 
                 if children.len() > 0 {
-                    children.push(BlockNode::Paragraph(paragraph));
+                    children.push(BlockNode::Paragraph(paragraph.take()));
                     Some(BlockNode::Root {
                         children,
                         span: None,
                     })
                 } else {
-                    Some(BlockNode::Paragraph(paragraph))
+                    Some(BlockNode::Paragraph(paragraph.take()))
                 }
             }
             local_name!("ul") | local_name!("ol") => {
@@ -507,30 +576,37 @@ fn parse_node(
                 let mut children = vec![];
                 consume_paragraph(&mut children, paragraph);
 
+                let mut ends_with_break = false;
                 for child in node.children.borrow().iter() {
-                    let mut child_paragraph = Paragraph::default();
+                    let mut child_paragraph = HtmlParagraph::default();
                     if let Some(child_node) = parse_node(child, &mut child_paragraph, cx) {
                         children.push(child_node);
+                        ends_with_break = false;
                     }
-                    if child_paragraph.text_len() > 0 {
+                    if child_paragraph.content.text_len() > 0 {
+                        ends_with_break = child_paragraph.ends_with_break;
                         // If last child is paragraph, merge child
                         if let Some(last_child) = children.last_mut() {
                             if let BlockNode::Paragraph(last_paragraph) = last_child {
-                                last_paragraph.merge(child_paragraph);
+                                last_paragraph.merge(child_paragraph.content);
                                 continue;
                             }
                         }
 
-                        children.push(BlockNode::Paragraph(child_paragraph));
+                        children.push(BlockNode::Paragraph(child_paragraph.content));
                     }
                 }
 
+                if ends_with_break && let Some(BlockNode::Paragraph(last)) = children.last_mut() {
+                    trim_trailing_break(last);
+                }
                 consume_paragraph(&mut children, paragraph);
 
                 Some(BlockNode::ListItem {
                     children,
                     spread: false,
                     checked: None,
+                    task_marker: None,
                     span: None,
                 })
             }
@@ -574,6 +650,36 @@ fn parse_node(
                     span: None,
                 })
             }
+            local_name!("pre") => {
+                let mut code = HtmlParagraph::default();
+                for child in node.children.borrow().iter() {
+                    parse_paragraph(&mut code, child);
+                }
+                let code = code.content.take().text();
+                // A browser does not draw a line after the last line feed or
+                // `<br>`; a fenced code block's code has no final line feed.
+                let code = code.strip_suffix('\n').unwrap_or(&code);
+                if code.is_empty() {
+                    return None;
+                }
+
+                let mut children = vec![];
+                consume_paragraph(&mut children, paragraph);
+                let code_block = BlockNode::CodeBlock(CodeBlock::new(
+                    code.to_string().into(),
+                    pre_lang(node, attrs).map(Into::into),
+                    None::<Span>,
+                ));
+                if children.is_empty() {
+                    Some(code_block)
+                } else {
+                    children.push(code_block);
+                    Some(BlockNode::Root {
+                        children,
+                        span: None,
+                    })
+                }
+            }
             local_name!("style") | local_name!("script") => None,
             _ => {
                 if BLOCK_ELEMENTS.contains(&name.local.trim()) {
@@ -606,7 +712,7 @@ fn parse_node(
                     // Others to as Inline
                     parse_paragraph(paragraph, node);
 
-                    if paragraph.is_image() {
+                    if paragraph.content.is_image() {
                         Some(BlockNode::Paragraph(paragraph.take()))
                     } else {
                         None
@@ -627,9 +733,36 @@ fn parse_node(
     }
 }
 
+/// The language named by a `language-x` or `lang-x` class, on the `<code>`
+/// inside a `<pre>` or else on the `<pre>`.
+fn pre_lang(pre: &Node, pre_attrs: &RefCell<Vec<html5ever::Attribute>>) -> Option<String> {
+    fn class_lang(attrs: &RefCell<Vec<html5ever::Attribute>>) -> Option<String> {
+        attr_value(attrs, local_name!("class"))?
+            .split_whitespace()
+            .find_map(|class| {
+                class
+                    .strip_prefix("language-")
+                    .or_else(|| class.strip_prefix("lang-"))
+                    .filter(|lang| !lang.is_empty())
+                    .map(str::to_string)
+            })
+    }
+
+    pre.children
+        .borrow()
+        .iter()
+        .find_map(|child| match &child.data {
+            NodeData::Element { name, attrs, .. } if name.local == local_name!("code") => {
+                class_lang(attrs)
+            }
+            _ => None,
+        })
+        .or_else(|| class_lang(pre_attrs))
+}
+
 fn consume_children_nodes(
     node: &Node,
-    paragraph: &mut Paragraph,
+    paragraph: &mut HtmlParagraph,
     cx: &mut NodeContext,
 ) -> Vec<BlockNode> {
     let mut children = vec![];
@@ -644,10 +777,37 @@ fn consume_children_nodes(
     children
 }
 
-fn consume_paragraph(children: &mut Vec<BlockNode>, paragraph: &mut Paragraph) {
-    if paragraph.is_empty() {
+fn consume_paragraph(children: &mut Vec<BlockNode>, paragraph: &mut HtmlParagraph) {
+    if paragraph.content.is_empty() {
         return;
     }
 
     children.push(BlockNode::Paragraph(paragraph.take()));
+}
+
+/// Drops one trailing HTML break after the parser has established its
+/// provenance. The break may be a separate node or part of a marked run.
+/// A standalone break is retained for Markdown's inline-HTML parser.
+fn trim_trailing_break(paragraph: &mut Paragraph) {
+    if let [only] = paragraph.children.as_slice()
+        && only.text == "\n"
+    {
+        return;
+    }
+    let Some(last) = paragraph.children.last_mut() else {
+        return;
+    };
+    let Some(text) = last.text.strip_suffix('\n').map(str::to_string) else {
+        return;
+    };
+    if text.is_empty() {
+        paragraph.children.pop();
+        return;
+    }
+    let len = text.len();
+    last.text = text.into();
+    last.marks.retain_mut(|(range, _)| {
+        range.end = range.end.min(len);
+        range.start < range.end
+    });
 }

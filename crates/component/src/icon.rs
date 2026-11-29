@@ -70,6 +70,26 @@ impl IconNameExt for gpui_kit_assets::IconName {
     }
 }
 
+#[cfg(debug_assertions)]
+fn warn_missing_icon(path: &SharedString, cx: &App) {
+    use std::{cell::RefCell, collections::HashSet};
+
+    thread_local! {
+        static CHECKED: RefCell<HashSet<SharedString>> = RefCell::default();
+    }
+
+    if path.is_empty() || !CHECKED.with(|checked| checked.borrow_mut().insert(path.clone())) {
+        return;
+    }
+    if let Ok(None) = cx.asset_source().load(path) {
+        tracing::warn!(
+            "icon `{path}` renders blank: the asset source does not load it. \
+             Add `.with_assets(gpui_kit::assets::Assets)` to `gpui_kit::application()`, \
+             or make your own `AssetSource` serve this path."
+        );
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum IconSource {
     Path(SharedString),
@@ -182,7 +202,12 @@ impl Sizable for Icon {
 }
 
 impl RenderOnce for Icon {
-    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let _ = cx;
+        #[cfg(debug_assertions)]
+        if let IconSource::Path(path) = &self.source {
+            warn_missing_icon(path, cx);
+        }
         let text_size = window.text_style().font_size.to_pixels(window.rem_size());
         self.into_svg(text_size, window.text_style().color)
     }
@@ -196,6 +221,10 @@ impl From<Icon> for AnyElement {
 
 impl Render for Icon {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(debug_assertions)]
+        if let IconSource::Path(path) = &self.source {
+            warn_missing_icon(path, cx);
+        }
         let text_size = window.text_style().font_size.to_pixels(window.rem_size());
         self.clone().into_svg(text_size, cx.theme().foreground)
     }

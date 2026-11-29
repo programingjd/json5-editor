@@ -1,7 +1,7 @@
 //! Editor window presentation: input registration, text selection and tooltips.
 use crate::context_menu::ContextMenuOverlay;
 use crate::{
-    ActiveTheme, input::AnyInputState, tooltip::render_tooltip,
+    ActiveTheme, input::AnyInputState, tooltip::tooltip_renderer,
     touch_selection::WindowTouchSelectionOverlay,
 };
 use gpui::{
@@ -40,7 +40,7 @@ impl WindowState {
             context_menu_overlay: cx.new(|_| ContextMenuOverlay::new()),
             context_menu_claim: ContextMenuClaim::default(),
             tooltip_overlay: cx
-                .new(|_| gpui_base::TooltipOverlay::new().render_with(render_tooltip)),
+                .new(|_| gpui_base::TooltipOverlay::new().render_with(tooltip_renderer())),
             touch_selection_overlay: cx.new(|cx| WindowTouchSelectionOverlay::new(window, cx)),
         }
     }
@@ -220,6 +220,11 @@ impl gpui_base::RootPlugin for WindowState {
                 .bg(cx.theme().tokens.background)
                 .text_color(cx.theme().foreground),
         );
+        // Text starts on the right in a right-to-left interface; elements
+        // that set their own alignment keep it.
+        if gpui_base::LayoutDirection::global(cx).is_rtl() {
+            surface.style().text.text_align = Some(gpui::TextAlign::Right);
+        }
     }
     fn decorate(
         &self,

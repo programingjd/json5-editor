@@ -1,5 +1,6 @@
 mod clear_button;
 mod content_type;
+mod gutter_style;
 mod input;
 mod token;
 pub use gpui_base::input::{
@@ -8,6 +9,7 @@ pub use gpui_base::input::{
 };
 pub use token::InputToken;
 pub mod language_config;
+mod list_popup;
 mod overlay;
 pub(crate) mod popovers;
 mod search;
@@ -24,7 +26,7 @@ pub use gpui_base::input::{
     DeleteToBeginningOfLine, DeleteToEndOfLine, DeleteToNextWordEnd, DeleteToPreviousWordStart,
     DisplayMap, DisplayPoint, DocumentColorProvider, DocumentRangeSemanticTokensProvider,
     EditorState, Enter, Escape, FoldRange, HighlightStyleResolver, HoverPopoverState,
-    HoverProvider, Indent, IndentInline, InputEdit, InputEvent, InputHighlighter,
+    HoverProvider, Indent, IndentInline, InputEdit, InputEditsEvent, InputEvent, InputHighlighter,
     InputHighlighterFactory, InputState, InputTextChange, InputTextChangeOrigin, InputTextEdit,
     Lsp, MaskPattern, MoveDown, MoveEnd, MoveHome, MoveLeft, MovePageDown, MovePageUp, MoveRight,
     MoveToEnd, MoveToEndOfLine, MoveToNextWord, MoveToPreviousWord, MoveToStart, MoveToStartOfLine,
@@ -35,6 +37,7 @@ pub use gpui_base::input::{
     TabSize, TextDecoration, TextDecorationCollection, TextareaState, Undo, WrappingIndent,
 };
 pub use gpui_base::input::{EditorMode, InputMode, InputModeKind, TextareaMode};
+pub use gutter_style::GutterStyle;
 #[doc(hidden)]
 mod editor;
 mod group;

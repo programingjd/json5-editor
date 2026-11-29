@@ -19,6 +19,8 @@ use super::{
 };
 use crate::motion::{Easing, Timing};
 
+/// Motion policy of a text view. Base plays it; every duration defaults to
+/// zero, so an unstyled view adopts new content at once.
 #[derive(Clone, Debug)]
 pub struct TextViewMotion {
     stream_fade: Duration,
@@ -37,16 +39,21 @@ impl Default for TextViewMotion {
 }
 
 impl TextViewMotion {
+    /// How long the text an update appends takes to reach full color.
     pub fn with_stream_fade(mut self, duration: Duration) -> Self {
         self.stream_fade = duration;
         self
     }
 
+    /// How much later each further word of one update starts fading than
+    /// the word before it; zero fades the update as one chunk. A long update
+    /// is compressed so its last word starts within one [`Self::stream_fade`].
     pub fn with_stream_fade_stagger(mut self, stagger: Duration) -> Self {
         self.stream_fade_stagger = stagger;
         self
     }
 
+    /// The curve the appended text fades in along.
     pub fn with_stream_fade_easing(mut self, easing: Easing) -> Self {
         self.stream_fade_easing = easing;
         self
@@ -64,6 +71,15 @@ impl TextViewMotion {
         &self.stream_fade_easing
     }
 
+    /// The start offset between consecutive words of an update `words` long: the stagger as
+    /// asked, or nothing.
+    ///
+    /// Staggering only reads as words arriving one after another while the whole update lights
+    /// up well within one [`Self::stream_fade`]. Once the last word would start later than
+    /// that, what is left is a sweep drawn across text that appeared at once -- and an update
+    /// that large (`stream_fade / stream_fade_stagger` words and up) was not typed anyway.
+    /// Squeezing the step to fit only makes the sweep faster, so drop it instead and let the
+    /// update fade as one chunk.
     fn stagger_step(&self, words: usize) -> Duration {
         if words < 2 {
             return Duration::ZERO;
@@ -76,12 +92,19 @@ impl TextViewMotion {
     }
 }
 
+/// Identifies one run of rendered text across re-parses: the source start of
+/// the block that owns it, plus the cell ordinal inside a table.
+///
+/// Keys order as their leaves appear in the document.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub(crate) struct TextLeafKey {
     block_start: usize,
     ordinal: usize,
 }
 
+/// The key as an element id, for a leaf that needs element state or an
+/// accessibility identity: unique per leaf, and allocation-free, as it is
+/// built every frame.
 impl From<TextLeafKey> for ElementId {
     fn from(key: TextLeafKey) -> Self {
         let mut bytes = [0; 20];
@@ -110,10 +133,13 @@ impl TextLeafKey {
         self.block_start
     }
 
+    /// The index of the table cell the leaf is, among all the cells of its
+    /// table, or `None` when it is not a cell.
     pub(crate) fn cell_ix(&self) -> Option<usize> {
         self.ordinal.checked_sub(1)
     }
 
+    /// The same leaf in its block moved to start at `block_start`.
     pub(crate) fn moved_to(self, block_start: usize) -> Self {
         Self {
             block_start,
@@ -122,8 +148,12 @@ impl TextLeafKey {
     }
 }
 
+/// Rendered byte ranges with the [`gpui::HighlightStyle::fade_out`] factor
+/// each one paints with this frame: `1.0` transparent, `0.0` opaque.
 pub(crate) type FadeRanges = Vec<(Range<usize>, f32)>;
 
+/// One frame's fade factors, resolved once per render so node rendering only
+/// looks up its leaf.
 #[derive(Debug, Default)]
 pub(crate) struct StreamFadeFrame {
     leaves: Vec<(TextLeafKey, FadeRanges)>,
@@ -147,13 +177,15 @@ struct FadeSegment {
 enum PendingUpdate {
     #[default]
     None,
-
+    /// Every update since the last parse extended the text, which was
+    /// `origin` bytes long before the first of them.
     Extend {
         origin: usize,
     },
     Replace,
 }
 
+/// Tracks which rendered text arrived recently and samples its fade.
 #[derive(Default)]
 pub(super) struct StreamFadeTracker {
     motion: TextViewMotion,
@@ -174,6 +206,7 @@ impl StreamFadeTracker {
         !self.motion.stream_fade.is_zero()
     }
 
+    /// The next update extends the current text, which is `len` bytes long.
     pub(super) fn note_extend(&mut self, len: usize) {
         if !self.is_enabled() {
             return;
@@ -187,16 +220,24 @@ impl StreamFadeTracker {
         };
     }
 
+    /// The next update replaces the current text.
     pub(super) fn note_replace(&mut self) {
         if self.is_enabled() {
             self.pending = PendingUpdate::Replace;
         }
     }
 
+    /// Forgets the noted update after its parse failed.
     pub(super) fn discard_pending(&mut self) {
         self.pending = PendingUpdate::None;
     }
 
+    /// Records what `new` renders that `old` did not, for the updates noted
+    /// since the last call, as segments that start fading at `now`.
+    ///
+    /// Only blocks the extension reaches are compared, walking both documents
+    /// from the tail, so a chunk landing at the end of a long document costs
+    /// one paragraph, not the document.
     pub(super) fn record(&mut self, old: &ParsedDocument, new: &ParsedDocument, now: Instant) {
         let pending = std::mem::take(&mut self.pending);
         if !self.is_enabled() {
@@ -272,6 +313,8 @@ impl StreamFadeTracker {
         self.segments.retain(|(_, segments)| !segments.is_empty());
     }
 
+    /// Samples every unfinished segment at `now`, dropping the finished ones.
+    /// `None` means nothing is fading, so no frame needs to follow.
     pub(super) fn frame(
         &mut self,
         now: Instant,
@@ -308,6 +351,7 @@ impl StreamFadeTracker {
     }
 }
 
+/// A block's rendered text, in the byte space its highlights use.
 pub(super) enum TextLeaf<'a> {
     Paragraph(&'a Paragraph),
     Code(SharedString),
@@ -341,6 +385,8 @@ impl TextLeaf<'_> {
         self.chunks().map(str::len).sum()
     }
 
+    /// The length of the rendered text `self` shares with `old`, on a char
+    /// boundary of `self`.
     pub(super) fn common_prefix_len(&self, old: &Self) -> usize {
         let prefix = common_prefix_len(self.chunks(), old.chunks());
         floor_char_boundary(self.chunks(), prefix)
@@ -386,6 +432,7 @@ pub(super) fn text_leaves<'a>(block: &'a BlockNode, out: &mut Vec<(TextLeafKey, 
         }
         BlockNode::Root { children, .. }
         | BlockNode::Blockquote { children, .. }
+        | BlockNode::Surface { children, .. }
         | BlockNode::List { children, .. }
         | BlockNode::ListItem { children, .. } => {
             for child in children {
@@ -396,6 +443,8 @@ pub(super) fn text_leaves<'a>(block: &'a BlockNode, out: &mut Vec<(TextLeafKey, 
     }
 }
 
+/// Compares chunk by chunk with slice equality, descending to bytes only at
+/// the first chunk pair that differs.
 fn common_prefix_len<'a>(
     mut a: impl Iterator<Item = &'a str>,
     mut b: impl Iterator<Item = &'a str>,
@@ -432,6 +481,9 @@ fn common_prefix_len<'a>(
     }
 }
 
+/// Splits `start..end` of the rendered text into the units that fade one
+/// after another: a word together with the whitespace after it, or one CJK
+/// character, since CJK text has no spaces to reveal it by.
 fn fade_units<'a>(
     chunks: impl Iterator<Item = &'a str>,
     start: usize,

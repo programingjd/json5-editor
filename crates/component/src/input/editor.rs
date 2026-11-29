@@ -5,7 +5,7 @@ use gpui::{
     Window, prelude::FluentBuilder as _, relative,
 };
 
-use super::{EditorState, Input};
+use super::{EditorState, GutterStyle, Input};
 use crate::context_menu::ContextMenu;
 use crate::{ActiveTheme as _, RoleOverride, StyledExt as _};
 
@@ -14,6 +14,7 @@ const EDITOR_LINE_HEIGHT: f32 = 1.5;
 #[derive(IntoElement)]
 pub struct Editor {
     state: Entity<EditorState>,
+    gutter_style: GutterStyle,
     style: StyleRefinement,
     height: Option<DefiniteLength>,
     appearance: bool,
@@ -43,6 +44,7 @@ impl Editor {
     pub fn new(state: &Entity<EditorState>) -> Self {
         Self {
             state: state.clone(),
+            gutter_style: GutterStyle::default(),
             style: StyleRefinement::default(),
             height: None,
             appearance: true,
@@ -56,6 +58,14 @@ impl Editor {
             paste_handler: None,
             highlight_style_resolver: None,
         }
+    }
+
+    /// Overrides specified line-number properties for this editor.
+    ///
+    /// Omitting this on a later render restores the inherited defaults.
+    pub fn gutter_style(mut self, style: GutterStyle) -> Self {
+        self.gutter_style.apply_overrides(style);
+        self
     }
 
     pub fn h(mut self, height: impl Into<DefiniteLength>) -> Self {
@@ -124,6 +134,7 @@ impl Styled for Editor {
 impl RenderOnce for Editor {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         Input::from_state(self.state.clone())
+            .gutter_style(self.gutter_style)
             .when_some(self.highlight_style_resolver, |input, resolver| {
                 input.highlight_style_resolver(resolver)
             })

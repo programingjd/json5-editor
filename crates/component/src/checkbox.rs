@@ -10,7 +10,7 @@ use gpui::{
     RenderOnce, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window, div,
     prelude::FluentBuilder as _, px, relative, rems, svg,
 };
-use gpui_base::{CheckboxIndicator, spring};
+use gpui_base::{CheckboxIndicator, CheckboxState, LogicalStyledExt as _, spring};
 
 #[derive(IntoElement)]
 pub struct Checkbox {
@@ -23,6 +23,7 @@ pub struct Checkbox {
     accessibility_label: Option<SharedString>,
     children: Vec<AnyElement>,
     checked: bool,
+    indeterminate: bool,
     disabled: bool,
     size: Size,
     tab_stop: bool,
@@ -45,6 +46,7 @@ impl Checkbox {
             accessibility_label: None,
             children: Vec::new(),
             checked: false,
+            indeterminate: false,
             disabled: false,
             size: Size::default(),
             on_click: None,
@@ -89,6 +91,11 @@ impl Checkbox {
 
     pub fn checked(mut self, checked: bool) -> Self {
         self.checked = checked;
+        self
+    }
+
+    pub fn indeterminate(mut self, indeterminate: bool) -> Self {
+        self.indeterminate = indeterminate;
         self
     }
 
@@ -166,20 +173,36 @@ impl Sizable for Checkbox {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckboxMark {
+    Check,
+    Minus,
+}
+
 pub(crate) fn checkbox_check_icon(
     id: ElementId,
     size: Size,
-    checked: bool,
+    mark: Option<CheckboxMark>,
     disabled: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> gpui::Svg {
-    // The mark keeps its path while the spring is still fading it out. Guarding
-    // the path on `checked` alone unmounted the glyph the moment the box was
+    let is_minus = matches!(mark, Some(CheckboxMark::Minus));
+    let shown_minus = window.use_keyed_state(
+        ElementId::NamedChild(id.clone().into(), "mark-icon".into()),
+        cx,
+        |_, _| is_minus,
+    );
+    if mark.is_some() && *shown_minus.read(cx) != is_minus {
+        shown_minus.update(cx, |shown, _| *shown = is_minus);
+    }
+    let show_minus = *shown_minus.read(cx);
+    // The mark keeps its glyph while the spring is still fading it out. Guarding
+    // it on `mark.is_some()` alone unmounted the glyph the moment the box was
     // cleared, so only the fade-in was ever visible.
     let opacity = spring(
         (id, "mark"),
-        if checked { 1. } else { 0. },
+        if mark.is_some() { 1. } else { 0. },
         cx.theme().motion_tokens().spring_control,
         window,
         cx,
@@ -203,14 +226,25 @@ pub(crate) fn checkbox_check_icon(
         })
         .text_color(color)
         .when(opacity > 0., |this| {
-            this.data(include_bytes!("../../../assets/icons/check.svg"))
-                .opacity(opacity)
+            let bytes: &[u8] = if show_minus {
+                include_bytes!("../../../assets/icons/minus.svg")
+            } else {
+                include_bytes!("../../../assets/icons/check.svg")
+            };
+            this.data(bytes).opacity(opacity)
         })
 }
 
 impl RenderOnce for Checkbox {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let checked = self.checked;
+        let state = if self.indeterminate {
+            CheckboxState::Indeterminate
+        } else if self.checked {
+            CheckboxState::Checked
+        } else {
+            CheckboxState::Unchecked
+        };
+        let filled = state != CheckboxState::Unchecked;
         let has_content = self.label.is_some() || !self.children.is_empty();
         let indicator_size = rems(match self.size {
             Size::XSmall => 0.75,
@@ -239,7 +273,7 @@ impl RenderOnce for Checkbox {
         } else {
             cx.theme().primary
         };
-        let disabled_indicator_color = if checked {
+        let disabled_indicator_color = if filled {
             checked_color.opacity(0.5)
         } else {
             unchecked_border.opacity(0.5)
@@ -249,7 +283,7 @@ impl RenderOnce for Checkbox {
         let center_label = self.style.align_items == Some(gpui::AlignItems::Center);
         let instance_style = self.style.clone();
         base.role(self.role)
-            .checked(checked)
+            .state(state)
             .disabled(self.disabled)
             .styles(|styles| {
                 styles.disabled(|style| {
@@ -265,12 +299,14 @@ impl RenderOnce for Checkbox {
                 this.accessibility_label(label)
             })
             .when_some(on_click, |this, on_click| {
-                this.on_change(move |_, _, window, cx| {
+                this.on_change(move |next, _, window, cx| {
                     window.prevent_default();
-                    on_click(&!checked, window, cx);
+                    on_click(&(next == CheckboxState::Checked), window, cx);
                 })
             })
             .h_flex()
+            // The indicator leads, on the start edge.
+            .flex_row_dir(cx)
             .gap_2()
             .items_start()
             .line_height(relative(1.))
@@ -286,7 +322,7 @@ impl RenderOnce for Checkbox {
             .refine_style(&self.style)
             .child(
                 CheckboxIndicator::new()
-                    .checked(checked)
+                    .state(state)
                     .disabled(self.disabled)
                     .relative()
                     .size(indicator_size)
@@ -297,7 +333,7 @@ impl RenderOnce for Checkbox {
                     .flex_shrink_0()
                     .border_1()
                     .rounded(radius)
-                    .when(!checked, |this| {
+                    .when(!filled, |this| {
                         this.bg(cx.theme().input_background())
                             .when(!self.disabled, |this| this.border_color(unchecked_border))
                     })
@@ -306,14 +342,28 @@ impl RenderOnce for Checkbox {
                             .checked(|style| {
                                 style.border_color(checked_color).bg(checked_background)
                             })
+                            .indeterminate(|style| {
+                                style.border_color(checked_color).bg(checked_background)
+                            })
                             .disabled(|style| {
                                 style
                                     .border_color(disabled_indicator_color)
-                                    .when(checked, |style| style.bg(disabled_indicator_color))
+                                    .when(filled, |style| style.bg(disabled_indicator_color))
                             })
                     })
                     .child(
-                        checkbox_check_icon(self.id, self.size, checked, self.disabled, window, cx)
+                        checkbox_check_icon(
+                            self.id,
+                            self.size,
+                            match state {
+                                CheckboxState::Checked => Some(CheckboxMark::Check),
+                                CheckboxState::Indeterminate => Some(CheckboxMark::Minus),
+                                CheckboxState::Unchecked => None,
+                            },
+                            self.disabled,
+                            window,
+                            cx,
+                        )
                             .when_some(indicator_color, |icon, color| {
                                 icon.text_color(if self.disabled {
                                     color.opacity(0.5)
