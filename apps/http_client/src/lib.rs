@@ -7,21 +7,31 @@ use gpui_kit::{App, AppContext as _, ApplicationHandle, Entity, Global, Hsla, Wi
 use js_sys::Function;
 use wasm_bindgen::prelude::*;
 
+mod archive;
+mod body_toolbar;
 mod buttons;
 mod client;
 mod header_picker;
 #[path = "../../editor/src/palette.rs"]
 mod palette;
 mod query;
+mod request_date;
 mod request_defaults;
 mod request_fields;
+mod request_search;
 mod response_headers;
+#[path = "../../editor/src/search_panel.rs"]
+mod search_panel;
+use body_toolbar::{
+    bordered_action_button, editor_separator_color, search_tooltip, toolbar_button_style,
+};
 #[path = "../../editor/src/syntax_data.rs"]
 mod syntax_data;
 #[path = "../../editor/src/tree_sitter_highlighter.rs"]
 mod tree_sitter_highlighter;
 #[path = "../../editor/src/web_support.rs"]
 mod web_support;
+mod workspace_tabs;
 
 use client::{ClientCallbacks, HttpClient, Workspace};
 use request_defaults::RequestDefaults;
@@ -45,12 +55,18 @@ pub fn run(
     pick_binary: Function,
     clear_binary: Function,
     download_response: Function,
+    body_action: Function,
     close_tab: Function,
     archive_tab: Function,
+    duplicate_tab: Function,
     ready: Function,
     preview: String,
     request_defaults: String,
     persist_request_defaults: Function,
+    list_saved_requests: Function,
+    restore_saved_request: Function,
+    delete_saved_request: Function,
+    preview_saved_request: Function,
 ) -> Result<(), JsValue> {
     console_error_panic_hook::set_once();
     let fonts = vec![
@@ -69,6 +85,8 @@ pub fn run(
             .add_fonts(fonts)
             .expect("Register HTTP client fonts");
         apply_theme(dark, cx);
+        let defaults = RequestDefaults::from_storage(&request_defaults);
+        let history = serde_json::to_string(&defaults.history).expect("Serialize history settings");
         let (_, view) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             let callbacks = ClientCallbacks {
                 send,
@@ -77,8 +95,14 @@ pub fn run(
                 pick_binary,
                 clear_binary,
                 download_response,
+                body_action,
                 close_tab,
                 archive_tab,
+                duplicate_tab,
+                list_saved_requests,
+                restore_saved_request,
+                delete_saved_request,
+                preview_saved_request,
             };
             cx.new(|cx| {
                 Workspace::new(
@@ -86,7 +110,7 @@ pub fn run(
                     cx,
                     callbacks,
                     preview,
-                    RequestDefaults::from_storage(&request_defaults),
+                    defaults,
                     persist_request_defaults,
                 )
             })
@@ -94,16 +118,12 @@ pub fn run(
         .expect("Open HTTP client window");
         cx.set_global(ClientView(view));
         cx.activate(true);
-        let _ = ready.call0(&JsValue::UNDEFINED);
+        let _ = ready.call1(&JsValue::UNDEFINED, &JsValue::from_str(&history));
     });
     APPLICATION.with(|application| *application.borrow_mut() = Some(app));
     Ok(())
 }
 
-const WORKSPACE_TAB_COLORS: [u32; 10] = [
-    0x66c5cc, 0xf6cf71, 0xf89c74, 0xdcb0f2, 0x87c55f, 0x9eb9f3, 0xfe88b1, 0xc9db74, 0x8be0a4,
-    0xb497e7,
-];
 const WORKSPACE_TAB_FOREGROUND: u32 = 0x2b2b2b;
 const DETAIL_PANE_MAX_WIDTH_REMS: f32 = 39.0;
 const TIMELINE_REQUEST_FOREGROUND: u32 = 0xfd86ff;
@@ -114,10 +134,6 @@ fn timeline_foregrounds() -> (Hsla, Hsla) {
         rgb(TIMELINE_REQUEST_FOREGROUND).into(),
         rgb(TIMELINE_RESPONSE_FOREGROUND).into(),
     )
-}
-
-fn workspace_tab_background(index: usize) -> Hsla {
-    rgb(WORKSPACE_TAB_COLORS[index % WORKSPACE_TAB_COLORS.len()]).into()
 }
 
 fn workspace_tab_foreground() -> Hsla {
@@ -177,6 +193,27 @@ fn update_workspace_in_window<T>(
     value
 }
 
+#[wasm_bindgen]
+pub fn save_open_tabs() -> String {
+    let mut saved = String::new();
+    update_app(|cx| {
+        if let Some(view) = cx.try_global::<ClientView>() {
+            saved = serde_json::to_string(&view.0.read(cx).save_open_tabs(cx))
+                .expect("Serialize open request tabs");
+        }
+    });
+    saved
+}
+
+#[wasm_bindgen]
+pub fn restore_open_tabs(saved: &str) -> bool {
+    let Ok(saved) = serde_json::from_str(saved) else {
+        return false;
+    };
+    update_workspace_in_window(|view, window, cx| view.restore_open_tabs(saved, window, cx))
+        .unwrap_or(false)
+}
+
 fn update_view_in_window<T>(
     tab_id: u32,
     update: impl FnOnce(&mut HttpClient, &mut gpui_kit::Window, &mut gpui_kit::Context<HttpClient>) -> T,
@@ -219,8 +256,41 @@ pub fn consume_custom_context_menu() -> bool {
 }
 
 #[wasm_bindgen]
-pub fn finish_archive(tab_id: u32, error: String) {
-    update_workspace_in_window(|view, window, cx| view.finish_archive(tab_id, error, window, cx));
+pub fn finish_archive(tab_id: u32, error: String, archive_id: String) {
+    update_workspace_in_window(|view, window, cx| {
+        view.finish_archive(tab_id, error, archive_id, window, cx)
+    });
+}
+
+#[wasm_bindgen]
+pub fn open_archived_request(
+    archive_id: String,
+    request: String,
+    text: String,
+) -> Result<u32, JsValue> {
+    let request = serde_json::from_str(&request)
+        .map_err(|error| JsValue::from_str(&format!("The archived request is invalid: {error}")))?;
+    update_workspace_in_window(|view, window, cx| {
+        view.open_archived_request(archive_id, request, text, window, cx)
+    })
+    .ok_or_else(|| JsValue::from_str("The HTTP client is unavailable."))?
+    .map_err(|error| JsValue::from_str(&error))
+}
+
+#[wasm_bindgen]
+pub fn open_history_request(saved: &str) -> Result<u32, JsValue> {
+    let saved = serde_json::from_str(saved)
+        .map_err(|error| JsValue::from_str(&format!("The history entry is invalid: {error}")))?;
+    update_workspace_in_window(|view, window, cx| view.open_history_request(saved, window, cx))
+        .ok_or_else(|| JsValue::from_str("The HTTP client is unavailable."))?
+        .map_err(|error| JsValue::from_str(&error))
+}
+
+#[wasm_bindgen]
+pub fn finish_saved_request_restore(error: String) {
+    update_workspace_in_window(|view, window, cx| {
+        view.finish_saved_request_restore(error, window, cx)
+    });
 }
 
 #[wasm_bindgen]
@@ -263,6 +333,16 @@ pub fn set_binary_drag_over(tab_id: i32) {
 #[wasm_bindgen]
 pub fn begin_response(tab_id: u32) {
     update_view(tab_id, HttpClient::begin_response);
+}
+
+#[wasm_bindgen]
+pub fn mark_request_run(tab_id: u32) {
+    update_view(tab_id, |view, _| view.mark_request_run());
+}
+
+#[wasm_bindgen]
+pub fn finish_request_search(id: u32, entries: &str, error: String) {
+    update_workspace_in_window(|view, _, cx| view.finish_request_search(id, entries, error, cx));
 }
 
 #[wasm_bindgen]
@@ -358,5 +438,19 @@ pub fn apply_syntax(
 ) {
     update_view(tab_id, |view, cx| {
         view.apply_syntax(revision, &highlights, &folds, &brackets, &diagnostics, cx);
+    });
+}
+
+#[wasm_bindgen]
+pub fn finish_body_action(
+    tab_id: u32,
+    response: bool,
+    action: String,
+    revision: u32,
+    content: String,
+    error: String,
+) {
+    update_view_in_window(tab_id, |view, window, cx| {
+        view.finish_body_action(response, &action, revision, content, error, window, cx);
     });
 }

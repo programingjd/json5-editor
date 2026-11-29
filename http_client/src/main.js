@@ -5,12 +5,18 @@ import { DocumentClient } from '../../editor/src/document-client.js';
 import '../../editor/src/editor-shell.css';
 import { createPreviewTransport, extractBinaryFile, prepareRequestBody } from './transport.js';
 import { preview } from './preview.js';
+import {
+  archiveRequest, listArchivedRequests, readArchivedPreview, readArchivedRequest, removeArchivedRequest,
+  readArchive, requestPreview, restoreBinaryFile, serializeBinaryFile,
+} from './request-archive.js';
+import { historyRequestPreview, isClosedTab, pruneClosedTabs, storeWorkspace } from './request-history.js';
 import { createProxyTransport } from '../proxy/client.js';
 import init, {
   advance_body_preparation, apply_syntax, begin_response, binary_drop_tab, binary_paste_tab,
   body_preparation_progress, cancel_body_preparation, consume_custom_context_menu, finish_archive,
-  finish_request_error, install_body, install_non_json_response, prepare_body, run,
-  selected_response_text, set_binary_drag_over, set_binary_file, set_color_scheme,
+  finish_saved_request_restore, open_archived_request, open_history_request,
+  finish_body_action, finish_request_error, finish_request_search, install_body, install_non_json_response, mark_request_run, prepare_body, restore_open_tabs, run,
+  save_open_tabs, selected_response_text, set_binary_drag_over, set_binary_file, set_color_scheme,
   set_request_loading,
 } from './wasm/gpui_http_client_web.js';
 
@@ -24,9 +30,24 @@ function downloadName({ headers, url }) {
   try { return decodeURIComponent(path) || 'response.bin'; } catch { return path || 'response.bin'; }
 }
 
-function createTabDocuments(tab, transport) {
+function downloadFile(name, body) {
+  const url = URL.createObjectURL(body);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function createTabDocuments(tab, transport, rememberTabs, onRun) {
   let disposed = false;
   let responseDownload;
+  let pendingRestore;
+  let sourceBody;
+  let originalRequestBody;
+  let pendingRequestBody;
+  const finish = (response, action, error = '') =>
+    finish_body_action(tab, response, action, 0, '', String(error));
   const bodyEditor = (response, metadata) => ({
     prepare_json5_file: (id, view) => prepare_body(tab, response, id, view),
     advance_json5_file_preparation: id => advance_body_preparation(tab, response, id),
@@ -35,36 +56,66 @@ function createTabDocuments(tab, transport) {
     open_prepared_json5_file: (_name, _view, highlights, folds, brackets, diagnostics) => {
       const installed = install_body(tab, response, metadata(), highlights, folds, brackets, diagnostics);
       if (installed && response) responseDownload = undefined;
+      if (installed && !response) {
+        originalRequestBody = pendingRequestBody ?? originalRequestBody;
+        sourceBody = originalRequestBody;
+        pendingRequestBody = undefined;
+        if (pendingRestore) {
+          pendingRestore.resolve();
+          pendingRestore = undefined;
+        }
+      }
       return installed;
     },
-    apply_syntax_result: (revision, highlights, folds, brackets, diagnostics) =>
-      apply_syntax(tab, revision, highlights, folds, brackets, diagnostics),
+    apply_syntax_result: (revision, highlights, folds, brackets, diagnostics) => {
+      if (!response) apply_syntax(tab, revision, highlights, folds, brackets, diagnostics);
+    },
   });
-  let pendingBody;
+  const pendingBodies = [];
   const rejectRequestBody = error => {
-    if (!pendingBody) {
-      console.error('HTTP client request body:', error);
+    pendingRequestBody = undefined;
+    if (pendingRestore) {
+      pendingRestore.reject(error);
+      pendingRestore = undefined;
       return;
     }
-    pendingBody.reject(error);
-    pendingBody = undefined;
+    if (pendingBodies.length === 0) {
+      finish(false, 'open', error?.message ?? error);
+      return;
+    }
+    for (const pending of pendingBodies.splice(0)) pending.reject(error);
   };
   const requestDocuments = new DocumentClient(bodyEditor(false, () => ''), (_name, body) => {
-    pendingBody?.resolve(body);
-    pendingBody = undefined;
+    pendingBodies.shift()?.resolve(body);
   }, rejectRequestBody, {
     onLoading: load => set_request_loading(tab, !!load),
-    onSaveError: rejectRequestBody,
+    onSaveError: error => pendingBodies.shift()?.reject(error),
+    onConverted: (revision, content, error = '') =>
+      finish_body_action(tab, false, 'convert', revision, content, error),
   });
-  const loadRequest = body => {
-    try { requestDocuments.openText('HTTP request', body); }
+  const readJsonBody = (convertToJson = false) => new Promise((resolve, reject) => {
+    pendingBodies.push({ resolve, reject });
+    requestDocuments.save('HTTP request', 'keep', convertToJson);
+  });
+  const stageRequestBody = body => { sourceBody = body; };
+  const loadRequest = (body, name = 'request.json5') => {
+    if (disposed) return;
+    pendingRequestBody = body;
+    try { requestDocuments.openText(name, body); }
     catch (error) {
       requestDocuments.abortOpen();
       set_request_loading(tab, false);
       rejectRequestBody(error);
     }
   };
-  const queueEdit = payload => requestDocuments.edit(JSON.parse(payload));
+  const loadArchivedJson = body => new Promise((resolve, reject) => {
+    pendingRestore = { resolve, reject };
+    loadRequest(body);
+  });
+  const queueEdit = payload => {
+    sourceBody = undefined;
+    requestDocuments.edit(JSON.parse(payload));
+  };
   let responseMetadata;
   const reportResponseError = error => {
     if (disposed) return;
@@ -72,7 +123,10 @@ function createTabDocuments(tab, transport) {
     finish_request_error(tab, error?.message ?? String(error), JSON.stringify(error?.timeline ?? []));
   };
   const responseDocuments = new DocumentClient(
-    bodyEditor(true, () => responseMetadata), undefined, reportResponseError);
+    bodyEditor(true, () => responseMetadata),
+    (name, body) => downloadFile(name, new Blob([body], { type: 'application/json;charset=utf-8' })),
+    reportResponseError,
+    { onSaveError: error => finish(true, 'download', error) });
   const openResponse = ({ body, ...metadata }) => {
     if (disposed) return;
     const empty = metadata.bytes === 0;
@@ -87,39 +141,76 @@ function createTabDocuments(tab, transport) {
     begin_response(tab);
     responseMetadata = JSON.stringify(metadata);
     try {
-      responseDocuments.openText('HTTP response', body);
+      responseDocuments.openText('response.json', body);
     } catch (error) {
       responseDocuments.abortOpen();
       throw error;
     }
   };
   const downloadResponse = () => {
-    if (!responseDownload) return;
-    const url = URL.createObjectURL(responseDownload.body);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = responseDownload.name;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (responseDownload) downloadFile(responseDownload.name, responseDownload.body);
+  };
+  const bodyAction = async (response, action) => {
+    const documents = response ? responseDocuments : requestDocuments;
+    try {
+      switch (action) {
+        case 'revert':
+          if (!response && originalRequestBody !== undefined) {
+            loadRequest(originalRequestBody, requestDocuments.originalDocument.name);
+          }
+          break;
+        case 'convert':
+          if (!response) requestDocuments.convertToJson();
+          break;
+        case 'download': {
+          const name = documents.originalDocument?.name ?? (response ? 'response.json' : 'request.json5');
+          if (response) documents.save(name, 'keep');
+          else downloadFile(name, new Blob([await readJsonBody()], { type: 'application/json;charset=utf-8' }));
+          break;
+        }
+      }
+    } catch (error) {
+      finish(response, action, error?.message ?? error);
+    }
+  };
+  const openRequestFile = async file => {
+    try { loadRequest(await file.text(), file.name); }
+    catch (error) { finish(false, 'open', error?.message ?? error); }
   };
   let binaryFile;
-  const setBinaryFile = file => {
+  let savedAttachment;
+  const setBinaryFile = (file, encoded) => {
     binaryFile = file;
+    savedAttachment = encoded;
     set_binary_file(tab, file.name, file.size);
+    if (!rememberTabs || encoded) return;
+    void serializeBinaryFile(file).then(attachment => {
+      if (!disposed && binaryFile === file) savedAttachment = attachment;
+    }, error => console.warn('Could not remember request attachment:', error));
   };
   const clearBinaryFile = () => {
     binaryFile = undefined;
+    savedAttachment = undefined;
+  };
+  const copyRequestTo = async (destination, editorBody) => {
+    const draft = jsonBodyForStorage(editorBody);
+    destination.stageRequestBody(draft);
+    // File contents are immutable. Each tab still owns its attachment choice.
+    if (binaryFile) destination.setBinaryFile(binaryFile, savedAttachment);
+    const body = sourceBody === undefined && requestDocuments.active
+      ? await readJsonBody().catch(() => draft)
+      : draft;
+    destination.loadRequest(body);
   };
   const send = (payload, text) => {
     // Return to GPUI after its click handler releases the view.
     void Promise.resolve().then(async () => {
       if (disposed) return;
-      const request = JSON.parse(payload);
-      const body = request.body_format === 'json' ? await new Promise((resolve, reject) => {
-        pendingBody = { resolve, reject };
-        requestDocuments.save('HTTP request', 'keep');
-      }) : prepareRequestBody(request.body_format, text, binaryFile);
+      const { convert_json_on_send, ...request } = JSON.parse(payload);
+      const body = request.body_format === 'json' ? await readJsonBody(convert_json_on_send === true)
+        : prepareRequestBody(request.body_format, text, binaryFile);
       if (disposed) return;
+      onRun();
       return transport.send({ ...request, body });
     })
       .then(response => { if (response && !disposed) openResponse(response); })
@@ -129,67 +220,162 @@ function createTabDocuments(tab, transport) {
     const request = JSON.parse(payload);
     let body = text;
     if (request.body_format === 'json') {
-      body = await new Promise((resolve, reject) => {
-        pendingBody = { resolve, reject };
-        requestDocuments.save('HTTP request', 'keep');
-      });
+      body = await readJsonBody();
     } else if (request.body_format === 'binary' && binaryFile) {
-      body = {
-        name: binaryFile.name,
-        type: binaryFile.type,
-        last_modified: binaryFile.lastModified,
-        data: await new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(reader.result);
-          reader.onerror = () => reject(reader.error);
-          reader.readAsDataURL(binaryFile);
-        }),
-      };
+      body = savedAttachment ?? await serializeBinaryFile(binaryFile);
     }
-    const key = 'json5-http-client.archived-requests';
-    const archived = JSON.parse(localStorage.getItem(key) ?? '[]');
-    if (!Array.isArray(archived)) throw new Error('Invalid archived requests storage');
-    archived.push({ id: crypto.randomUUID(), archived_at: new Date().toISOString(), request: { ...request, body } });
-    localStorage.setItem(key, JSON.stringify(archived));
+    return archiveRequest({ ...request, body });
   };
   const dispose = () => {
     disposed = true;
-    pendingBody?.reject(new Error('Request tab closed'));
-    pendingBody = undefined;
+    for (const pending of pendingBodies.splice(0)) pending.reject(new Error('Request tab closed'));
+    pendingRestore?.reject(new Error('Request tab closed'));
+    pendingRestore = undefined;
     for (const documents of [requestDocuments, responseDocuments]) {
       documents.abortOpen();
       documents.worker?.terminate();
     }
   };
-  return { loadRequest, queueEdit, openResponse, reportResponseError, send, archive, setBinaryFile, clearBinaryFile, downloadResponse, dispose };
+  // Keep the exact original bytes until the request editor is changed.
+  const jsonBodyForStorage = editorBody => sourceBody ?? editorBody ?? '';
+  const attachment = () => savedAttachment;
+  return { loadRequest, loadArchivedJson, stageRequestBody, copyRequestTo, queueEdit, openResponse, reportResponseError, send, archive, setBinaryFile, clearBinaryFile, downloadResponse, bodyAction, openRequestFile, dispose, jsonBodyForStorage, attachment };
 }
 
-async function start(transport, initial) {
+const openTabsKey = 'json5-http-client.open-tabs.v1';
+
+async function start(transport, initial, rememberTabs) {
   const stopHistory = preserveHistoryMouseButtons();
   const [{ inter, mono, interItalic }] = await Promise.all([loadFonts(), init()]);
   const tabs = new Map();
   const closedTabs = new Set();
   const documentsFor = tab => {
-    if (!tabs.has(tab)) tabs.set(tab, createTabDocuments(tab, transport));
+    if (!tabs.has(tab)) tabs.set(tab, createTabDocuments(tab, transport, rememberTabs, () => {
+      mark_request_run(tab);
+      scheduleWorkspaceSave();
+    }));
     return tabs.get(tab);
   };
   const loadRequest = (tab, body) => queueMicrotask(() => {
     if (!closedTabs.has(tab)) documentsFor(tab).loadRequest(body);
   });
+  const duplicateTab = (source, destination, editorBody) => queueMicrotask(() => {
+    if (closedTabs.has(destination)) return;
+    const target = documentsFor(destination);
+    const original = tabs.get(source);
+    if (original) void original.copyRequestTo(target, editorBody);
+    else target.loadRequest(editorBody);
+  });
   const queueEdit = (tab, payload) => documentsFor(tab).queueEdit(payload);
   const send = (tab, payload, text) => documentsFor(tab).send(payload, text);
   const downloadResponse = tab => documentsFor(tab).downloadResponse();
-  const closeTab = tab => {
+  const closeTab = (tab, snapshot) => {
     closedTabs.add(tab);
+    if (rememberTabs && snapshot) {
+      closedHistory.push({ ...fillTabSnapshot(JSON.parse(snapshot)), closed_at: Date.now() });
+    }
     queueMicrotask(() => {
       tabs.get(tab)?.dispose();
       tabs.delete(tab);
     });
+    scheduleWorkspaceSave();
   };
   const archiveTab = (tab, payload, text) => {
     void Promise.resolve().then(() => documentsFor(tab).archive(payload, text)).then(
-      () => finish_archive(tab, ''),
-      error => finish_archive(tab, error?.message ?? String(error)),
+      id => finish_archive(tab, '', id),
+      error => finish_archive(tab, error?.message ?? String(error), ''),
+    );
+  };
+  let cancelSearch;
+  const listSavedRequests = (list, query, snapshots, searchId) => {
+    if (list === 'archive') return JSON.stringify(listArchivedRequests());
+    if (list === 'cancel_search') return cancelSearch?.();
+    const closed = pruneClosedTabs(closedHistory, retention);
+    if (list === 'search') {
+      cancelSearch?.();
+      const filters = JSON.parse(query);
+      const active = JSON.parse(snapshots).map(fillTabSnapshot);
+      const worker = new Worker(new URL('./request-search-worker.js', import.meta.url), { type: 'module' });
+      const finish = (entries, error = '') => {
+        stop();
+        finish_request_search(searchId, JSON.stringify(entries ?? []), error);
+      };
+      const timer = setTimeout(() => finish([], 'Search took too long. Try a narrower filter or simpler regular expression.'), 5000);
+      const stop = () => {
+        clearTimeout(timer);
+        worker.terminate();
+        if (cancelSearch === stop) cancelSearch = undefined;
+      };
+      cancelSearch = stop;
+      worker.onmessage = ({ data }) => finish(data.entries, data.error);
+      worker.onerror = () => finish([], 'Could not search requests.');
+      try {
+        worker.postMessage({
+          query: filters, active,
+          closed: filters.sources.history ? closed : [],
+          archive: filters.sources.archive ? readArchive().reverse() : [],
+        });
+      } catch (error) {
+        stop();
+        throw error;
+      }
+      return;
+    }
+    return JSON.stringify(closed.map(({ id, request }) => ({
+      id: String(id), method: request.method, url: request.url,
+      created_at: request.created_at, last_run_at: request.last_run_at,
+    })));
+  };
+  const findHistoryRequest = id => {
+    const entry = closedHistory.find(tab => String(tab.id) === id);
+    if (!entry) throw new Error('This request is no longer in history.');
+    return entry;
+  };
+  const previewSavedRequest = (list, id, snapshot) => JSON.stringify(list === 'archive'
+    ? readArchivedPreview(id)
+    : requestPreview(historyRequestPreview(snapshot
+      ? fillTabSnapshot(JSON.parse(snapshot))
+      : findHistoryRequest(id))));
+  const deleteSavedRequest = (list, id) => {
+    if (list === 'archive') return removeArchivedRequest(id);
+    const entry = findHistoryRequest(id);
+    const raw = localStorage.getItem(openTabsKey);
+    if (raw) {
+      const session = JSON.parse(raw);
+      session.tabs = session.tabs.filter(tab => tab.id !== entry.id || !isClosedTab(tab));
+      localStorage.setItem(openTabsKey, JSON.stringify(session));
+    }
+    closedHistory = closedHistory.filter(tab => tab.id !== entry.id);
+  };
+  const restoreSavedRequest = (list, id) => {
+    // The WASM click handler must release the workspace before creating a tab.
+    void Promise.resolve().then(async () => {
+      if (list === 'history') {
+        const { json_body, attachment, closed_at, ...record } = findHistoryRequest(id);
+        const file = restoreBinaryFile(attachment);
+        const tab = open_history_request(JSON.stringify(record));
+        closedTabs.delete(tab);
+        const documents = documentsFor(tab);
+        await documents.loadArchivedJson(json_body ?? '');
+        if (file) documents.setBinaryFile(file, attachment);
+        closedHistory = closedHistory.filter(entry => entry.id !== tab);
+        return;
+      }
+      const { body, ...request } = readArchivedRequest(id);
+      const binary = request.body_format === 'binary';
+      if (!binary && typeof body !== 'string') throw new Error('The archived request body is invalid.');
+      const file = binary ? restoreBinaryFile(body) : undefined;
+      const text = !binary && request.body_format !== 'json' ? body : '';
+      const tab = open_archived_request(id, JSON.stringify(request), text);
+      const documents = documentsFor(tab);
+      if (request.body_format === 'json') await documents.loadArchivedJson(body);
+      if (file) documents.setBinaryFile(file, body);
+    }).then(
+      () => {
+        finish_saved_request_restore('');
+        scheduleWorkspaceSave();
+      },
+      error => finish_saved_request_restore(error?.message ?? String(error)),
     );
   };
   const fileInput = document.createElement('input');
@@ -197,6 +383,27 @@ async function start(transport, initial) {
   fileInput.hidden = true;
   document.body.append(fileInput);
   let fileTab;
+  let jsonFileTab;
+  const jsonFileInput = document.createElement('input');
+  jsonFileInput.type = 'file';
+  jsonFileInput.accept = '.json,.json5,application/json,application/json5';
+  jsonFileInput.hidden = true;
+  document.body.append(jsonFileInput);
+  jsonFileInput.addEventListener('change', () => {
+    const file = jsonFileInput.files?.[0];
+    jsonFileInput.value = '';
+    if (file && !closedTabs.has(jsonFileTab)) void documentsFor(jsonFileTab).openRequestFile(file);
+  });
+  const bodyAction = (tab, response, action) => {
+    if (action === 'open') {
+      jsonFileTab = tab;
+      jsonFileInput.click();
+    } else {
+      queueMicrotask(() => {
+        if (!closedTabs.has(tab)) void documentsFor(tab).bodyAction(response, action);
+      });
+    }
+  };
   const pickBinary = tab => {
     fileTab = tab;
     fileInput.click();
@@ -213,7 +420,78 @@ async function start(transport, initial) {
   const initialMetadata = response
     ? JSON.stringify({ ...initialRequest, response: { ...response, body: undefined } })
     : JSON.stringify(initialRequest);
-  const ready = () => queueMicrotask(() => {
+  let workspaceReady = false;
+  let retention;
+  let closedHistory = [];
+  let saveQueued = false;
+  const fillTabSnapshot = tab => {
+    const documents = tabs.get(tab.id);
+    tab.json_body = documents?.jsonBodyForStorage(tab.json_body) ?? tab.json_body ?? '';
+    tab.attachment = documents?.attachment();
+    return tab;
+  };
+  const persistOpenTabs = () => {
+    if (!rememberTabs || !workspaceReady) return;
+    try {
+      const raw = save_open_tabs();
+      if (!raw) return;
+      const session = JSON.parse(raw);
+      session.tabs.forEach(fillTabSnapshot);
+      const stored = storeWorkspace(localStorage, openTabsKey, session, closedHistory, retention);
+      closedHistory = stored.retained;
+      if (stored.droppedForSpace) {
+        console.warn('Browser storage is full. Removed the oldest closed requests to save open tabs.');
+      }
+      if (stored.omittedAttachments) {
+        console.warn('Request attachments exceeded browser storage. Saved the open tabs without attachments.');
+      }
+    } catch (error) {
+      console.warn('Could not save the request workspace:', error);
+    }
+  };
+  function scheduleWorkspaceSave() {
+    if (!rememberTabs || saveQueued) return;
+    saveQueued = true;
+    queueMicrotask(() => {
+      saveQueued = false;
+      persistOpenTabs();
+    });
+  }
+  const restoreOpenTabs = () => {
+    let session;
+    try {
+      const raw = localStorage.getItem(openTabsKey);
+      if (!raw) return false;
+      session = JSON.parse(raw);
+      closedHistory = session.tabs.filter(isClosedTab);
+      session.tabs = session.tabs.filter(tab => !isClosedTab(tab));
+      // Rust only needs the active tab metadata. The browser owns draft bodies and files.
+      const metadata = session.tabs.map(({ json_body, attachment, ...tab }) => tab);
+      if (!restore_open_tabs(JSON.stringify({ ...session, tabs: metadata }))) return false;
+    } catch (error) {
+      console.warn('Could not restore open request tabs:', error);
+      return false;
+    }
+    for (const { id, json_body: body, attachment } of session.tabs) {
+      const documents = documentsFor(id);
+      documents.loadRequest(typeof body === 'string' ? body : '');
+      if (!attachment) continue;
+      try {
+        const file = restoreBinaryFile(attachment);
+        if (file) documents.setBinaryFile(file, attachment);
+      } catch (error) {
+        console.warn('Could not restore request attachment:', error);
+      }
+    }
+    return true;
+  };
+  const ready = history => queueMicrotask(() => {
+    retention = JSON.parse(history);
+    workspaceReady = true;
+    if (rememberTabs && restoreOpenTabs()) {
+      scheduleWorkspaceSave();
+      return;
+    }
     const documents = documentsFor(0);
     documents.loadRequest(initial.request);
     if (response) {
@@ -228,11 +506,17 @@ async function start(transport, initial) {
   } catch {
     // Storage can be unavailable. Start with the built-in defaults.
   }
-  const persistRequestDefaults = value => localStorage.setItem(requestDefaultsKey, value);
+  const persistRequestDefaults = value => {
+    localStorage.setItem(requestDefaultsKey, value);
+    const next = JSON.parse(value).history;
+    const policyChanged = next.mode !== retention.mode || next[next.mode] !== retention[retention.mode];
+    retention = next;
+    if (policyChanged) scheduleWorkspaceSave();
+  };
   const stopContextMenu = preserveNativeContextMenu(() => consume_custom_context_menu());
   try {
-    run(readColorScheme().dark, inter, mono, interItalic, send, queueEdit, loadRequest, pickBinary, clearBinary, downloadResponse, closeTab, archiveTab, ready,
-      initialMetadata, requestDefaults, persistRequestDefaults);
+    run(readColorScheme().dark, inter, mono, interItalic, send, queueEdit, loadRequest, pickBinary, clearBinary, downloadResponse, bodyAction, closeTab, archiveTab, duplicateTab, ready,
+      initialMetadata, requestDefaults, persistRequestDefaults, listSavedRequests, restoreSavedRequest, deleteSavedRequest, previewSavedRequest);
   } catch (error) {
     stopContextMenu();
     throw error;
@@ -336,8 +620,15 @@ async function start(transport, initial) {
     dark = state.dark;
     set_color_scheme(dark);
   });
+  if (rememberTabs) {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') persistOpenTabs();
+    });
+  }
   window.addEventListener('pagehide', event => {
+    persistOpenTabs();
     if (event.persisted) return;
+    cancelSearch?.();
     for (const documents of tabs.values()) documents.dispose();
     stopTheme();
     stopHistory();
@@ -358,7 +649,7 @@ async function start(transport, initial) {
 const demo = new URLSearchParams(location.search).has('preview');
 const initial = demo ? preview : { url: '', request: '{}', headers: '' };
 const transport = demo ? createPreviewTransport(preview.response) : createProxyTransport();
-void start(transport, initial).catch(error => {
+void start(transport, initial, !demo).catch(error => {
   console.error('HTTP client:', error);
   const output = document.createElement('div');
   output.id = 'error';

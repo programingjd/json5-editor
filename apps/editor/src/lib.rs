@@ -25,6 +25,7 @@ mod prepared_document;
 mod save_overlay;
 mod search_panel;
 mod shortcuts;
+use shortcuts::tooltip as search_tooltip;
 mod status_bar;
 mod streaming;
 mod syntax_data;
@@ -225,7 +226,7 @@ impl Json5EditorApp {
             }
         });
 
-        let search_panel = search_panel::EditorSearchPanel::new(&editor, window, cx);
+        let search_panel = search_panel::EditorSearchPanel::new(&editor, true, window, cx);
         let status_bar = status_bar::EditorStatusBar::new(&editor, cx);
         let filename_field = filename::Filename::new(filename.clone(), editor.clone(), cx);
         cx.new(|cx: &mut Context<Self>| {

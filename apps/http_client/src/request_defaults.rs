@@ -26,10 +26,94 @@ use crate::{
 };
 
 const DEFAULT_TIMEOUT_SECONDS: u32 = 30;
+const MAX_HISTORY_LIMIT: u32 = 9999;
 const CLOSE_ICON: &[u8] = include_bytes!("../../../assets/icons/close.svg");
 const CHEVRON_ICON: &[u8] = include_bytes!("../../../assets/icons/chevron-down.svg");
 
 static NEXT_DEFAULT_HEADER_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum HistoryMode {
+    #[default]
+    Days,
+    Entries,
+}
+
+impl HistoryMode {
+    fn label(self, limit: u32) -> &'static str {
+        match (self, limit) {
+            (Self::Days, 1) => "day",
+            (Self::Entries, 1) => "entry",
+            (Self::Days, _) => "days",
+            (Self::Entries, _) => "entries",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(from = "StoredHistoryRetention")]
+pub(super) struct HistoryRetention {
+    mode: HistoryMode,
+    days: u32,
+    entries: u32,
+}
+
+impl Default for HistoryRetention {
+    fn default() -> Self {
+        Self {
+            mode: HistoryMode::Days,
+            days: 365,
+            entries: 100,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StoredHistoryRetention {
+    mode: HistoryMode,
+    days: Option<u32>,
+    entries: Option<u32>,
+    limit: Option<u32>,
+}
+
+impl From<StoredHistoryRetention> for HistoryRetention {
+    fn from(saved: StoredHistoryRetention) -> Self {
+        let defaults = Self::default();
+        let legacy_limit = |mode| saved.limit.filter(|_| saved.mode == mode);
+        Self {
+            mode: saved.mode,
+            days: saved
+                .days
+                .or_else(|| legacy_limit(HistoryMode::Days))
+                .unwrap_or(defaults.days)
+                .min(MAX_HISTORY_LIMIT),
+            entries: saved
+                .entries
+                .or_else(|| legacy_limit(HistoryMode::Entries))
+                .unwrap_or(defaults.entries)
+                .min(MAX_HISTORY_LIMIT),
+        }
+    }
+}
+
+impl HistoryRetention {
+    fn limit(self) -> u32 {
+        match self.mode {
+            HistoryMode::Days => self.days,
+            HistoryMode::Entries => self.entries,
+        }
+    }
+
+    fn set_limit_and_mode(&mut self, limit: u32, mode: HistoryMode) {
+        match self.mode {
+            HistoryMode::Days => self.days = limit,
+            HistoryMode::Entries => self.entries = limit,
+        }
+        self.mode = mode;
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct DefaultHeaderId(u64);
@@ -58,6 +142,8 @@ pub(super) fn parse_header_line(line: &str) -> Option<(&str, &str)> {
 pub(super) struct RequestDefaults {
     pub(super) timeout_seconds: Option<u32>,
     pub(super) follow_redirects: bool,
+    pub(super) convert_json_on_send: bool,
+    pub(super) history: HistoryRetention,
     headers: String,
     #[serde(skip)]
     default_headers: Vec<DefaultHeader>,
@@ -70,6 +156,8 @@ impl Default for RequestDefaults {
         let mut defaults = Self {
             timeout_seconds: None,
             follow_redirects: true,
+            convert_json_on_send: true,
+            history: HistoryRetention::default(),
             headers: concat!(
                 "User-Agent: JSON5-HTTP-Client/",
                 env!("CARGO_PKG_VERSION"),
@@ -95,6 +183,8 @@ impl RequestDefaults {
     pub(super) fn from_parts(
         timeout_seconds: Option<u32>,
         follow_redirects: bool,
+        convert_json_on_send: bool,
+        history: HistoryRetention,
         headers: String,
         default_headers: Vec<DefaultHeader>,
         live_header_ids: Option<Vec<DefaultHeaderId>>,
@@ -102,6 +192,8 @@ impl RequestDefaults {
         Self {
             timeout_seconds,
             follow_redirects,
+            convert_json_on_send,
+            history,
             headers,
             default_headers,
             live_header_ids,
@@ -123,6 +215,8 @@ impl RequestDefaults {
     pub(super) fn same_storage(&self, other: &Self) -> bool {
         self.timeout_seconds == other.timeout_seconds
             && self.follow_redirects == other.follow_redirects
+            && self.convert_json_on_send == other.convert_json_on_send
+            && self.history == other.history
             && self.headers == other.headers
     }
 
@@ -241,7 +335,8 @@ pub(super) fn request_settings_controls(
         .child(divider(cx))
         .child(setting_row(
             "Follow redirect",
-            redirect_switch(follow_redirects, cx).on_click(on_redirect_click),
+            setting_switch("follow-redirects", "Follow redirects", follow_redirects, cx)
+                .on_click(on_redirect_click),
             redirect_action,
         ))
 }
@@ -351,14 +446,45 @@ fn timeout_field(
         .child(menu)
 }
 
-fn redirect_switch(enabled: bool, cx: &App) -> Button {
+pub(super) fn convert_json_control(
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    inheritance: Option<SettingInheritance>,
+    cx: &App,
+) -> Div {
+    const LABEL: &str = "Convert JSON5 to JSON on send";
+    let action = inheritance.map(|inheritance| {
+        inheritance_button(
+            "convert-json-inheritance",
+            inheritance.inherited,
+            "Override inherited JSON conversion",
+            "Reset JSON conversion to default",
+            inheritance.on_click,
+            cx,
+        )
+        .into_any_element()
+    });
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(divider(cx))
+        .child(setting_row(
+            LABEL,
+            setting_switch("convert-json-on-send", LABEL, enabled, cx).on_click(on_click),
+            action,
+        ))
+}
+
+fn setting_switch(id: &'static str, label: &'static str, enabled: bool, cx: &App) -> Button {
     let palette = palette::get(cx);
     let track = if enabled {
         palette.selection
     } else {
         palette.hover
     };
-    Button::new("follow-redirects")
+    Button::new(id)
         .custom(
             ButtonCustomVariant::new(cx)
                 .color(track)
@@ -366,7 +492,7 @@ fn redirect_switch(enabled: bool, cx: &App) -> Button {
                 .active(track.opacity(0.7)),
         )
         .role(Role::Switch)
-        .accessibility_label("Follow redirects")
+        .accessibility_label(label)
         .toggled(enabled)
         .cursor_pointer()
         .w_8()
@@ -387,11 +513,15 @@ pub(super) struct RequestDefaultsDialog {
     timeout: Entity<InputState>,
     timeout_enabled: bool,
     follow_redirects: bool,
+    convert_json_on_send: bool,
+    history: HistoryRetention,
+    history_limit: Entity<InputState>,
     headers: Entity<RequestFields>,
     workspace: WeakEntity<Workspace>,
     last_saved: RequestDefaults,
     save_failed: bool,
     _timeout_subscription: Subscription,
+    _history_subscription: Subscription,
     _headers_observation: Subscription,
 }
 
@@ -403,6 +533,13 @@ impl RequestDefaultsDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let timeout = cx.new(|cx| timeout_input(defaults.timeout_seconds, window, cx));
+        let history_limit = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(defaults.history.limit().to_string())
+                .validate(|text, _| {
+                    text.len() <= 4 && text.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        });
         let headers =
             cx.new(|cx| RequestFields::default_headers(defaults.default_headers(), window, cx));
         let timeout_subscription =
@@ -414,16 +551,26 @@ impl RequestDefaultsDialog {
         let headers_observation = cx.observe_in(&headers, window, |this, _, window, cx| {
             this.persist(window, cx)
         });
+        let history_subscription =
+            cx.subscribe_in(&history_limit, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    this.commit_history(this.history.mode, window, cx);
+                }
+            });
         Self {
             focus: cx.focus_handle(),
             timeout,
             timeout_enabled: defaults.timeout_seconds.is_some(),
             follow_redirects: defaults.follow_redirects,
+            convert_json_on_send: defaults.convert_json_on_send,
+            history: defaults.history,
+            history_limit,
             headers,
             workspace,
             last_saved: defaults.clone(),
             save_failed: false,
             _timeout_subscription: timeout_subscription,
+            _history_subscription: history_subscription,
             _headers_observation: headers_observation,
         }
     }
@@ -434,6 +581,8 @@ impl RequestDefaultsDialog {
         let defaults = RequestDefaults::from_parts(
             timeout_seconds(&self.timeout, self.timeout_enabled, cx),
             self.follow_redirects,
+            self.convert_json_on_send,
+            self.history,
             headers,
             default_headers,
             Some(live_ids),
@@ -455,9 +604,70 @@ impl RequestDefaultsDialog {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_history(self.history.mode, window, cx);
         let _ = self
             .workspace
             .update(cx, |workspace, cx| workspace.close_settings(window, cx));
+    }
+
+    fn commit_history(&mut self, mode: HistoryMode, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.history_limit.read(cx).value();
+        let limit = value.parse().unwrap_or_else(|_| self.history.limit());
+        self.history.set_limit_and_mode(limit, mode);
+        let canonical = self.history.limit().to_string();
+        if value.as_str() != canonical {
+            self.history_limit
+                .update(cx, |state, cx| state.set_value(canonical, window, cx));
+        }
+        self.persist(window, cx);
+    }
+
+    fn history_field(&self, cx: &Context<Self>) -> Div {
+        let mode = self.history.mode;
+        let muted = cx.theme().muted_foreground;
+        let owner = cx.weak_entity();
+        param_field(false, cx)
+            .flex_none()
+            .w(rems(8.5))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(field_input(&self.history_limit, "History limit")),
+            )
+            .child(
+                field_button("history-retention-mode", cx)
+                    .with_size(Size::Small)
+                    .cursor_pointer()
+                    .flex_none()
+                    .accessibility_label("History retention unit")
+                    .child(
+                        div()
+                            .text_color(muted)
+                            .child(mode.label(self.history.limit())),
+                    )
+                    .child(field_button_icon(CHEVRON_ICON, rems(0.75), muted, true))
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        [
+                            (HistoryMode::Days, "Days"),
+                            (HistoryMode::Entries, "Entries"),
+                        ]
+                        .into_iter()
+                        .fold(
+                            menu.with_size(Size::Small),
+                            |menu, (option, label)| {
+                                let owner = owner.clone();
+                                menu.item(checked_menu_item(label, mode == option).on_click(
+                                    move |_, window, cx| {
+                                        let _ = owner.update(cx, |this, cx| {
+                                            this.commit_history(option, window, cx)
+                                        });
+                                    },
+                                ))
+                            },
+                        )
+                    }),
+            )
     }
 }
 
@@ -491,7 +701,16 @@ impl Render for RequestDefaultsDialog {
             None,
             None,
             cx,
-        );
+        )
+        .child(convert_json_control(
+            self.convert_json_on_send,
+            cx.listener(|this, _, window, cx| {
+                this.convert_json_on_send = !this.convert_json_on_send;
+                this.persist(window, cx);
+            }),
+            None,
+            cx,
+        ));
         let dialog = div()
             .id("request-defaults-dialog")
             .role(Role::Dialog)
@@ -532,6 +751,13 @@ impl Render for RequestDefaultsDialog {
                             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     ),
             )
+            .child(div().font_semibold().child("History"))
+            .child(setting_row(
+                "Keep closed requests",
+                self.history_field(cx),
+                None,
+            ))
+            .child(divider(cx))
             .child(controls)
             .child(divider(cx))
             .child(
@@ -557,20 +783,51 @@ impl Render for RequestDefaultsDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{DefaultHeaderId, RequestDefaults};
+    use super::{DefaultHeaderId, HistoryMode, RequestDefaults};
+
+    #[test]
+    fn history_remembers_both_limits_and_migrates_the_previous_mode() {
+        let defaults = RequestDefaults::from_storage("");
+        assert_eq!(defaults.history.days, 365);
+        assert_eq!(defaults.history.entries, 100);
+
+        let mut settings =
+            RequestDefaults::from_storage(r#"{"history":{"mode":"days","limit":300}}"#);
+        assert_eq!(settings.history.limit(), 300);
+        settings
+            .history
+            .set_limit_and_mode(300, HistoryMode::Entries);
+        assert_eq!(settings.history.limit(), 100);
+        settings.history.set_limit_and_mode(50, HistoryMode::Days);
+        assert_eq!(settings.history.limit(), 300);
+
+        let mut restored =
+            RequestDefaults::from_storage(&serde_json::to_string(&settings).unwrap());
+        restored
+            .history
+            .set_limit_and_mode(300, HistoryMode::Entries);
+        assert_eq!(restored.history.limit(), 50);
+        let legacy_entries =
+            RequestDefaults::from_storage(r#"{"history":{"mode":"entries","limit":42}}"#);
+        assert_eq!(legacy_entries.history.limit(), 42);
+        assert_eq!(legacy_entries.history.days, 365);
+    }
 
     #[test]
     fn saved_settings_replace_the_built_in_defaults() {
         let defaults = RequestDefaults::from_storage(
-            r#"{"timeout_seconds":45,"follow_redirects":false,"headers":""}"#,
+            r#"{"timeout_seconds":45,"follow_redirects":false,"convert_json_on_send":false,"headers":""}"#,
         );
         assert_eq!(defaults.timeout_seconds, Some(45));
         assert!(!defaults.follow_redirects);
+        assert!(!defaults.convert_json_on_send);
         assert!(defaults.default_headers().is_empty());
 
         let built_in = RequestDefaults::from_storage("");
         assert_eq!(built_in.timeout_seconds, None);
         assert!(built_in.follow_redirects);
+        assert!(built_in.convert_json_on_send);
+        assert!(RequestDefaults::from_storage(r#"{"headers":""}"#).convert_json_on_send);
         assert!(
             built_in
                 .default_headers()
@@ -599,6 +856,8 @@ mod tests {
         defaults = RequestDefaults::from_parts(
             defaults.timeout_seconds,
             defaults.follow_redirects,
+            defaults.convert_json_on_send,
+            defaults.history,
             "Accept: */*".into(),
             defaults.default_headers().to_vec(),
             Some(vec![existing_id, transient_id]),

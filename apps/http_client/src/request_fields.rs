@@ -11,6 +11,7 @@ use gpui_kit::{
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     accesskit::Role, div, prelude::FluentBuilder as _, rems,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     buttons::{
@@ -55,6 +56,20 @@ impl RowInheritance {
 struct HeaderDefaultsState {
     defaults: Vec<DefaultHeader>,
     dismissed: Vec<DefaultHeaderId>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct SavedHeaders {
+    rows: Vec<SavedHeader>,
+    dismissed: Vec<usize>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SavedHeader {
+    name: String,
+    value: String,
+    default_index: Option<usize>,
+    inherited: bool,
 }
 
 struct ParamRow {
@@ -156,6 +171,92 @@ impl RequestFields {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::build_request_headers(defaults, overrides, false, window, cx)
+    }
+
+    pub(super) fn restored_headers(
+        defaults: &RequestDefaults,
+        headers: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build_request_headers(defaults, headers, true, window, cx)
+    }
+
+    pub(super) fn save_headers(&self, cx: &App) -> SavedHeaders {
+        let state = self.defaults.as_ref().expect("Request header defaults");
+        let default_index = |id| state.defaults.iter().position(|entry| entry.id == id);
+        let rows = self
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let name = row.key.read(cx).value().to_string();
+                let value = row.value.read(cx).value().to_string();
+                let default_index = row.inheritance.default_id().and_then(default_index);
+                (!name.is_empty() || !value.is_empty() || default_index.is_some()).then_some(
+                    SavedHeader {
+                        name,
+                        value,
+                        default_index,
+                        inherited: matches!(row.inheritance, RowInheritance::Inherited(_)),
+                    },
+                )
+            })
+            .collect();
+        SavedHeaders {
+            rows,
+            dismissed: state
+                .dismissed
+                .iter()
+                .copied()
+                .filter_map(default_index)
+                .collect(),
+        }
+    }
+
+    pub(super) fn restore_headers(
+        defaults: &RequestDefaults,
+        saved: SavedHeaders,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let defaults = defaults.default_headers();
+        let mut fields = Self::new(
+            None,
+            false,
+            Some(HeaderDefaultsState {
+                defaults: defaults.to_vec(),
+                dismissed: saved
+                    .dismissed
+                    .into_iter()
+                    .filter_map(|index| defaults.get(index).map(|header| header.id))
+                    .collect(),
+            }),
+        );
+        for header in saved.rows {
+            let default = header
+                .default_index
+                .and_then(|index| defaults.get(index))
+                .filter(|default| default.name.eq_ignore_ascii_case(&header.name));
+            let inheritance = match (default, header.inherited) {
+                (Some(default), true) => RowInheritance::Inherited(default.id),
+                (Some(default), false) => RowInheritance::Overridden(default.id),
+                (None, _) => RowInheritance::None,
+            };
+            let row = fields.new_header_row(&header.name, &header.value, inheritance, window, cx);
+            fields.rows.push(row);
+        }
+        fields.ensure_empty_row(window, cx);
+        fields
+    }
+
+    fn build_request_headers(
+        defaults: &RequestDefaults,
+        overrides: &str,
+        restoring: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let default_headers = defaults.default_headers();
         let mut used_defaults = vec![false; default_headers.len()];
         let override_rows: Vec<_> = overrides
@@ -182,11 +283,19 @@ impl RequestFields {
             false,
             Some(HeaderDefaultsState {
                 defaults: default_headers.to_vec(),
-                dismissed: Vec::new(),
+                dismissed: if restoring {
+                    default_headers
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, header)| (!used_defaults[index]).then_some(header.id))
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             }),
         );
         for (index, default) in default_headers.iter().enumerate() {
-            if !used_defaults[index] {
+            if !restoring && !used_defaults[index] {
                 let row = fields.new_header_row(
                     &default.name,
                     &default.value,

@@ -2,6 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     ops::Range,
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -15,20 +16,21 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, Size,
     button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _},
     input::{Editor, EditorState, Input, InputState, Textarea, TextareaState},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
+    popover::Popover,
     scroll::ScrollableElement as _,
     toolbar::Toolbar,
     tooltip::Tooltip,
 };
 use gpui_kit::{
-    Anchor, AnyElement, App, AppContext as _, BorderStyle, Bounds, ClipboardItem, Context, Corners,
-    CursorStyle, DispatchPhase, Div, DragMoveEvent, Edges, Element, ElementId, EmptyView, Entity,
-    FocusHandle, Focusable as _, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
-    InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, LayoutId, MouseButton,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement as _, Pixels, Point, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
-    Subscription, TextLayout, TextStyleRefinement, Window, accesskit::Role, canvas, deferred, div,
-    prelude::FluentBuilder as _, px, relative, rems, transparent_black,
+    Along, Anchor, AnyElement, App, AppContext as _, Axis, BorderStyle, Bounds, ClipboardItem,
+    Context, Corners, CursorStyle, DispatchPhase, Div, DragMoveEvent, Edges, Element, ElementId,
+    EmptyView, Entity, FocusHandle, Focusable as _, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, LayoutId,
+    MouseButton, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement as _, Pixels, Point,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
+    Subscription, TextLayout, TextStyleRefinement, WeakEntity, Window, accesskit::Role, canvas,
+    deferred, div, prelude::FluentBuilder as _, px, relative, rems, transparent_black,
 };
 use js_sys::Function;
 use serde::{Deserialize, Serialize};
@@ -36,6 +38,10 @@ use wasm_bindgen::JsValue;
 
 use crate::{
     DETAIL_PANE_MAX_WIDTH_REMS,
+    archive::{
+        RequestDates, RequestList, SavedRequestEntry, SavedRequestPreview, SavedRequestsPane,
+    },
+    body_toolbar::BodyAction,
     buttons::{
         action_button, checked_menu_item, field_button, field_button_icon, field_button_label,
         small_icon,
@@ -43,20 +49,26 @@ use crate::{
     palette,
     query::url_with_default_scheme,
     request_defaults::{
-        RequestDefaults, RequestDefaultsDialog, SettingInheritance, request_settings_controls,
-        set_timeout_input, timeout_input, timeout_seconds,
+        RequestDefaults, RequestDefaultsDialog, SettingInheritance, convert_json_control,
+        request_settings_controls, set_timeout_input, timeout_input, timeout_seconds,
     },
-    request_fields::RequestFields,
+    request_fields::{RequestFields, SavedHeaders},
     response_headers::ResponseHeaders,
+    search_panel::EditorSearchPanel,
     timeline_foregrounds,
     tree_sitter_highlighter::{ParseSnapshot, SyntaxEditHandler, TreeSitterHighlighter},
-    workspace_tab_background, workspace_tab_foreground,
+    workspace_tab_foreground,
+    workspace_tabs::{
+        NEW_TAB_WIDTH, RenameTab, TAB_GAP, TAB_STRIP_PADDING, TabColor, TabSlot, default_tab_name,
+        duplicate_tab_name, visible_tab_slots,
+    },
 };
 
-const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 const RESPONSE_TABS: &[&str] = &["Response", "Headers", "Cookies", "Timeline"];
 const DEFAULT_REQUEST_FRACTION: f32 = 0.515;
 const MIN_PANE_FRACTION: f32 = 0.2;
+const STACKED_PANES_BREAKPOINT: Pixels = px(700.);
+const PANE_SPACING_REMS: f32 = 0.5;
 const REQUEST_PANE_CONTEXT: &str = "HttpRequestPane";
 const TIMELINE_CONTEXT: &str = "ResponseTimeline";
 
@@ -72,9 +84,45 @@ pub(super) fn bind_keys(cx: &mut App) {
     ]);
 }
 
-struct PaneResize;
+struct PaneResize(Axis);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum PaneLayout {
+    Automatic,
+    SideBySide,
+    Stacked,
+}
+
+impl PaneLayout {
+    const OPTIONS: [Self; 3] = [Self::Automatic, Self::SideBySide, Self::Stacked];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => "Automatic",
+            Self::SideBySide => "Side by side",
+            Self::Stacked => "Stacked",
+        }
+    }
+
+    fn axis(self, width: Pixels) -> Axis {
+        match self {
+            Self::Automatic if width < STACKED_PANES_BREAKPOINT => Axis::Vertical,
+            Self::Stacked => Axis::Vertical,
+            Self::Automatic | Self::SideBySide => Axis::Horizontal,
+        }
+    }
+}
+
+fn pane_resize_delta(axis: Axis, key: &str) -> Option<f32> {
+    match (axis, key) {
+        (Axis::Horizontal, "left") | (Axis::Vertical, "up") => Some(-0.025),
+        (Axis::Horizontal, "right") | (Axis::Vertical, "down") => Some(0.025),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum RequestTab {
     Params,
     Body,
@@ -82,7 +130,7 @@ enum RequestTab {
     Settings,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum BodyFormat {
     Json,
@@ -140,18 +188,192 @@ pub(super) struct ClientCallbacks {
     pub(super) pick_binary: Function,
     pub(super) clear_binary: Function,
     pub(super) download_response: Function,
+    pub(super) body_action: Function,
     pub(super) close_tab: Function,
     pub(super) archive_tab: Function,
+    pub(super) duplicate_tab: Function,
+    pub(super) list_saved_requests: Function,
+    pub(super) restore_saved_request: Function,
+    pub(super) delete_saved_request: Function,
+    pub(super) preview_saved_request: Function,
 }
 
-#[derive(Serialize)]
-struct Request {
-    method: &'static str,
+#[derive(Serialize, Deserialize)]
+pub(super) struct Request {
+    method: HttpMethod,
     url: String,
     headers: String,
     body_format: BodyFormat,
     timeout_ms: u64,
     follow_redirects: bool,
+    #[serde(default)]
+    convert_json_on_send: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum HttpMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Head,
+    Options,
+}
+
+impl HttpMethod {
+    const OPTIONS: [Self; 7] = [
+        Self::Get,
+        Self::Post,
+        Self::Put,
+        Self::Patch,
+        Self::Delete,
+        Self::Head,
+        Self::Options,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+            Self::Head => "HEAD",
+            Self::Options => "OPTIONS",
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn archived_request_preserves_the_http_method() {
+    for method in HttpMethod::OPTIONS {
+        let json = serde_json::json!({
+            "method": method.label(),
+            "url": "https://example.com/",
+            "headers": "",
+            "body_format": "no_body",
+            "timeout_ms": 0,
+            "follow_redirects": true,
+        });
+        let request: Request = serde_json::from_value(json).unwrap();
+        assert_eq!(request.method, method);
+        assert_eq!(
+            serde_json::to_value(request).unwrap()["method"],
+            method.label()
+        );
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct ArchivedRequest {
+    #[serde(flatten)]
+    request: Request,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<SharedString>,
+    #[serde(flatten)]
+    dates: RequestDates,
+}
+
+enum RequestSource {
+    Preview(Preview),
+    Archive {
+        request: Request,
+        text: String,
+        dates: RequestDates,
+    },
+    Session(SavedRequest),
+}
+
+#[derive(Deserialize, Serialize)]
+struct SavedRequest {
+    #[serde(flatten)]
+    dates: RequestDates,
+    method: HttpMethod,
+    url: String,
+    headers: SavedHeaders,
+    body_format: BodyFormat,
+    timeout_seconds: Option<u32>,
+    timeout_inherited: bool,
+    follow_redirects: bool,
+    follow_redirects_inherited: bool,
+    #[serde(default)]
+    convert_json_on_send: Option<bool>,
+    url_encoded: String,
+    multipart: String,
+    text: String,
+    selected_panel: RequestTab,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct SavedTab {
+    id: u32,
+    name: Option<SharedString>,
+    color: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive_id: Option<SharedString>,
+    request: SavedRequest,
+    // JS retains the source while the editor is still preparing the document.
+    #[serde(skip_deserializing)]
+    json_body: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct OpenTabs {
+    active_tab: u32,
+    #[serde(default)]
+    next_tab_color: Option<usize>,
+    #[serde(default)]
+    next_tab_id: Option<u32>,
+    tabs: Vec<SavedTab>,
+}
+
+impl OpenTabs {
+    fn next_tab_color(&self) -> TabColor {
+        if let Some(index) = self.next_tab_color {
+            return TabColor::sequence(index);
+        }
+        self.tabs
+            .iter()
+            .max_by_key(|tab| tab.id)
+            .map_or(TabColor::sequence(0), |tab| {
+                TabColor::sequence(tab.color).next()
+            })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn saved_tab_color_cursor_is_optional_and_round_trips() {
+    let mut saved: OpenTabs = serde_json::from_str(r#"{"active_tab":0,"tabs":[]}"#).unwrap();
+    assert_eq!(saved.next_tab_color(), TabColor::sequence(0));
+    saved.next_tab_color = Some(7);
+    let restored: OpenTabs = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+    assert_eq!(restored.next_tab_color(), TabColor::sequence(7));
+}
+
+fn next_open_tab_id(active_tab: u32, ids: impl IntoIterator<Item = u32>) -> Option<u32> {
+    let mut seen = std::collections::HashSet::new();
+    let mut max = 0;
+    for id in ids {
+        if id >= u32::MAX - 1 || !seen.insert(id) {
+            return None;
+        }
+        max = max.max(id);
+    }
+    seen.contains(&active_tab).then_some(max + 1)
+}
+
+#[cfg(test)]
+#[test]
+fn restored_tabs_allocate_after_the_largest_id_and_require_a_valid_selection() {
+    assert_eq!(next_open_tab_id(2, [7, 2, 4]), Some(8));
+    assert_eq!(next_open_tab_id(3, [7, 2, 4]), None);
+    assert_eq!(next_open_tab_id(2, [7, 2, 7]), None);
+    assert_eq!(next_open_tab_id(0, []), None);
+    assert_eq!(next_open_tab_id(u32::MAX, [u32::MAX]), None);
 }
 
 #[derive(Default, Deserialize)]
@@ -492,12 +714,16 @@ struct Response {
 
 struct JsonBody {
     editor: Entity<EditorState>,
+    search: Entity<EditorSearchPanel>,
     syntax: Rc<RefCell<ParseSnapshot>>,
     preparation: Option<(u32, InputPreparation)>,
+    converting: bool,
+    error: Option<SharedString>,
 }
 
 impl JsonBody {
     fn new(on_edit: Option<SyntaxEditHandler>, window: &mut Window, cx: &mut App) -> Self {
+        let editable = on_edit.is_some();
         let syntax = Rc::new(RefCell::new(ParseSnapshot::default()));
         syntax.borrow_mut().prepare_open();
         let snapshot = syntax.clone();
@@ -511,6 +737,7 @@ impl JsonBody {
                 .with_text_style(Some(font), |window| EditorState::new(window, cx))
                 .language("json5")
                 .searchable(false)
+                .replaceable(editable)
                 .soft_wrap(true)
                 .indent_guides(false);
             state.set_highlighter_factory(
@@ -524,12 +751,18 @@ impl JsonBody {
             state.set_gutter_left_padding_em(0.25, cx);
             state.set_gutter_reserved_digits(Some(2), cx);
             state.set_gutter_line_number_font_size(Some(px(11.)), cx);
+            state.set_search_match_background(Some(palette::get(cx).search), cx);
+            state.set_readonly(!editable, cx);
             state
         });
+        let search = EditorSearchPanel::new(&editor, editable, window, cx);
         Self {
             editor,
+            search,
             syntax,
             preparation: None,
+            converting: false,
+            error: None,
         }
     }
 
@@ -555,7 +788,7 @@ impl JsonBody {
 
     fn render(&self, response: bool, loading: bool, cx: &App) -> Editor {
         Editor::new(&self.editor)
-            .readonly(response || loading)
+            .readonly(response || loading || self.converting)
             .aria_label(if response {
                 "Response body"
             } else {
@@ -574,7 +807,8 @@ impl JsonBody {
 }
 
 pub(super) struct HttpClient {
-    method: &'static str,
+    dates: RequestDates,
+    method: HttpMethod,
     url: Entity<InputState>,
     request: JsonBody,
     body_format: BodyFormat,
@@ -595,10 +829,12 @@ pub(super) struct HttpClient {
     timeout_inherited: bool,
     follow_redirects: bool,
     follow_redirects_inherited: bool,
+    convert_json_on_send: Option<bool>,
     response_body: JsonBody,
     response_headers: Entity<ResponseHeaders>,
     response_text: Entity<TextareaState>,
     download_response: Function,
+    body_action: Function,
     response: Option<Response>,
     error_timeline: Vec<TimelineEvent>,
     timeline: ResponseTimeline,
@@ -607,6 +843,8 @@ pub(super) struct HttpClient {
     request_tab: RequestTab,
     response_tab: usize,
     request_fraction: f32,
+    tab_color: TabColor,
+    pane_layout: Entity<PaneLayout>,
     send: Function,
     tab_id: u32,
     pending: bool,
@@ -615,6 +853,7 @@ pub(super) struct HttpClient {
     error: Option<String>,
     _url_subscription: Subscription,
     _timeout_subscription: Subscription,
+    _pane_layout_subscription: Subscription,
 }
 
 impl HttpClient {
@@ -623,18 +862,98 @@ impl HttpClient {
         cx: &mut Context<Self>,
         tab_id: u32,
         callbacks: &ClientCallbacks,
-        preview: Preview,
+        source: RequestSource,
         defaults: &RequestDefaults,
+        pane_layout: Entity<PaneLayout>,
+        tab_color: TabColor,
     ) -> Self {
+        let mut session = None;
+        let mut convert_json_on_send = None;
+        let restored = !matches!(source, RequestSource::Preview(_));
+        let dates = match &source {
+            RequestSource::Preview(_) => RequestDates::new_request(),
+            RequestSource::Archive { dates, .. } => *dates,
+            RequestSource::Session(saved) => saved.dates,
+        };
+        let (method, url_text, header_text, body_format, timeout_seconds, follow_redirects, text) =
+            match source {
+                RequestSource::Preview(preview) => {
+                    let has_response = preview.response.is_some();
+                    (
+                        if has_response {
+                            HttpMethod::Post
+                        } else {
+                            HttpMethod::Get
+                        },
+                        preview.url,
+                        preview.headers,
+                        if has_response {
+                            BodyFormat::Json
+                        } else {
+                            BodyFormat::NoBody
+                        },
+                        defaults.timeout_seconds,
+                        defaults.follow_redirects,
+                        String::new(),
+                    )
+                }
+                RequestSource::Archive { request, text, .. } => {
+                    convert_json_on_send = request.convert_json_on_send;
+                    (
+                        request.method,
+                        request.url,
+                        request.headers,
+                        request.body_format,
+                        (request.timeout_ms != 0).then_some((request.timeout_ms / 1000) as u32),
+                        request.follow_redirects,
+                        text,
+                    )
+                }
+                RequestSource::Session(saved) => {
+                    convert_json_on_send = saved.convert_json_on_send;
+                    let initial = (
+                        saved.method,
+                        saved.url.clone(),
+                        String::new(),
+                        saved.body_format,
+                        saved.timeout_seconds,
+                        saved.follow_redirects,
+                        String::new(),
+                    );
+                    session = Some(saved);
+                    initial
+                }
+            };
         let url = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("https://")
-                .default_value(preview.url.clone())
+                .default_value(url_text)
         });
         let params = cx.new(|cx| RequestFields::query(url.clone(), window, cx));
-        let headers =
-            cx.new(|cx| RequestFields::request_headers(defaults, &preview.headers, window, cx));
-        let timeout = cx.new(|cx| timeout_input(defaults.timeout_seconds, window, cx));
+        let drafts_loading = session.is_some();
+        let (saved_headers, timeout_inherited, follow_redirects_inherited, request_tab, drafts) =
+            session.map_or(
+                (None, !restored, !restored, RequestTab::Body, None),
+                |saved| {
+                    (
+                        Some(saved.headers),
+                        saved.timeout_inherited,
+                        saved.follow_redirects_inherited,
+                        saved.selected_panel,
+                        Some((saved.url_encoded, saved.multipart, saved.text)),
+                    )
+                },
+            );
+        let headers = cx.new(|cx| {
+            if let Some(saved) = saved_headers {
+                RequestFields::restore_headers(defaults, saved, window, cx)
+            } else if restored {
+                RequestFields::restored_headers(defaults, &header_text, window, cx)
+            } else {
+                RequestFields::request_headers(defaults, &header_text, window, cx)
+            }
+        });
+        let timeout = cx.new(|cx| timeout_input(timeout_seconds, window, cx));
         let timeout_subscription = cx.subscribe(&timeout, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) && this.timeout_inherited {
                 this.timeout_inherited = false;
@@ -684,23 +1003,41 @@ impl HttpClient {
                         .is_ok()
             });
         });
-        let has_preview = preview.response.is_some();
+        let archive_body_text = |format| {
+            if body_format == format {
+                text.as_str()
+            } else {
+                ""
+            }
+        };
+        let (url_encoded, multipart, plain_text) = drafts.unwrap_or_else(|| {
+            (
+                archive_body_text(BodyFormat::UrlEncoded).into(),
+                archive_body_text(BodyFormat::MultiPart).into(),
+                archive_body_text(BodyFormat::Text).into(),
+            )
+        });
         let response_font = TextStyleRefinement {
             font_family: Some(cx.theme().font_family.clone()),
             ..Default::default()
         };
+        let pane_layout_subscription = cx.observe(&pane_layout, |_, _, cx| cx.notify());
         Self {
-            method: if has_preview { "POST" } else { "GET" },
+            method,
             url,
             request,
-            body_format: if has_preview {
-                BodyFormat::Json
-            } else {
-                BodyFormat::NoBody
-            },
-            url_encoded_body: cx.new(|cx| TextareaState::new(window, cx).placeholder("name=value")),
-            multipart_body: cx.new(|cx| TextareaState::new(window, cx).placeholder("name=value")),
-            text_body: cx.new(|cx| TextareaState::new(window, cx)),
+            body_format,
+            url_encoded_body: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("name=value")
+                    .default_value(url_encoded)
+            }),
+            multipart_body: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("name=value")
+                    .default_value(multipart)
+            }),
+            text_body: cx.new(|cx| TextareaState::new(window, cx).default_value(plain_text)),
             binary_file: None,
             binary_focus: cx.focus_handle(),
             binary_drop_bounds: Rc::default(),
@@ -711,24 +1048,29 @@ impl HttpClient {
             headers,
             defaults: defaults.clone(),
             timeout,
-            timeout_enabled: defaults.timeout_seconds.is_some(),
-            timeout_inherited: true,
-            follow_redirects: defaults.follow_redirects,
-            follow_redirects_inherited: true,
+            timeout_enabled: timeout_seconds.is_some(),
+            timeout_inherited,
+            follow_redirects,
+            follow_redirects_inherited,
+            convert_json_on_send,
+            dates,
             response_body,
             response_headers,
             response_text: cx.new(|cx| {
                 window.with_text_style(Some(response_font), |window| TextareaState::new(window, cx))
             }),
             download_response: callbacks.download_response.clone(),
+            body_action: callbacks.body_action.clone(),
             response: None,
             error_timeline: Vec::new(),
             timeline: ResponseTimeline::new(cx),
             response_loading: false,
-            request_loading: true,
-            request_tab: RequestTab::Body,
+            request_loading: !restored || drafts_loading || body_format == BodyFormat::Json,
+            request_tab,
             response_tab: 0,
             request_fraction: DEFAULT_REQUEST_FRACTION,
+            tab_color,
+            pane_layout,
             send: callbacks.send.clone(),
             tab_id,
             pending: false,
@@ -737,6 +1079,7 @@ impl HttpClient {
             error: None,
             _url_subscription: url_subscription,
             _timeout_subscription: timeout_subscription,
+            _pane_layout_subscription: pane_layout_subscription,
         }
     }
 
@@ -839,13 +1182,43 @@ impl HttpClient {
                 timeout_seconds(&self.timeout, self.timeout_enabled, cx).unwrap_or(0),
             ) * 1000,
             follow_redirects: self.follow_redirects,
+            convert_json_on_send: Some(self.converts_json_on_send()),
         }
+    }
+
+    fn converts_json_on_send(&self) -> bool {
+        self.convert_json_on_send
+            .unwrap_or(self.defaults.convert_json_on_send)
+    }
+
+    fn save_request(&self, cx: &App) -> SavedRequest {
+        SavedRequest {
+            dates: self.dates,
+            method: self.method,
+            url: self.url.read(cx).value().to_string(),
+            headers: self.headers.read(cx).save_headers(cx),
+            body_format: self.body_format,
+            timeout_seconds: timeout_seconds(&self.timeout, self.timeout_enabled, cx),
+            timeout_inherited: self.timeout_inherited,
+            follow_redirects: self.follow_redirects,
+            follow_redirects_inherited: self.follow_redirects_inherited,
+            convert_json_on_send: self.convert_json_on_send,
+            url_encoded: self.url_encoded_body.read(cx).value().to_string(),
+            multipart: self.multipart_body.read(cx).value().to_string(),
+            text: self.text_body.read(cx).value().to_string(),
+            selected_panel: self.request_tab,
+        }
+    }
+
+    pub(super) fn mark_request_run(&mut self) {
+        self.dates.mark_run();
     }
 
     fn send_disabled(&self) -> bool {
         self.pending
             || self.archiving
-            || (self.body_format == BodyFormat::Json && self.request_loading)
+            || (self.body_format == BodyFormat::Json
+                && (self.request_loading || self.request.converting))
     }
 
     fn body_textarea(&self) -> Option<&Entity<TextareaState>> {
@@ -1103,6 +1476,121 @@ impl HttpClient {
         });
     }
 
+    fn body(&self, response: bool) -> &JsonBody {
+        if response {
+            &self.response_body
+        } else {
+            &self.request
+        }
+    }
+
+    fn run_body_action(
+        &mut self,
+        response: bool,
+        action: BodyAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use BodyAction::*;
+        let loading = if response {
+            self.response_loading
+        } else {
+            self.request_loading
+        };
+        let tab = self.tab_id;
+        let callback = self.body_action.clone();
+        let body = self.body_mut(response);
+        if loading || body.converting || (response && action.requires_editing()) {
+            return;
+        }
+        match action {
+            Undo | Redo => {
+                let focus = body.editor.read(cx).focus_handle(cx);
+                focus.focus(window, cx);
+                if matches!(action, Undo) {
+                    focus.dispatch_action(&gpui_kit::base::input::Undo, window, cx);
+                } else {
+                    focus.dispatch_action(&gpui_kit::base::input::Redo, window, cx);
+                }
+            }
+            CollapseAll | ExpandAll | CollapseScope | ExpandScope => {
+                body.editor.update(cx, |editor, cx| match action {
+                    CollapseAll => editor.collapse_all(cx),
+                    ExpandAll => editor.expand_all(cx),
+                    CollapseScope => editor.collapse_children(cx),
+                    ExpandScope => editor.expand_children(cx),
+                    _ => unreachable!(),
+                });
+            }
+            Search | Replace => body.search.update(cx, |search, cx| {
+                search.open(matches!(action, Replace), window, cx);
+            }),
+            Open | Revert | Convert | Download => {
+                let name = match action {
+                    Open => "open",
+                    Revert => "revert",
+                    Convert => "convert",
+                    Download => "download",
+                    _ => unreachable!(),
+                };
+                body.error = None;
+                if matches!(action, Convert) {
+                    body.converting = true;
+                    body.editor
+                        .update(cx, |editor, cx| editor.set_readonly(true, cx));
+                }
+                if callback
+                    .call3(
+                        &JsValue::UNDEFINED,
+                        &JsValue::from(tab),
+                        &JsValue::from(response),
+                        &JsValue::from_str(name),
+                    )
+                    .is_err()
+                {
+                    self.finish_body_action(
+                        response,
+                        name,
+                        0,
+                        String::new(),
+                        "Could not complete the body action.".into(),
+                        window,
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn finish_body_action(
+        &mut self,
+        response: bool,
+        action: &str,
+        revision: u32,
+        content: String,
+        mut error: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let body = self.body_mut(response);
+        if !response && action == "convert" && body.converting {
+            body.converting = false;
+            body.editor
+                .update(cx, |editor, cx| editor.set_readonly(false, cx));
+            if error.is_empty() {
+                if body.syntax.borrow().revision == revision {
+                    body.editor
+                        .update(cx, |editor, cx| editor.replace_all(content, window, cx));
+                } else {
+                    error = "Body changed during conversion. Try again.".into();
+                }
+            }
+        }
+        body.error = (!error.is_empty()).then(|| error.into());
+        cx.notify();
+    }
+
     fn request_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let send_disabled = self.send_disabled();
         let palette = palette::get(cx);
@@ -1126,18 +1614,20 @@ impl HttpClient {
                     .with_size(Size::XSmall)
                     .px_3()
                     .cursor_pointer()
-                    .child(field_button_label(self.method, cx.theme().green))
-                    .accessibility_label(format!("HTTP method, {}", self.method))
+                    .child(field_button_label(self.method.label(), cx.theme().green))
+                    .accessibility_label(format!("HTTP method, {}", self.method.label()))
                     .font_family(cx.theme().mono_font_family.clone())
                     .dropdown_menu(move |menu, _, _| {
-                        METHODS.iter().fold(menu, |menu, &method| {
+                        HttpMethod::OPTIONS.into_iter().fold(menu, |menu, method| {
                             let owner = owner.clone();
-                            menu.item(PopupMenuItem::new(method).on_click(move |_, _, cx| {
-                                let _ = owner.update(cx, |this, cx| {
-                                    this.method = method;
-                                    cx.notify();
-                                });
-                            }))
+                            menu.item(PopupMenuItem::new(method.label()).on_click(
+                                move |_, _, cx| {
+                                    let _ = owner.update(cx, |this, cx| {
+                                        this.method = method;
+                                        cx.notify();
+                                    });
+                                },
+                            ))
                         })
                     }),
             )
@@ -1374,6 +1864,7 @@ impl HttpClient {
 
     fn request_settings(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let owner = cx.weak_entity();
+        let convert_json = self.converts_json_on_send();
         request_settings_controls(
             &self.timeout,
             self.timeout_enabled,
@@ -1406,9 +1897,171 @@ impl HttpClient {
             }),
             cx,
         )
+        .child(convert_json_control(
+            convert_json,
+            cx.listener(|this, _, _, cx| {
+                this.convert_json_on_send = Some(!this.converts_json_on_send());
+                cx.notify();
+            }),
+            Some(SettingInheritance {
+                inherited: self.convert_json_on_send.is_none(),
+                on_click: Box::new(cx.listener(|this, _, _, cx| {
+                    this.convert_json_on_send = if this.convert_json_on_send.is_none() {
+                        Some(this.converts_json_on_send())
+                    } else {
+                        None
+                    };
+                    cx.notify();
+                })),
+            }),
+            cx,
+        ))
         .max_w(rems(DETAIL_PANE_MAX_WIDTH_REMS))
         .mx_auto()
         .p_4()
+    }
+
+    fn json_body_content(
+        &self,
+        response: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        use BodyAction::*;
+        let body = self.body(response);
+        let loading = if response {
+            self.response_loading
+        } else {
+            self.request_loading
+        };
+        let disabled = loading || body.converting;
+        let palette = palette::get(cx);
+        let owner = cx.weak_entity();
+        let button = |action: BodyAction| {
+            let owner = owner.clone();
+            action
+                .button(cx)
+                .disabled(disabled)
+                .on_click(move |_, window, cx| {
+                    let _ = owner.update(cx, |this, cx| {
+                        this.run_body_action(response, action, window, cx)
+                    });
+                })
+        };
+        let revert_owner = owner.clone();
+        let search = body.search.clone();
+        div()
+            .id(if response {
+                "response-json-body"
+            } else {
+                "request-json-body"
+            })
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
+                let handled = match key {
+                    "escape" => search.update(cx, |panel, cx| panel.dismiss(window, cx)),
+                    "f3" => {
+                        search.update(cx, |panel, cx| {
+                            panel.navigate_match(event.keystroke.modifiers.shift, cx)
+                        });
+                        true
+                    }
+                    _ => false,
+                };
+                if handled {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                Toolbar::new(if response {
+                    "response-body-toolbar"
+                } else {
+                    "request-body-toolbar"
+                })
+                .h_auto()
+                .min_h_8()
+                .flex_wrap()
+                .bg(palette.toolbar)
+                .border_b_1()
+                .border_color(palette.separator)
+                .children(
+                    BodyAction::EDITING
+                        .into_iter()
+                        .filter(|action| !response || !action.requires_editing())
+                        .map(button),
+                )
+                .content(div().flex_1())
+                .when(!response, |toolbar| {
+                    toolbar
+                        .content(button(Open))
+                        .content(
+                            Popover::new("confirm-revert-body")
+                                .anchor(Anchor::TopRight)
+                                .trigger(Revert.button(cx).disabled(disabled))
+                                .content(move |_, _, cx| {
+                                    let popover = cx.weak_entity();
+                                    let owner = revert_owner.clone();
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child("Revert to the original request body?")
+                                        .child(
+                                            crate::bordered_action_button(
+                                                "revert-request-body-confirm",
+                                                "Revert",
+                                                cx,
+                                            )
+                                            .on_click(
+                                                move |_, window, cx| {
+                                                    let _ = popover.update(cx, |state, cx| {
+                                                        state.dismiss(window, cx)
+                                                    });
+                                                    let _ = owner.update(cx, |this, cx| {
+                                                        this.run_body_action(
+                                                            false, Revert, window, cx,
+                                                        )
+                                                    });
+                                                    window.refresh();
+                                                },
+                                            ),
+                                        )
+                                }),
+                        )
+                        .content(button(Convert))
+                })
+                .content(button(Download)),
+            )
+            .child(body.search.clone())
+            .when_some(body.error.clone(), |pane, error| {
+                pane.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child(error),
+                )
+            })
+            .when(body.converting || loading, |pane| {
+                pane.child(div().px_2().py_1().text_xs().child(if body.converting {
+                    "Converting to JSON…"
+                } else {
+                    "Loading body…"
+                }))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(body.render(response, loading, cx)),
+            )
     }
 
     fn request_body_content(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1425,10 +2078,7 @@ impl HttpClient {
                 .into_any_element();
         }
         match self.body_format {
-            BodyFormat::Json => self
-                .request
-                .render(false, self.request_loading, cx)
-                .into_any_element(),
+            BodyFormat::Json => self.json_body_content(false, cx).into_any_element(),
             BodyFormat::Binary => {
                 let icon_color = cx.theme().muted_foreground;
                 let highlight = palette::get(cx).selection;
@@ -1544,10 +2194,7 @@ impl HttpClient {
                 .filter(|response| !self.response_loading && response.bytes > 0)
                 .map(|response| &response.format)
             {
-                Some(ResponseFormat::Json) => self
-                    .response_body
-                    .render(true, false, cx)
-                    .into_any_element(),
+                Some(ResponseFormat::Json) => self.json_body_content(true, cx).into_any_element(),
                 Some(ResponseFormat::Text) => Textarea::new(&self.response_text)
                     .appearance(false)
                     .readonly(true)
@@ -1753,13 +2400,16 @@ impl HttpClient {
 }
 
 impl Render for HttpClient {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = palette::get(cx);
-        let tab_background = workspace_tab_background(self.tab_id as usize);
+        let tab_background = self.tab_color.background();
         let request_background = palette.background;
         let response_background = palette.toolbar;
         let divider_highlight = palette.selection;
         let radius = cx.theme().radius;
+        let axis = self.pane_layout.read(cx).axis(window.viewport_size().width);
+        let stacked = axis == Axis::Vertical;
+        let spacing = rems(PANE_SPACING_REMS);
         div()
             .id(("request-workspace", self.tab_id as usize))
             .size_full()
@@ -1767,21 +2417,26 @@ impl Render for HttpClient {
             .min_h_0()
             .min_w_0()
             .flex()
+            .when(stacked, |panes| panes.flex_col())
             .overflow_hidden()
-            .p_2()
+            .p(spacing)
             .bg(tab_background)
             .role(Role::TabPanel)
             .aria_label("Request")
-            .on_drag_move(
-                cx.listener(|this, event: &DragMoveEvent<PaneResize>, window, cx| {
-                    let inset = rems(0.5).to_pixels(window.rem_size());
-                    let width = event.bounds.size.width - inset * 2.0;
-                    if width > px(0.0) {
-                        let offset = event.event.position.x - event.bounds.left() - inset * 1.5;
-                        this.resize_panes(offset / width, cx);
+            .on_drag_move(cx.listener(
+                move |this, event: &DragMoveEvent<PaneResize>, window, cx| {
+                    if event.drag(cx).0 != axis {
+                        return;
                     }
-                }),
-            )
+                    let inset = spacing.to_pixels(window.rem_size());
+                    let extent = event.bounds.size.along(axis) - inset * 2.0;
+                    if extent > px(0.0) {
+                        let pointer = event.event.position.along(axis);
+                        let divider_center = event.bounds.origin.along(axis) + inset * 1.5;
+                        this.resize_panes((pointer - divider_center) / extent, cx);
+                    }
+                },
+            ))
             .child(
                 div()
                     .id("request-pane")
@@ -1791,9 +2446,14 @@ impl Render for HttpClient {
                         cx.stop_propagation();
                         this.send_request(window, cx);
                     }))
-                    .w(relative(self.request_fraction))
+                    .when(stacked, |pane| {
+                        pane.w_full().h(relative(self.request_fraction))
+                    })
+                    .when(!stacked, |pane| {
+                        pane.w(relative(self.request_fraction)).h_full()
+                    })
                     .min_w_0()
-                    .h_full()
+                    .min_h_0()
                     .flex_none()
                     .flex()
                     .flex_col()
@@ -1809,20 +2469,33 @@ impl Render for HttpClient {
                     .id("request-response-divider")
                     .role(Role::Splitter)
                     .aria_label("Resize request and response panes")
+                    .aria_orientation(if stacked {
+                        gpui_kit::accesskit::Orientation::Horizontal
+                    } else {
+                        gpui_kit::accesskit::Orientation::Vertical
+                    })
                     .tab_index(0)
-                    .w_2()
-                    .h_full()
                     .flex_none()
-                    .cursor(CursorStyle::ResizeLeftRight)
+                    .when(stacked, |divider| {
+                        divider
+                            .w_full()
+                            .h(spacing)
+                            .cursor(CursorStyle::ResizeUpDown)
+                    })
+                    .when(!stacked, |divider| {
+                        divider
+                            .w(spacing)
+                            .h_full()
+                            .cursor(CursorStyle::ResizeLeftRight)
+                    })
                     .hover(move |style| style.bg(divider_highlight))
                     .focus_visible(move |style| style.bg(divider_highlight))
-                    .on_drag(PaneResize, |_, _, _, cx| cx.new(|_| EmptyView))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        let delta = match event.keystroke.key.as_str() {
-                            "left" => -0.025,
-                            "right" => 0.025,
-                            _ => return,
+                    .on_drag(PaneResize(axis), |_, _, _, cx| cx.new(|_| EmptyView))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        let Some(delta) = pane_resize_delta(axis, &event.keystroke.key) else {
+                            return;
                         };
+                        window.prevent_default();
                         cx.stop_propagation();
                         this.resize_panes(this.request_fraction + delta, cx);
                     })),
@@ -1831,7 +2504,9 @@ impl Render for HttpClient {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h_full()
+                    .min_h_0()
+                    .when(stacked, |pane| pane.w_full())
+                    .when(!stacked, |pane| pane.h_full())
                     .flex()
                     .flex_col()
                     .rounded(radius)
@@ -1843,12 +2518,88 @@ impl Render for HttpClient {
     }
 }
 
+#[cfg(test)]
+mod pane_split_tests {
+    use super::*;
+
+    #[test]
+    fn stacks_only_below_700_pixels() {
+        assert_eq!(PaneLayout::Automatic.axis(px(699.)), Axis::Vertical);
+        assert_eq!(PaneLayout::Automatic.axis(px(700.)), Axis::Horizontal);
+    }
+
+    #[test]
+    fn manual_layout_overrides_the_breakpoint() {
+        assert_eq!(PaneLayout::SideBySide.axis(px(699.)), Axis::Horizontal);
+        assert_eq!(PaneLayout::Stacked.axis(px(700.)), Axis::Vertical);
+    }
+
+    #[test]
+    fn splitter_arrows_follow_the_resize_axis() {
+        assert!(
+            pane_resize_delta(Axis::Vertical, "up")
+                .unwrap()
+                .is_sign_negative()
+        );
+        assert!(
+            pane_resize_delta(Axis::Vertical, "down")
+                .unwrap()
+                .is_sign_positive()
+        );
+        assert_eq!(pane_resize_delta(Axis::Vertical, "left"), None);
+        assert!(
+            pane_resize_delta(Axis::Horizontal, "left")
+                .unwrap()
+                .is_sign_negative()
+        );
+        assert!(
+            pane_resize_delta(Axis::Horizontal, "right")
+                .unwrap()
+                .is_sign_positive()
+        );
+        assert_eq!(pane_resize_delta(Axis::Horizontal, "down"), None);
+    }
+}
+
 struct WorkspaceTab {
     id: u32,
+    name: Option<SharedString>,
+    archive_id: Option<SharedString>,
     client: Entity<HttpClient>,
     archiving: bool,
     displayed_left: Cell<Pixels>,
     _url_subscription: Subscription,
+}
+
+impl WorkspaceTab {
+    fn display_name(&self) -> SharedString {
+        self.name
+            .clone()
+            .unwrap_or_else(|| default_tab_name(self.id))
+    }
+
+    fn snapshot(&self, cx: &App) -> SavedTab {
+        let client = self.client.read(cx);
+        SavedTab {
+            id: self.id,
+            name: self.name.clone(),
+            color: client.tab_color.index(),
+            archive_id: self.archive_id.clone(),
+            request: client.save_request(cx),
+            json_body: (!client.request_loading)
+                .then(|| client.request.editor.read(cx).text().to_string()),
+        }
+    }
+
+    fn notify_closed(&self, callback: &Function, remember: bool, cx: &App) {
+        let snapshot = if remember {
+            let json = serde_json::to_string(&self.snapshot(cx)).expect("Serialize closed request");
+            JsValue::from_str(&json)
+        } else {
+            JsValue::UNDEFINED
+        };
+        let _ = callback.call2(&JsValue::UNDEFINED, &JsValue::from(self.id), &snapshot);
+    }
 }
 
 struct WorkspaceTabDrag {
@@ -1856,26 +2607,32 @@ struct WorkspaceTabDrag {
     start: Point<Pixels>,
     moved: bool,
     start_left: Pixels,
-    start_scroll: Pixels,
     left: Pixels,
 }
 
-const WORKSPACE_TAB_WIDTH: f32 = 10.0;
-const WORKSPACE_TAB_GAP: f32 = 0.25;
 const WORKSPACE_TAB_SLIDE: Duration = Duration::from_millis(150);
 
 pub(super) struct Workspace {
     tabs: Vec<WorkspaceTab>,
     next_tab_id: u32,
+    next_tab_color: TabColor,
     active_tab: u32,
-    tab_scroll: ScrollHandle,
     tab_drag: Option<WorkspaceTabDrag>,
     raised_tab: Option<u32>,
     callbacks: ClientCallbacks,
+    pane_layout: Entity<PaneLayout>,
     defaults: RequestDefaults,
     persist_request_defaults: Function,
     settings_dialog: Option<Entity<RequestDefaultsDialog>>,
     settings_previous_focus: Option<FocusHandle>,
+    saved_requests: Option<Entity<SavedRequestsPane>>,
+    archive_icon: Arc<gpui_kit::Image>,
+    saved_request_restore_in_progress: bool,
+    saved_request_restore_tab: Option<u32>,
+    saved_requests_previous_focus: Option<FocusHandle>,
+    tab_rename: Option<Entity<RenameTab>>,
+    rename_previous_focus: Option<FocusHandle>,
+    colors_icon: Arc<gpui_kit::Image>,
 }
 
 impl Workspace {
@@ -1887,26 +2644,253 @@ impl Workspace {
         defaults: RequestDefaults,
         persist_request_defaults: Function,
     ) -> Self {
-        let first_tab = cx.new(|cx| HttpClient::new(window, cx, 0, &callbacks, preview, &defaults));
+        let pane_layout = cx.new(|_| PaneLayout::Automatic);
+        let first_tab = cx.new(|cx| {
+            HttpClient::new(
+                window,
+                cx,
+                0,
+                &callbacks,
+                RequestSource::Preview(preview),
+                &defaults,
+                pane_layout.clone(),
+                TabColor::sequence(0),
+            )
+        });
         Self {
             tabs: vec![WorkspaceTab {
                 id: 0,
+                name: None,
+                archive_id: None,
                 _url_subscription: Self::subscribe_to_url(&first_tab, cx),
                 client: first_tab,
                 archiving: false,
                 displayed_left: Cell::new(px(0.)),
             }],
             next_tab_id: 1,
+            next_tab_color: TabColor::sequence(1),
             active_tab: 0,
-            tab_scroll: ScrollHandle::new(),
             tab_drag: None,
             raised_tab: None,
             callbacks,
+            pane_layout,
             defaults,
             persist_request_defaults,
             settings_dialog: None,
             settings_previous_focus: None,
+            saved_requests: None,
+            archive_icon: Arc::new(gpui_kit::Image::from_bytes(
+                gpui_kit::ImageFormat::Svg,
+                include_bytes!("../../../assets/icons/archive.svg").to_vec(),
+            )),
+            saved_request_restore_in_progress: false,
+            saved_request_restore_tab: None,
+            saved_requests_previous_focus: None,
+            tab_rename: None,
+            rename_previous_focus: None,
+            colors_icon: Arc::new(gpui_kit::Image::from_bytes(
+                gpui_kit::ImageFormat::Svg,
+                include_bytes!("../../../assets/icons/colors.svg").to_vec(),
+            )),
         }
+    }
+
+    fn pane_layout_button(&self, window: &Window, cx: &App) -> impl IntoElement + use<> {
+        let mode = *self.pane_layout.read(cx);
+        let layout = self.pane_layout.clone();
+        let icon = match mode.axis(window.viewport_size().width) {
+            Axis::Horizontal => {
+                include_bytes!("../../../assets/icons/split-vertically.svg").as_slice()
+            }
+            Axis::Vertical => {
+                include_bytes!("../../../assets/icons/split-horizontally.svg").as_slice()
+            }
+        };
+        action_button("http-client-pane-layout", cx)
+            .with_size(Size::Small)
+            .icon(Icon::default().data(icon))
+            .tooltip("Pane layout")
+            .accessibility_label("Pane layout")
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                PaneLayout::OPTIONS
+                    .into_iter()
+                    .fold(menu.with_size(Size::Small), |menu, option| {
+                        let layout = layout.clone();
+                        menu.item(checked_menu_item(option.label(), mode == option).on_click(
+                            move |_, _, cx| {
+                                layout.update(cx, |mode, cx| {
+                                    if *mode != option {
+                                        *mode = option;
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                        ))
+                    })
+            })
+    }
+
+    fn set_tab_color(tab: &WorkspaceTab, color: TabColor, cx: &mut Context<Self>) {
+        tab.client.update(cx, |client, cx| {
+            if client.tab_color != color {
+                client.tab_color = color;
+                cx.notify();
+            }
+        });
+    }
+
+    fn reset_tab_colors(&mut self, cx: &mut Context<Self>) {
+        for (slot, tab) in self.tabs.iter().enumerate() {
+            Self::set_tab_color(tab, TabColor::sequence(slot), cx);
+        }
+        self.next_tab_color = TabColor::sequence(self.tabs.len());
+        cx.notify();
+    }
+
+    fn open_tab_rename(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_dialog.is_some()
+            || self.saved_requests.is_some()
+            || self.tab_rename.is_some()
+        {
+            return;
+        }
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        let name = tab.display_name();
+        let owner = cx.weak_entity();
+        self.rename_previous_focus = window.focused(cx);
+        self.tab_rename = Some(cx.new(|cx| RenameTab::new(owner, id, name, window, cx)));
+        cx.notify();
+    }
+
+    pub(super) fn finish_tab_rename(
+        &mut self,
+        id: u32,
+        name: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(name) = name
+            && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+        {
+            tab.name = (!name.is_empty() && name != default_tab_name(id)).then_some(name);
+        }
+        self.tab_rename = None;
+        if let Some(focus) = self.rename_previous_focus.take() {
+            focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn tab_menu(
+        owner: &WeakEntity<Self>,
+        id: u32,
+        menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let Some(workspace) = owner.upgrade() else {
+            return menu;
+        };
+        let tabs = &workspace.read(cx).tabs;
+        let Some(tab) = tabs.iter().find(|tab| tab.id == id) else {
+            return menu;
+        };
+        let archiving = tab.archiving;
+        let client = tab.client.read(cx);
+        let archive_disabled = archiving || client.send_disabled();
+        let duplicate_disabled = client.request_loading;
+        let current_color = client.tab_color;
+        let any_archiving = tabs.iter().any(|tab| tab.archiving);
+        let others_archiving = tabs.iter().any(|tab| tab.id != id && tab.archiving);
+        let has_other_tabs = tabs.len() > 1;
+        let (close_all, close_others) = (owner.clone(), owner.clone());
+        let duplicate = owner.clone();
+        let (rename, colors, archive, close) =
+            (owner.clone(), owner.clone(), owner.clone(), owner.clone());
+        menu.with_size(Size::Small)
+            .item(PopupMenuItem::new("Rename").disabled(archiving).on_click(
+                move |_, window, cx| {
+                    let owner = rename.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = owner.update(cx, |workspace, cx| {
+                            workspace.open_tab_rename(id, window, cx)
+                        });
+                    });
+                },
+            ))
+            .submenu("Change color", window, cx, move |menu, _, _| {
+                TabColor::all().fold(menu.with_size(Size::Small), |menu, color| {
+                    let owner = colors.clone();
+                    let option = PopupMenuItem::element(move |_, _| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size_3().rounded_sm().bg(color.background()))
+                            .child(color.name())
+                    })
+                    .checked(color == current_color);
+                    let option = if color == current_color {
+                        option.icon(
+                            Icon::default().data(include_bytes!("../../../assets/icons/check.svg")),
+                        )
+                    } else {
+                        option
+                    };
+                    menu.item(option.on_click(move |_, _, cx| {
+                        let _ = owner.update(cx, |workspace, cx| {
+                            if let Some(tab) = workspace.tabs.iter().find(|tab| tab.id == id) {
+                                Self::set_tab_color(tab, color, cx);
+                                cx.notify();
+                            }
+                        });
+                    }))
+                })
+            })
+            .item(
+                PopupMenuItem::new("Duplicate")
+                    .disabled(duplicate_disabled)
+                    .on_click(move |_, window, cx| {
+                        let _ = duplicate.update(cx, |workspace, cx| {
+                            workspace.duplicate_tab(id, window, cx);
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Archive")
+                    .disabled(archive_disabled)
+                    .on_click(move |_, _, cx| {
+                        let _ = archive.update(cx, |workspace, cx| workspace.archive_tab(id, cx));
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Close")
+                    .disabled(archiving)
+                    .on_click(move |_, window, cx| {
+                        let _ =
+                            close.update(cx, |workspace, cx| workspace.close_tab(id, window, cx));
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Close all")
+                    .disabled(any_archiving)
+                    .on_click(move |_, window, cx| {
+                        let _ = close_all.update(cx, |workspace, cx| {
+                            workspace.close_tabs_except(None, window, cx)
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Close other tabs")
+                    .disabled(!has_other_tabs || others_archiving)
+                    .on_click(move |_, window, cx| {
+                        let _ = close_others.update(cx, |workspace, cx| {
+                            workspace.close_tabs_except(Some(id), window, cx)
+                        });
+                    }),
+            )
     }
 
     pub(super) fn save_defaults(
@@ -1937,6 +2921,9 @@ impl Workspace {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saved_requests.is_some() || self.tab_rename.is_some() {
+            return;
+        }
         if let Some(dialog) = &self.settings_dialog {
             let focus = dialog.read(cx).focus_handle(cx);
             window.on_next_frame(move |window, cx| focus.focus(window, cx));
@@ -1962,6 +2949,359 @@ impl Workspace {
         cx.notify();
     }
 
+    fn saved_entries(&self, list: RequestList, cx: &App) -> Result<Vec<SavedRequestEntry>, String> {
+        let json = self
+            .callbacks
+            .list_saved_requests
+            .call1(&JsValue::UNDEFINED, &JsValue::from_str(list.key()))
+            .map_err(|error| format!("Could not read saved requests: {error:?}"))?
+            .as_string()
+            .ok_or_else(|| "Could not read saved requests.".to_owned())?;
+        let mut stored: Vec<SavedRequestEntry> = serde_json::from_str(&json)
+            .map_err(|error| format!("Could not read saved requests: {error}"))?;
+        match list {
+            RequestList::Archive => {
+                let mut open_tabs: std::collections::HashMap<_, _> = self
+                    .tabs
+                    .iter()
+                    .rev()
+                    .filter_map(|tab| {
+                        let id = tab.archive_id.as_ref()?;
+                        Some((
+                            id.as_str(),
+                            (tab.id, tab.client.read(cx).tab_color.background()),
+                        ))
+                    })
+                    .collect();
+                if let Some(tab) = self
+                    .tab_index(self.active_tab)
+                    .map(|index| &self.tabs[index])
+                    && let Some(id) = &tab.archive_id
+                {
+                    open_tabs.insert(
+                        id.as_str(),
+                        (tab.id, tab.client.read(cx).tab_color.background()),
+                    );
+                }
+                for entry in &mut stored {
+                    entry.set_open_tab(|id| open_tabs.get(id).copied());
+                }
+                Ok(stored)
+            }
+            RequestList::Search => Ok(Vec::new()),
+            RequestList::History => {
+                let mut entries = Vec::with_capacity(self.tabs.len() + stored.len());
+                entries.extend(
+                    self.tabs
+                        .iter()
+                        .filter(|tab| Some(tab.id) != self.saved_request_restore_tab)
+                        .map(|tab| {
+                            let client = tab.client.read(cx);
+                            SavedRequestEntry::open(
+                                tab.id,
+                                client.method.label(),
+                                client.url.read(cx).value().to_string(),
+                                client.tab_color.background(),
+                                client.dates,
+                            )
+                        }),
+                );
+                entries.extend(stored);
+                Ok(entries)
+            }
+        }
+    }
+
+    pub(super) fn start_request_search(
+        &self,
+        id: u32,
+        query: &str,
+        include_open_tabs: bool,
+        cx: &App,
+    ) -> Result<(), String> {
+        let active_tabs: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| include_open_tabs && Some(tab.id) != self.saved_request_restore_tab)
+            .map(|tab| tab.snapshot(cx))
+            .collect();
+        let snapshots = serde_json::to_string(&active_tabs).map_err(|error| error.to_string())?;
+        self.callbacks
+            .list_saved_requests
+            .call4(
+                &JsValue::UNDEFINED,
+                &JsValue::from_str(RequestList::Search.key()),
+                &JsValue::from_str(query),
+                &JsValue::from_str(&snapshots),
+                &JsValue::from(id),
+            )
+            .map(|_| ())
+            .map_err(|error| {
+                js_sys::Reflect::get(&error, &JsValue::from_str("message"))
+                    .ok()
+                    .and_then(|value| value.as_string())
+                    .unwrap_or_else(|| "Could not search requests.".into())
+            })
+    }
+
+    pub(super) fn finish_request_search(
+        &self,
+        id: u32,
+        json: &str,
+        error: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = &self.saved_requests else {
+            return;
+        };
+        if !pane.read(cx).is_waiting_for_search(id) {
+            return;
+        }
+        let result = if error.is_empty() {
+            self.search_results(json, cx)
+        } else {
+            Err(error)
+        };
+        pane.update(cx, |pane, cx| pane.finish_search(result, cx));
+    }
+
+    fn search_results(&self, json: &str, cx: &App) -> Result<Vec<SavedRequestEntry>, String> {
+        let mut entries: Vec<SavedRequestEntry> =
+            serde_json::from_str(json).map_err(|error| error.to_string())?;
+        for entry in &mut entries {
+            let (list, id) = entry.source();
+            let tab = match list {
+                RequestList::Archive => self
+                    .tabs
+                    .iter()
+                    .filter(|tab| tab.archive_id.as_deref() == Some(id))
+                    .max_by_key(|tab| tab.id == self.active_tab),
+                RequestList::History => self
+                    .open_history_tab(list, id)
+                    .and_then(|id| self.tab_index(id))
+                    .map(|index| &self.tabs[index]),
+                RequestList::Search => None,
+            };
+            let target = tab.map(|tab| (tab.id, tab.client.read(cx).tab_color.background()));
+            entry.set_open_tab(|_| target);
+        }
+        Ok(entries)
+    }
+
+    fn open_saved_requests(
+        &mut self,
+        list: RequestList,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_dialog.is_some()
+            || self.saved_requests.is_some()
+            || self.tab_rename.is_some()
+        {
+            return;
+        }
+        let owner = cx.weak_entity();
+        let entries = if list == RequestList::Search {
+            Ok(Vec::new())
+        } else {
+            self.saved_entries(list, cx)
+        };
+        let archive = cx.new(|cx| {
+            SavedRequestsPane::new(
+                owner,
+                list,
+                entries,
+                self.saved_request_restore_in_progress,
+                window,
+                cx,
+            )
+        });
+        self.saved_requests_previous_focus = window.focused(cx);
+        let focus = archive.read(cx).focus_handle(cx);
+        self.saved_requests = Some(archive);
+        window.on_next_frame(move |window, cx| focus.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn close_saved_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self
+            .callbacks
+            .list_saved_requests
+            .call1(&JsValue::UNDEFINED, &JsValue::from_str("cancel_search"));
+        self.saved_requests = None;
+        if let Some(previous) = self.saved_requests_previous_focus.take() {
+            previous.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn restore_saved_request(
+        &mut self,
+        list: RequestList,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        if self.saved_request_restore_in_progress {
+            return Err("A request is already being restored.".into());
+        }
+        if let Some(id) = self.open_history_tab(list, id) {
+            self.focus_saved_request_tab(id, window, cx);
+            return Ok(false);
+        }
+        self.callbacks
+            .restore_saved_request
+            .call2(
+                &JsValue::UNDEFINED,
+                &JsValue::from_str(list.key()),
+                &JsValue::from_str(id),
+            )
+            .map_err(|error| format!("Could not restore the request: {error:?}"))?;
+        self.saved_request_restore_in_progress = true;
+        Ok(true)
+    }
+
+    pub(super) fn focus_saved_request_tab(
+        &mut self,
+        id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tab_index(id).is_some() {
+            self.close_saved_requests(window, cx);
+            self.activate_request_tab(id, window, cx);
+        }
+    }
+
+    fn open_history_tab(&self, list: RequestList, id: &str) -> Option<u32> {
+        if list != RequestList::History {
+            return None;
+        }
+        id.parse().ok().filter(|id| self.tab_index(*id).is_some())
+    }
+
+    pub(super) fn delete_saved_request(&self, list: RequestList, id: &str) -> Result<(), String> {
+        if self.open_history_tab(list, id).is_some() {
+            return Err("Close the tab before deleting it from history.".into());
+        }
+        self.callbacks
+            .delete_saved_request
+            .call2(
+                &JsValue::UNDEFINED,
+                &JsValue::from_str(list.key()),
+                &JsValue::from_str(id),
+            )
+            .map(|_| ())
+            .map_err(|error| format!("Could not delete the saved request: {error:?}"))
+    }
+
+    pub(super) fn preview_saved_request(
+        &self,
+        list: RequestList,
+        id: &str,
+        cx: &App,
+    ) -> Result<SavedRequestPreview, String> {
+        let snapshot = self
+            .open_history_tab(list, id)
+            .and_then(|id| self.tab_index(id))
+            .map_or(JsValue::UNDEFINED, |index| {
+                let json = serde_json::to_string(&self.tabs[index].snapshot(cx))
+                    .expect("Serialize request preview");
+                JsValue::from_str(&json)
+            });
+        let json = self
+            .callbacks
+            .preview_saved_request
+            .call3(
+                &JsValue::UNDEFINED,
+                &JsValue::from_str(list.key()),
+                &JsValue::from_str(id),
+                &snapshot,
+            )
+            .map_err(|error| format!("Could not read the saved request: {error:?}"))?
+            .as_string()
+            .ok_or_else(|| "Could not read the saved request.".to_owned())?;
+        serde_json::from_str(&json)
+            .map_err(|error| format!("Could not read the saved request: {error}"))
+    }
+
+    pub(super) fn open_archived_request(
+        &mut self,
+        archive_id: String,
+        archived: ArchivedRequest,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<u32, String> {
+        if !self.saved_request_restore_in_progress || self.saved_request_restore_tab.is_some() {
+            return Err("No request is waiting to be restored.".into());
+        }
+        if archived.request.timeout_ms > 999_000 || archived.request.timeout_ms % 1000 != 0 {
+            return Err("The archived request has an invalid timeout.".into());
+        }
+        let id = self.insert_tab(
+            RequestSource::Archive {
+                request: archived.request,
+                text,
+                dates: archived.dates,
+            },
+            archived.name,
+            window,
+            cx,
+        );
+        self.tabs[0].archive_id = Some(archive_id.into());
+        self.saved_request_restore_tab = Some(id);
+        cx.notify();
+        Ok(id)
+    }
+
+    pub(super) fn open_history_request(
+        &mut self,
+        saved: SavedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<u32, String> {
+        if !self.saved_request_restore_in_progress
+            || self.saved_request_restore_tab.is_some()
+            || saved.id >= u32::MAX - 1
+            || self.tab_index(saved.id).is_some()
+        {
+            return Err("The history entry cannot be reopened.".into());
+        }
+        let id = saved.id;
+        let tab = self.restore_saved_tab(saved, window, cx);
+        self.tabs.insert(0, tab);
+        self.next_tab_id = self.next_tab_id.max(id + 1);
+        self.saved_request_restore_tab = Some(id);
+        cx.notify();
+        Ok(id)
+    }
+
+    pub(super) fn finish_saved_request_restore(
+        &mut self,
+        error: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.saved_request_restore_in_progress = false;
+        let tab_id = self.saved_request_restore_tab.take();
+        if error.is_empty() {
+            self.close_saved_requests(window, cx);
+            if let Some(id) = tab_id.filter(|id| self.tab(*id).is_some()) {
+                self.activate_request_tab(id, window, cx);
+            }
+        } else {
+            if let Some(id) = tab_id {
+                self.remove_tab(id, false, window, cx);
+            }
+            if let Some(archive) = &self.saved_requests {
+                archive.update(cx, |archive, cx| {
+                    archive.set_restore_status(false, Some(error), cx)
+                });
+            }
+        }
+    }
+
     pub(super) fn tab(&self, id: u32) -> Option<Entity<HttpClient>> {
         self.tabs
             .iter()
@@ -1970,7 +3310,10 @@ impl Workspace {
     }
 
     pub(super) fn selected_response_text(&self, window: &mut Window, cx: &mut App) -> String {
-        if self.settings_dialog.is_some() {
+        if self.settings_dialog.is_some()
+            || self.saved_requests.is_some()
+            || self.tab_rename.is_some()
+        {
             return String::new();
         }
         let client = self.tab(self.active_tab).expect("Active request tab");
@@ -1986,7 +3329,10 @@ impl Workspace {
     }
 
     pub(super) fn binary_drop_tab(&self, position: Point<Pixels>, cx: &App) -> Option<u32> {
-        if self.settings_dialog.is_some() {
+        if self.settings_dialog.is_some()
+            || self.saved_requests.is_some()
+            || self.tab_rename.is_some()
+        {
             return None;
         }
         let client = self.tab(self.active_tab)?;
@@ -1997,7 +3343,10 @@ impl Workspace {
     }
 
     pub(super) fn binary_paste_tab(&self, window: &Window, cx: &App) -> Option<u32> {
-        if self.settings_dialog.is_some() {
+        if self.settings_dialog.is_some()
+            || self.saved_requests.is_some()
+            || self.tab_rename.is_some()
+        {
             return None;
         }
         let client = self.tab(self.active_tab)?;
@@ -2025,24 +3374,24 @@ impl Workspace {
     }
 
     fn select_tab(&mut self, id: u32, cx: &mut Context<Self>) {
-        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+        if self.tab_index(id).is_none() {
             return;
-        };
+        }
         self.active_tab = id;
-        self.tab_scroll.scroll_to_item(index);
         cx.notify();
     }
 
-    fn reorder_tab(&mut self, source: u32, target: u32, cx: &mut Context<Self>) {
-        let source = self.tabs.iter().position(|tab| tab.id == source);
-        let target = self.tabs.iter().position(|tab| tab.id == target);
-        if let (Some(source), Some(target)) = (source, target)
-            && source != target
-        {
-            let tab = self.tabs.remove(source);
-            self.tabs.insert(target, tab);
-            cx.notify();
-        }
+    fn tab_index(&self, id: u32) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.id == id)
+    }
+
+    fn tab_slots(&self, window: &Window) -> Vec<TabSlot> {
+        visible_tab_slots(
+            window.viewport_size().width,
+            window.rem_size(),
+            self.tabs.len(),
+            self.tab_index(self.active_tab).unwrap_or(0),
+        )
     }
 
     fn start_tab_drag(&mut self, id: u32, position: Point<Pixels>) {
@@ -2055,7 +3404,6 @@ impl Workspace {
             start: position,
             moved: false,
             start_left: left,
-            start_scroll: self.tab_scroll.offset().x,
             left,
         });
     }
@@ -2066,24 +3414,45 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(drag) = &mut self.tab_drag else {
+        let Some(drag) = &self.tab_drag else {
             return false;
         };
         let delta = position.x - drag.start.x;
         if !drag.moved && f32::from(delta).abs() <= 4.0 {
             return false;
         }
-        drag.moved = true;
         let source = drag.id;
-        let pitch = window.rem_size() * (WORKSPACE_TAB_WIDTH + WORKSPACE_TAB_GAP);
-        let last = self.tabs.len().saturating_sub(1);
-        let left = (drag.start_left + delta + drag.start_scroll - self.tab_scroll.offset().x)
-            .clamp(px(0.), pitch * last as f32);
+        let source_left = drag.start_left;
+        let slots = self.tab_slots(window);
+        let Some(source_index) = self.tab_index(source) else {
+            return false;
+        };
+        let Some(slot_index) = slots.iter().position(|slot| slot.index == source_index) else {
+            return false;
+        };
+        let slot = &slots[slot_index];
+        let end = slots
+            .last()
+            .map_or(slot.width, |last| last.left + last.width);
+        let left = (source_left + delta).clamp(px(0.0), end - slot.width);
+        let right = left + slot.width;
+        let target = if left < slot.left {
+            slots[..slot_index]
+                .iter()
+                .find(|other| left < other.left + other.width / 2.0)
+        } else {
+            slots[slot_index + 1..]
+                .iter()
+                .rev()
+                .find(|other| other.index < slots.len() && right > other.left + other.width / 2.0)
+        };
+        let drag = self.tab_drag.as_mut().expect("Active tab drag");
+        drag.moved = true;
         drag.left = left;
         self.raised_tab = Some(source);
-        let target = (f32::from(left) / f32::from(pitch)).round() as usize;
-        if let Some(tab) = self.tabs.get(target) {
-            self.reorder_tab(source, tab.id, cx);
+        if let Some(target) = target {
+            let tab = self.tabs.remove(source_index);
+            self.tabs.insert(target.index, tab);
         }
         cx.notify();
         true
@@ -2132,28 +3501,126 @@ impl Workspace {
         .inset_0()
     }
 
-    fn add_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn insert_tab(
+        &mut self,
+        source: RequestSource,
+        name: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u32 {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
+        let color = self.next_tab_color;
+        self.next_tab_color = color.next();
+        let tab = self.create_tab(id, name, color, source, window, cx);
+        self.tabs.insert(0, tab);
+        id
+    }
+
+    fn create_tab(
+        &self,
+        id: u32,
+        name: Option<SharedString>,
+        color: TabColor,
+        source: RequestSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> WorkspaceTab {
         let tab = cx.new(|cx| {
             HttpClient::new(
                 window,
                 cx,
                 id,
                 &self.callbacks,
-                Preview::default(),
+                source,
                 &self.defaults,
+                self.pane_layout.clone(),
+                color,
             )
         });
-        tab.read(cx).url.read(cx).focus_handle(cx).focus(window, cx);
-        self.tabs.push(WorkspaceTab {
+        WorkspaceTab {
             id,
+            name,
+            archive_id: None,
             _url_subscription: Self::subscribe_to_url(&tab, cx),
             client: tab,
             archiving: false,
             displayed_left: Cell::new(px(0.)),
-        });
+        }
+    }
+
+    fn restore_saved_tab(
+        &self,
+        saved: SavedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> WorkspaceTab {
+        let mut tab = self.create_tab(
+            saved.id,
+            saved.name,
+            TabColor::sequence(saved.color),
+            RequestSource::Session(saved.request),
+            window,
+            cx,
+        );
+        tab.archive_id = saved.archive_id;
+        tab
+    }
+
+    pub(super) fn save_open_tabs(&self, cx: &App) -> OpenTabs {
+        OpenTabs {
+            active_tab: self.active_tab,
+            next_tab_color: Some(self.next_tab_color.index()),
+            next_tab_id: Some(self.next_tab_id),
+            tabs: self
+                .tabs
+                .iter()
+                .filter(|tab| {
+                    Some(tab.id) != self.saved_request_restore_tab || tab.id == self.active_tab
+                })
+                .map(|tab| tab.snapshot(cx))
+                .collect(),
+        }
+    }
+
+    pub(super) fn restore_open_tabs(
+        &mut self,
+        saved: OpenTabs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(next_id) = next_open_tab_id(saved.active_tab, saved.tabs.iter().map(|tab| tab.id))
+        else {
+            return false;
+        };
+        self.next_tab_id = saved
+            .next_tab_id
+            .filter(|id| *id < u32::MAX - 1)
+            .map_or(next_id, |id| id.max(next_id));
+        self.next_tab_color = saved.next_tab_color();
+        self.tabs = saved
+            .tabs
+            .into_iter()
+            .map(|tab| self.restore_saved_tab(tab, window, cx))
+            .collect();
+        self.select_tab(saved.active_tab, cx);
+        true
+    }
+
+    fn activate_request_tab(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
         self.select_tab(id, cx);
+        if self.saved_requests.is_none()
+            && self.settings_dialog.is_none()
+            && self.tab_rename.is_none()
+            && let Some(tab) = self.tab(id)
+        {
+            tab.read(cx).url.read(cx).focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    fn add_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.insert_tab(RequestSource::Preview(Preview::default()), None, window, cx);
+        self.activate_request_tab(id, window, cx);
         if let Err(error) = self.callbacks.load_request.call2(
             &JsValue::UNDEFINED,
             &JsValue::from(id),
@@ -2173,21 +3640,90 @@ impl Workspace {
         }
     }
 
+    fn duplicate_tab(&mut self, source: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == source) else {
+            return;
+        };
+        let client = tab.client.read(cx);
+        if client.request_loading {
+            return;
+        }
+        let name = duplicate_tab_name(
+            &tab.display_name(),
+            self.tabs.iter().map(WorkspaceTab::display_name),
+        );
+        let mut request = client.save_request(cx);
+        request.dates = RequestDates::new_request();
+        let body = client.request.editor.read(cx).text().to_string();
+        let id = self.insert_tab(RequestSource::Session(request), Some(name), window, cx);
+        self.activate_request_tab(id, window, cx);
+        if let Err(error) = self.callbacks.duplicate_tab.call3(
+            &JsValue::UNDEFINED,
+            &JsValue::from(source),
+            &JsValue::from(id),
+            &JsValue::from_str(&body),
+        ) {
+            self.tab(id)
+                .expect("Duplicated request tab")
+                .update(cx, |tab, cx| {
+                    tab.set_request_loading(false, cx);
+                    tab.finish_request_error(
+                        format!("Could not duplicate request body: {error:?}"),
+                        Vec::new(),
+                        window,
+                        cx,
+                    );
+                });
+        }
+    }
+
     fn close_tab(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.remove_tab(id, true, window, cx);
+    }
+
+    fn remove_tab(&mut self, id: u32, remember: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
-        self.tabs.remove(index);
-        let _ = self
-            .callbacks
-            .close_tab
-            .call1(&JsValue::UNDEFINED, &JsValue::from(id));
+        self.tabs
+            .remove(index)
+            .notify_closed(&self.callbacks.close_tab, remember, cx);
         if self.tabs.is_empty() {
             self.add_tab(window, cx);
         } else if self.active_tab == id {
             self.select_tab(self.tabs[index.saturating_sub(1)].id, cx);
         }
         cx.notify();
+    }
+
+    fn close_tabs_except(
+        &mut self,
+        keep: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if keep.is_some_and(|id| !self.tabs.iter().any(|tab| tab.id == id)) {
+            return;
+        }
+        if self
+            .tabs
+            .iter()
+            .any(|tab| Some(tab.id) != keep && tab.archiving)
+        {
+            return;
+        }
+        self.tabs.retain(|tab| {
+            if Some(tab.id) == keep {
+                return true;
+            }
+            tab.notify_closed(&self.callbacks.close_tab, true, cx);
+            false
+        });
+        if let Some(tab) = self.tabs.first() {
+            self.activate_request_tab(tab.id, window, cx);
+        } else {
+            self.add_tab(window, cx);
+        }
     }
 
     fn archive_tab(&mut self, id: u32, cx: &mut Context<Self>) {
@@ -2198,8 +3734,12 @@ impl Workspace {
             return;
         }
         let client = tab.client.read(cx);
-        let payload = serde_json::to_string(&client.request_snapshot(cx))
-            .expect("Serialize archived request");
+        let payload = serde_json::to_string(&ArchivedRequest {
+            request: client.request_snapshot(cx),
+            name: Some(tab.display_name()),
+            dates: client.dates,
+        })
+        .expect("Serialize archived request");
         let text = client
             .body_textarea()
             .map(|field| field.read(cx).value())
@@ -2229,11 +3769,21 @@ impl Workspace {
         &mut self,
         id: u32,
         error: String,
+        archive_id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if error.is_empty() {
+            if let Some(index) = self.tab_index(id) {
+                self.tabs[index].archive_id = Some(archive_id.into());
+            }
             self.close_tab(id, window, cx);
+            if let Some(archive) = &self.saved_requests
+                && archive.read(cx).list() != RequestList::Search
+            {
+                let entries = self.saved_entries(archive.read(cx).list(), cx);
+                archive.update(cx, |archive, cx| archive.reload(entries, cx));
+            }
         } else if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
             tab.archiving = false;
             tab.client.update(cx, |client, cx| {
@@ -2255,7 +3805,7 @@ impl Render for Workspace {
         let foreground = workspace_tab_foreground();
         let tab_style = ButtonCustomVariant::new(cx).foreground(foreground);
         let url_font = cx.theme().mono_font_family.clone();
-        let pitch = window.rem_size() * (WORKSPACE_TAB_WIDTH + WORKSPACE_TAB_GAP);
+        let tab_slots = self.tab_slots(window);
         div()
             .relative()
             .size_full()
@@ -2267,10 +3817,43 @@ impl Render for Workspace {
             .child(self.tab_drag_events(cx))
             .child(
                 Toolbar::new("http-client-toolbar")
-                    .justify_end()
                     .bg(chrome)
                     .border_b_1()
                     .border_color(border)
+                    .content(
+                        action_button("http-client-search", cx)
+                            .with_size(Size::Small)
+                            .icon(Icon::default().data(include_bytes!("../../../assets/icons/search.svg")))
+                            .tooltip("Search requests")
+                            .accessibility_label("Search requests")
+                            .on_click(cx.listener(|this, _, window, cx| this.open_saved_requests(RequestList::Search, window, cx))),
+                    )
+                    .content(
+                        action_button("http-client-history", cx)
+                            .with_size(Size::Small)
+                            .icon(Icon::default().data(include_bytes!("../../../assets/icons/history.svg")))
+                            .tooltip("Request history")
+                            .accessibility_label("Request history")
+                            .on_click(cx.listener(|this, _, window, cx| this.open_saved_requests(RequestList::History, window, cx))),
+                    )
+                    .content(
+                        action_button("http-client-archive", cx)
+                            .with_size(Size::Small)
+                            .child(gpui_kit::img(self.archive_icon.clone()).size_4())
+                            .tooltip("Archived requests")
+                            .accessibility_label("Archived requests")
+                            .on_click(cx.listener(|this, _, window, cx| this.open_saved_requests(RequestList::Archive, window, cx))),
+                    )
+                    .content(div().flex_1())
+                    .content(self.pane_layout_button(window, cx))
+                    .content(
+                        action_button("reset-tab-colors", cx)
+                            .with_size(Size::Small)
+                            .child(gpui_kit::img(self.colors_icon.clone()).size_3p5())
+                            .tooltip("Reset tab colors")
+                            .accessibility_label("Reset tab colors")
+                            .on_click(cx.listener(|this, _, _, cx| this.reset_tab_colors(cx))),
+                    )
                     .content(
                         action_button("http-client-settings", cx)
                             .with_size(Size::Small)
@@ -2302,12 +3885,14 @@ impl Render for Workspace {
                     .items_end()
                     .flex_none()
                     .h_9()
-                    .px_2()
-                    .gap_2()
+                    .px(rems(TAB_STRIP_PADDING))
+                    .gap(rems(TAB_STRIP_PADDING))
                     .bg(chrome)
                     .child(
                         action_button("new-request-tab", cx)
                             .with_size(Size::Small)
+                            .flex_none()
+                            .w(rems(NEW_TAB_WIDTH))
                             .mb_1()
                             .icon(
                                 Icon::default()
@@ -2325,13 +3910,13 @@ impl Render for Workspace {
                             .min_w_0()
                             .flex_1()
                             .flex()
-                            .gap(rems(WORKSPACE_TAB_GAP))
-                            .overflow_x_scroll()
-                            .track_scroll(&self.tab_scroll)
-                            .children(self.tabs.iter().enumerate().map(|(slot, tab)| {
+                            .gap(rems(TAB_GAP))
+                            .children(tab_slots.into_iter().map(|slot| {
+                                let tab = &self.tabs[slot.index];
                                 let id = tab.id;
                                 let index = id as usize;
-                                let slot_left = pitch * slot as f32;
+                                let slot_left = slot.left;
+                                let compact = slot.width < window.rem_size() * 3.5;
                                 let drag = self.tab_drag.as_ref().filter(|drag| drag.moved && drag.id == id);
                                 let position = transition_with_status(
                                     ElementId::from(("workspace-tab-position", index)),
@@ -2344,21 +3929,19 @@ impl Render for Workspace {
                                 let raised = drag.is_some()
                                     || (self.raised_tab == Some(id) && position.status == MotionStatus::Running);
                                 let selected = self.active_tab == id;
-                                let background = workspace_tab_background(index);
-                                let url = tab.client.read(cx).url.read(cx).value();
-                                let archiving = tab.archiving;
-                                let archive_disabled = archiving || tab.client.read(cx).send_disabled();
-                                let name = if id == 0 {
-                                    "Request".to_owned()
-                                } else {
-                                    format!("Request {}", id + 1)
+                                let client = tab.client.read(cx);
+                                let background = client.tab_color.background();
+                                let url = client.url.read(cx).value();
+                                let name = tab.display_name();
+                                let owner = cx.weak_entity();
+                                let tab_menu = move |menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
+                                    Self::tab_menu(&owner, id, menu, window, cx)
                                 };
                                 let header = div()
                                     .id(("request-workspace-tab-frame", index))
                                     .relative()
                                     .size_full()
                                     .left(position.value - slot_left)
-                                    .pr_5()
                                     .rounded_tl(radius)
                                     .rounded_tr(radius)
                                     .bg(background)
@@ -2372,16 +3955,17 @@ impl Render for Workspace {
                                     .h_8()
                                     .w_full()
                                     .px_2()
-                                    .pr_1()
+                                    .when(compact, |button| button.p_0().tooltip(name.clone()))
+                                    .when(!compact, |button| button.pr_6())
                                     .cursor(if drag.is_some() { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
                                     .role(Role::Tab)
                                     .selected(selected)
                                     .accessibility_label(if url.is_empty() {
-                                        name.clone()
+                                        name.to_string()
                                     } else {
                                         format!("{name}, {url}")
                                     })
-                                    .child(
+                                    .when(!compact, |button| button.child(
                                         div()
                                             .w_full()
                                             .min_w_0()
@@ -2406,7 +3990,7 @@ impl Render for Workspace {
                                                     .text_ellipsis_start()
                                                     .child(url),
                                             ),
-                                    )
+                                    ))
                                     .on_click(
                                         cx.listener(move |this, _, _, cx| this.select_tab(id, cx)),
                                     )
@@ -2414,39 +3998,27 @@ impl Render for Workspace {
                                         this.start_tab_drag(id, event.position);
                                     })))
                                     .child(
-                                        Button::new(("close-request-tab", index))
-                                            .custom(tab_style.hover(foreground.opacity(0.12)))
-                                            .absolute().top_0().right_0()
-                                            .h_4().w_5().p_0()
-                                            .cursor_pointer()
-                                            .disabled(archiving)
-                                            .child(Icon::default().data(include_bytes!("../../../assets/icons/close.svg")).with_size(Size::Size(px(9.0))))
-                                            .tooltip("Close tab")
-                                            .accessibility_label("Close tab")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.close_tab(id, window, cx);
-                                            })),
+                                        div().absolute().right_0().top_1().child(
+                                            Button::new(("request-tab-menu", index))
+                                                .custom(tab_style.hover(foreground.opacity(0.12)))
+                                                .h_6().w_5().p_0()
+                                                .when(compact, |button| button.w(rems(0.875)))
+                                                .cursor_pointer()
+                                                .icon(
+                                                    Icon::default()
+                                                        .data(include_bytes!("../../../assets/icons/more-vertical.svg"))
+                                                        .with_size(Size::Size(px(11.0))),
+                                                )
+                                                .tooltip("Tab actions")
+                                                .accessibility_label("Tab actions")
+                                                .dropdown_menu_with_anchor(Anchor::TopRight, tab_menu.clone()),
+                                        ),
                                     )
-                                    .child(
-                                        Button::new(("archive-request-tab", index))
-                                            .custom(tab_style.hover(foreground.opacity(0.12)))
-                                            .absolute().bottom_0().right_0()
-                                            .h_4().w_5().p_0()
-                                            .cursor_pointer()
-                                            .disabled(archive_disabled)
-                                            .child(Icon::default().data(include_bytes!("../../../assets/icons/move-to-another-changelog.svg")).with_size(Size::Size(px(9.0))))
-                                            .tooltip("Archive request")
-                                            .accessibility_label("Archive request")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.archive_tab(id, cx);
-                                            })),
-                                    );
+                                    .context_menu(tab_menu);
                                 div()
                                     .relative()
                                     .flex_none()
-                                    .w(rems(WORKSPACE_TAB_WIDTH))
+                                    .w(slot.width)
                                     .h_8()
                                     .child(if raised {
                                         deferred(header).into_any_element()
@@ -2458,6 +4030,8 @@ impl Render for Workspace {
             )
             .child(self.tab(self.active_tab).expect("Active request tab"))
             .children(self.settings_dialog.clone())
+            .children(self.saved_requests.clone())
+            .children(self.tab_rename.clone())
     }
 }
 

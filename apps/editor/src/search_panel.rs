@@ -22,6 +22,7 @@ pub(super) struct EditorSearchPanel {
     input: Entity<TextareaState>,
     replacement: Entity<TextareaState>,
     visible: bool,
+    allow_replace: bool,
     replace_expanded: bool,
     case_sensitive: bool,
     regex_mode: bool,
@@ -41,6 +42,7 @@ pub(super) struct EditorSearchPanel {
 impl EditorSearchPanel {
     pub(super) fn new(
         editor: &Entity<EditorState>,
+        allow_replace: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -64,6 +66,7 @@ impl EditorSearchPanel {
             input: input.clone(),
             replacement: replacement.clone(),
             visible: false,
+            allow_replace,
             replace_expanded: false,
             case_sensitive: false,
             regex_mode: false,
@@ -116,7 +119,7 @@ impl EditorSearchPanel {
     }
 
     pub(super) fn open(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.replace_expanded = replace;
+        self.replace_expanded = replace && self.allow_replace;
         if !self.visible {
             self.visible = true;
             self.pending_focus = true;
@@ -462,7 +465,7 @@ impl EditorSearchPanel {
                                             )))
                                             .accessibility_label("Insert newline in search")
                                             .tooltip_with(|window, cx| {
-                                                crate::shortcuts::tooltip(
+                                                super::search_tooltip(
                                                     "Insert newline",
                                                     "Ctrl/Cmd+Shift+Enter",
                                                     window,
@@ -536,7 +539,7 @@ impl EditorSearchPanel {
                     .disabled(self.total_matches == 0)
                     .accessibility_label("Previous match")
                     .tooltip_with(|window, cx| {
-                        crate::shortcuts::tooltip("Previous match", "Shift+F3", window, cx)
+                        super::search_tooltip("Previous match", "Shift+F3", window, cx)
                     })
                     .on_click(cx.listener(|this, _, window, cx| this.navigate(true, window, cx))),
             )
@@ -549,7 +552,7 @@ impl EditorSearchPanel {
                     .disabled(self.total_matches == 0)
                     .accessibility_label("Next match")
                     .tooltip_with(|window, cx| {
-                        crate::shortcuts::tooltip("Next match", "F3", window, cx)
+                        super::search_tooltip("Next match", "F3", window, cx)
                     })
                     .on_click(cx.listener(|this, _, window, cx| this.navigate(false, window, cx))),
             )
@@ -559,7 +562,7 @@ impl EditorSearchPanel {
                     .icon(Icon::default().data(include_bytes!("../../../assets/icons/close.svg")))
                     .accessibility_label("Close search")
                     .tooltip_with(|window, cx| {
-                        crate::shortcuts::tooltip("Close search", "Escape", window, cx)
+                        super::search_tooltip("Close search", "Escape", window, cx)
                     })
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
             )
@@ -649,7 +652,7 @@ impl EditorSearchPanel {
                                             )))
                                             .accessibility_label("Insert newline in replacement")
                                             .tooltip_with(|window, cx| {
-                                                crate::shortcuts::tooltip(
+                                                super::search_tooltip(
                                                     "Insert newline",
                                                     "Ctrl/Cmd+Shift+Enter",
                                                     window,
@@ -715,34 +718,38 @@ impl Render for EditorSearchPanel {
             .on_children_prepainted(move |_, window, cx| {
                 let _ = owner.update(cx, |this, cx| this.initialize_focus(window, cx));
             })
-            .child(
-                div()
-                    .w_7()
-                    .flex_none()
-                    .flex()
-                    .justify_center()
-                    .pt_1()
-                    .border_r_1()
-                    .border_color(super::editor_separator_color(cx))
-                    .child(
-                        panel_button("toggle-replace", cx)
-                            .icon(Icon::default().data(if self.replace_expanded {
-                                include_bytes!("../../../assets/icons/chevron-down.svg") as &[u8]
-                            } else {
-                                include_bytes!("../../../assets/icons/chevron-right.svg") as &[u8]
-                            }))
-                            .toggled(self.replace_expanded)
-                            .accessibility_label("Toggle replace row")
-                            .tooltip(if self.replace_expanded {
-                                "Hide replace"
-                            } else {
-                                "Show replace"
-                            })
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.toggle_replace(window, cx)),
-                            ),
-                    ),
-            )
+            .when(self.allow_replace, |panel| {
+                panel.child(
+                    div()
+                        .w_7()
+                        .flex_none()
+                        .flex()
+                        .justify_center()
+                        .pt_1()
+                        .border_r_1()
+                        .border_color(super::editor_separator_color(cx))
+                        .child(
+                            panel_button("toggle-replace", cx)
+                                .icon(Icon::default().data(if self.replace_expanded {
+                                    include_bytes!("../../../assets/icons/chevron-down.svg")
+                                        as &[u8]
+                                } else {
+                                    include_bytes!("../../../assets/icons/chevron-right.svg")
+                                        as &[u8]
+                                }))
+                                .toggled(self.replace_expanded)
+                                .accessibility_label("Toggle replace row")
+                                .tooltip(if self.replace_expanded {
+                                    "Hide replace"
+                                } else {
+                                    "Show replace"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_replace(window, cx)
+                                })),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()

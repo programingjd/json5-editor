@@ -6,8 +6,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, ClickEvent, Div, ElementId, Entity, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Rems, Styled as _, Window, anchored, deferred, div, point,
-    prelude::FluentBuilder as _, px, rems, rgb, svg,
+    IntoElement, ParentElement as _, Rems, SharedString, Styled as _, Window, anchored, deferred,
+    div, point, prelude::FluentBuilder as _, px, rems, rgb, svg,
 };
 
 use crate::palette;
@@ -35,6 +35,14 @@ pub(super) fn small_icon(data: &'static [u8], color: Hsla) -> Icon {
         .data(data)
         .with_size(Size::Small)
         .text_color(color)
+}
+
+pub(super) fn disclosure_icon(expanded: bool) -> Icon {
+    Icon::default().data(if expanded {
+        include_bytes!("../../../assets/icons/chevron-down.svg").as_slice()
+    } else {
+        include_bytes!("../../../assets/icons/chevron-right.svg").as_slice()
+    })
 }
 
 pub(super) fn inherited_icon() -> Div {
@@ -102,7 +110,7 @@ pub(super) fn checked_menu_item(label: &'static str, checked: bool) -> PopupMenu
     }
 }
 
-pub(super) fn field_input(state: &Entity<InputState>, label: &'static str) -> Input {
+pub(super) fn field_input(state: &Entity<InputState>, label: impl Into<SharedString>) -> Input {
     Input::new(state)
         .with_size(Size::Small)
         .appearance(false)

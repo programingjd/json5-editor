@@ -17,6 +17,60 @@
   },
   "icons": [
     {
+      "file": "icons/exact-words.svg",
+      "source": "https://intellij-icons.jetbrains.design/icons/AllIcons/expui/inline/exactWords.svg",
+      "sha256": "22457c72a6d1da95599c0f651c68cb7349aca87390d76de3025fa10f9963a3cb",
+      "provider": "jetbrains"
+    },
+    {
+      "file": "icons/add-clause.svg",
+      "source": "https://intellij-icons.jetbrains.design/icons/ScalaIcons/expui/addClause.svg",
+      "sha256": "2c7896915e68fd7616227d6c50f776c0b6497d3f534b69599423f04811d9aae7",
+      "provider": "jetbrains"
+    },
+    {
+      "file": "icons/history.svg",
+      "source": "https://raw.githubusercontent.com/JetBrains/intellij-community/master/platform/icons/src/expui/general/history.svg",
+      "sha256": "3687db5c7bc3938f72cbe387259ec26e6ce5de05b86ab5e2c57f2361bea59e0d",
+      "provider": "jetbrains"
+    },
+    {
+      "file": "icons/local-changes.svg",
+      "source": "https://intellij-icons.jetbrains.design/icons/SettingsSyncIcons/icons/expui/localChanges.svg",
+      "sha256": "efa60ad8183aeab6de4528517e617f39080c8e57d24954cf97c37101c94e6e02",
+      "provider": "jetbrains"
+    },
+    {
+      "file": "icons/colors.svg",
+      "source": "https://raw.githubusercontent.com/JetBrains/intellij-community/master/platform/icons/src/expui/gutter/colors.svg",
+      "sha256": "783d6b1447646cfefbf1d56ef63b2d21f35fb71f5ad17729e8ad4e325a9e43b7",
+      "provider": "jetbrains"
+    },
+    {
+      "file": "icons/import.svg",
+      "source": "https://raw.githubusercontent.com/JetBrains/intellij-community/master/platform/icons/src/expui/general/import.svg",
+      "sha256": "40aaf31fd3ed3f6144d92bd080954de4a861fe7056c765698e4e4f68aab3ddef",
+      "provider": "jetbrains"
+    },
+    {
+      "file": "icons/archive.svg",
+      "source": "https://raw.githubusercontent.com/JetBrains/intellij-community/master/platform/icons/src/expui/fileTypes/archive.svg",
+      "sha256": "702005c0379a659c1f800d53531d81687064b80448615a05370a42190f13d768",
+      "provider": "jetbrains"
+    },
+    {
+      "file": "icons/split-vertically.svg",
+      "source": "https://raw.githubusercontent.com/JetBrains/intellij-community/master/platform/icons/src/expui/general/splitVertically.svg",
+      "sha256": "27fd5aef3a90660daa3433373ffcc05c21e7d70de5f2f461d28888049137e87a",
+      "provider": "jetbrains"
+    },
+    {
+      "file": "icons/split-horizontally.svg",
+      "source": "https://raw.githubusercontent.com/JetBrains/intellij-community/master/platform/icons/src/expui/general/splitHorizontally.svg",
+      "sha256": "b9dc435479e76f703667ae95a0c403ab635b98877d0b9ebd5ad38f76a8360e7a",
+      "provider": "jetbrains"
+    },
+    {
       "file": "icons/force-refresh.svg",
       "source": "https://intellij-icons.jetbrains.design/icons/AllIcons/expui/actions/forceRefresh.svg",
       "sha256": "0611e1d6ad56154b598205a640fa0427fe4c168778c7711d853e5ed9ddc3c1a7",
