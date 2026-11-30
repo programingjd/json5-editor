@@ -1,18 +1,23 @@
 use crate::{ActiveTheme, Disableable, StyledExt, h_flex};
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
+    AnyElement, App, Background, ClickEvent, ElementId, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
     StyleRefinement, Styled, Window, prelude::FluentBuilder as _,
 };
-use gpui_base::{LogicalStyledExt as _, TestSupportExt as _};
+use gpui_base::{A11yDisabledExt as _, LogicalStyledExt as _, TestSupportExt as _};
 use smallvec::SmallVec;
 
 #[derive(IntoElement)]
 pub(crate) struct MenuItemElement {
     id: ElementId,
+    /// `None` leaves the row out of the accessibility tree.
+    role: Option<Role>,
     aria_label: Option<SharedString>,
+    /// The item's 1-based position among its menu's items, and their count.
+    position: Option<(usize, usize)>,
     style: StyleRefinement,
     disabled: bool,
+    danger: bool,
     selected: bool,
     colors: Option<(gpui::Hsla, gpui::Hsla)>,
     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
@@ -25,9 +30,12 @@ impl MenuItemElement {
         let id: ElementId = id.into();
         Self {
             id,
+            role: Some(Role::MenuItem),
             aria_label: None,
+            position: None,
             style: StyleRefinement::default(),
             disabled: false,
+            danger: false,
             selected: false,
             colors: None,
             on_click: None,
@@ -41,6 +49,12 @@ impl MenuItemElement {
         self
     }
 
+    /// Style the item as a destructive action using danger colors on hover and selection.
+    pub(crate) fn danger(mut self, danger: bool) -> Self {
+        self.danger = danger;
+        self
+    }
+
     pub(crate) fn colors(mut self, foreground: gpui::Hsla, selection: gpui::Hsla) -> Self {
         self.colors = Some((foreground, selection));
         self
@@ -48,6 +62,20 @@ impl MenuItemElement {
 
     pub(crate) fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
         self.aria_label = Some(label.into());
+        self
+    }
+
+    /// Leave the row out of the accessibility tree, as for a separator, which
+    /// only draws a line.
+    pub(crate) fn presentational(mut self) -> Self {
+        self.role = None;
+        self
+    }
+
+    /// Set the item's 1-based position among its menu's items, and how many
+    /// there are, so assistive technology can say "2 of 5".
+    pub(crate) fn position_in_set(mut self, position: usize, size: usize) -> Self {
+        self.position = Some((position, size));
         self
     }
 
@@ -103,8 +131,11 @@ impl RenderOnce for MenuItemElement {
             .flex_row_dir(cx)
             .id(self.id)
             .test_support()
-            .role(Role::MenuItem)
+            .when_some(self.role, |this, role| this.role(role))
             .when_some(self.aria_label, |this, label| this.aria_label(label))
+            .when_some(self.position, |this, (position, size)| {
+                this.aria_position_in_set(position).aria_size_of_set(size)
+            })
             .aria_selected(self.selected)
             .gap_x_1()
             .py_1()
@@ -119,12 +150,18 @@ impl RenderOnce for MenuItemElement {
                 this.on_hover(move |hovered, window, cx| (on_hover)(hovered, window, cx))
             })
             .when(!self.disabled, |this| {
+                let (highlight_bg, highlight_fg): (Background, _) = if self.danger {
+                    (cx.theme().danger.opacity(0.12).into(), cx.theme().danger)
+                } else {
+                    (selection.into(), selected_foreground)
+                };
                 // Not `group_hover` on the item's own group: GPUI styles an
                 // element before registering its group, and that fallback keeps
                 // the pointer's item lit after a key moves the highlight away.
-                this.hover(|this| this.bg(selection).text_color(selected_foreground))
+                this.when(self.danger, |this| this.text_color(cx.theme().danger))
+                    .hover(|this| this.bg(highlight_bg).text_color(highlight_fg))
                     .when(self.selected, |this| {
-                        this.bg(selection).text_color(selected_foreground)
+                        this.bg(highlight_bg).text_color(highlight_fg)
                     })
                     .when_some(self.on_click, |this, on_click| {
                         this.on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -133,6 +170,10 @@ impl RenderOnce for MenuItemElement {
                         .on_click(on_click)
                     })
             })
+            .when(self.disabled && self.danger, |this| {
+                this.text_color(cx.theme().muted_foreground)
+            })
             .children(self.children)
+            .a11y_disabled(self.disabled)
     }
 }

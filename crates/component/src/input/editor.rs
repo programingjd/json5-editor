@@ -108,6 +108,14 @@ impl Editor {
         self
     }
 
+    /// Replace the built-in context menu shown on right-click.
+    ///
+    /// The closure receives an empty menu and returns the one to show, so it
+    /// decides entirely what appears — the default items are not added, unless
+    /// it adds them with [`super::default_context_menu`]. It shows only while
+    /// the state's context menu is enabled, which is the default. Read the
+    /// state's `context_menu_hit()` to tell a right-click on the gutter from one
+    /// on the text.
     pub fn context_menu(
         mut self,
         f: impl Fn(ContextMenu, &mut Window, &mut App) -> ContextMenu + 'static,

@@ -125,13 +125,12 @@ impl Label {
         }
     }
 
-    fn highlight_ranges(&self, total_length: usize) -> Vec<Range<usize>> {
+    fn highlight_ranges(&self, full_text: &str) -> Vec<Range<usize>> {
         let mut ranges = Vec::new();
-        let full_text = self.full_text();
 
         if self.secondary.is_some() {
             ranges.push(0..self.label.len());
-            ranges.push(self.label.len()..total_length);
+            ranges.push(self.label.len()..full_text.len());
         }
 
         if let Some(matched) = &self.highlights_text {
@@ -176,14 +175,14 @@ impl Label {
 
     fn measure_highlights(
         &self,
-        length: usize,
+        text: &str,
         cx: &mut App,
     ) -> Option<Vec<(Range<usize>, HighlightStyle)>> {
         if self.masked {
             return None;
         }
 
-        let ranges = self.highlight_ranges(length);
+        let ranges = self.highlight_ranges(text);
         if ranges.is_empty() {
             return None;
         }
@@ -226,13 +225,12 @@ impl Styled for Label {
 impl RenderOnce for Label {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let mut text = self.full_text();
-        let chars_count = text.chars().count();
 
         if self.masked {
-            text = SharedString::from(MASKED.repeat(chars_count))
+            text = SharedString::from(MASKED.repeat(text.chars().count()))
         };
 
-        let highlights = self.measure_highlights(text.len(), cx);
+        let highlights = self.measure_highlights(&text, cx);
         // Plain text is not in the accessibility tree, so the label carries
         // it. A masked label keeps its text out of the tree.
         let accessible_text = (!self.masked && !text.is_empty()).then(|| text.clone());

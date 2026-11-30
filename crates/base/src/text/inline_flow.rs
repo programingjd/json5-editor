@@ -53,8 +53,10 @@ pub(super) enum InlineFlowItem {
     Text {
         state: Arc<Mutex<InlineState>>,
         text: SharedString,
-        links: Vec<(Range<usize>, LinkMark)>,
-        highlights: Vec<(Range<usize>, InlineHighlight)>,
+        /// Shared with the paragraph's render cache and the flow's layout
+        /// key, which compare them by pointer before element by element.
+        links: Arc<[(Range<usize>, LinkMark)]>,
+        highlights: Arc<[(Range<usize>, InlineHighlight)]>,
         /// Range highlight backgrounds, in this item's byte space. They are
         /// only painted, so unlike `highlights` they take no part in layout.
         backgrounds: Vec<(Range<usize>, Hsla)>,
@@ -259,8 +261,8 @@ enum MeasureItem {
     },
     Text {
         text: SharedString,
-        links: Vec<(Range<usize>, LinkMark)>,
-        highlights: Vec<(Range<usize>, InlineHighlight)>,
+        links: Arc<[(Range<usize>, LinkMark)]>,
+        highlights: Arc<[(Range<usize>, InlineHighlight)]>,
     },
     Image {
         source: ImageSource,
@@ -807,6 +809,10 @@ impl MeasureItem {
 
     /// Whether `other` lays out the same as this item. An object is
     /// rendered anew every frame, so a flow with one is never reused.
+    ///
+    /// A paragraph that has not changed hands over the text, links and
+    /// highlights it cached, so finding the same ones is a pointer
+    /// comparison; only rebuilt ones are compared element by element.
     fn same_layout_input(&self, other: &Self) -> bool {
         match (self, other) {
             (
@@ -820,7 +826,11 @@ impl MeasureItem {
                     links: other_links,
                     highlights: other_highlights,
                 },
-            ) => text == other_text && links == other_links && highlights == other_highlights,
+            ) => {
+                (std::ptr::eq::<str>(&**text, &**other_text) || text == other_text)
+                    && (Arc::ptr_eq(links, other_links) || links == other_links)
+                    && (Arc::ptr_eq(highlights, other_highlights) || highlights == other_highlights)
+            }
             (
                 MeasureItem::Image { width, height, .. },
                 MeasureItem::Image {
@@ -1499,6 +1509,7 @@ fn line_ranges(
         // it overflows, so the painted line never exceeds `wrap_width`.
         let spans = shaped_spans(flow, image_sizes, objects, text_style, &hard_line, window);
         let mut fragments = WrapFragments::new(wrap_fragments);
+        let mut opportunities = None;
         let mut start = hard_line.start;
         while start < hard_line.end {
             fragments.start_line(start - hard_line.start);
@@ -1528,6 +1539,21 @@ fn line_ranges(
             // sized to its measured text would drop its last character.
             if end < hard_line.end && spans.fit(start..hard_line.end, wrap_width) {
                 end = hard_line.end;
+            }
+            // For the same reason the wrapper can break before a word that
+            // fits once shaped, which GPUI's plain text layout keeps on the
+            // line. Move the break to the last opportunity whose shaped run
+            // fits, so a paragraph wraps the same with or without an object.
+            if end < hard_line.end {
+                let opportunities =
+                    opportunities.get_or_insert_with(|| fragments.break_opportunities());
+                let after = opportunities.partition_point(|&ix| hard_line.start + ix <= end);
+                for &ix in &opportunities[after..] {
+                    if !spans.fit(start..hard_line.start + ix, wrap_width) {
+                        break;
+                    }
+                    end = hard_line.start + ix;
+                }
             }
             if end > start && end < hard_line.end {
                 end += hanging_len(flow, end, hard_line.end);
@@ -1601,6 +1627,8 @@ struct WrapFragments<'a> {
     ix_start: usize,
     /// The fragments last handed to the wrapper, kept for their allocation.
     input: Vec<WrapLineFragment<'a>>,
+    /// The text fragment at `ix` before a line start trimmed it.
+    untrimmed: Option<&'a str>,
 }
 
 impl<'a> WrapFragments<'a> {
@@ -1628,6 +1656,7 @@ impl<'a> WrapFragments<'a> {
             ix: 0,
             ix_start: 0,
             input: Vec::new(),
+            untrimmed: None,
         }
     }
 
@@ -1644,6 +1673,9 @@ impl<'a> WrapFragments<'a> {
                 break;
             }
             self.ix_start += len;
+            if let Some(text) = self.untrimmed.take() {
+                self.fragments[self.ix] = WrapLineFragment::text(text);
+            }
             self.ix += 1;
         }
         // Wrap boundaries fall on character or element starts, so a text
@@ -1651,9 +1683,35 @@ impl<'a> WrapFragments<'a> {
         if let Some(&WrapLineFragment::Text { text }) = self.fragments.get(self.ix)
             && start > self.ix_start
         {
+            self.untrimmed.get_or_insert(text);
             self.fragments[self.ix] = WrapLineFragment::text(&text[start - self.ix_start..]);
             self.ix_start = start;
         }
+    }
+
+    /// The line break opportunities inside the hard line, as offsets in it,
+    /// found over the text the wrapper sees: an element counts as letters,
+    /// which keep it attached to the words next to it.
+    fn break_opportunities(&self) -> Vec<usize> {
+        let mut text = String::with_capacity(self.len);
+        for (ix, fragment) in self.fragments.iter().enumerate() {
+            match *fragment {
+                WrapLineFragment::Text { text: fragment } => {
+                    text.push_str(self.untrimmed.filter(|_| ix == self.ix).unwrap_or(fragment))
+                }
+                WrapLineFragment::Element { len_utf8, .. } => {
+                    text.extend(std::iter::repeat_n('a', len_utf8));
+                }
+            }
+        }
+        let ends: Vec<usize> = text
+            .grapheme_indices(true)
+            .map(|(ix, grapheme)| ix + grapheme.len())
+            .collect();
+        unicode_linebreak::linebreaks(&text)
+            .map(|(ix, _)| ix)
+            .filter(|&ix| ix < text.len() && ends.binary_search(&ix).is_ok())
+            .collect()
     }
 
     /// Where the current line, which starts at flow offset `start`, wraps at

@@ -172,12 +172,21 @@ pub(super) fn combine_highlights(
 /// Layers host foregrounds after mark/link styling, independent of where a
 /// mark starts. `combine_highlights` folds active spans in start order, so a
 /// mark beginning inside an already active foreground must not win its color.
-pub(super) fn foreground_highlights(
-    highlights: Vec<(Range<usize>, InlineHighlight)>,
+/// Layers host foregrounds after mark/link styling, independent of where a
+/// mark starts. `combine_highlights` folds active spans in start order, so a
+/// mark beginning inside an already active foreground must not win its color.
+///
+/// `highlights` come back as they are when no foreground reaches `text`, so
+/// shared highlights stay shared.
+pub(super) fn foreground_highlights<H>(
+    highlights: H,
     text: &str,
     offset: usize,
     foregrounds: &[(Range<usize>, Hsla)],
-) -> Vec<(Range<usize>, InlineHighlight)> {
+) -> H
+where
+    H: AsRef<[(Range<usize>, InlineHighlight)]> + From<Vec<(Range<usize>, InlineHighlight)>>,
+{
     let ranges: Vec<_> = foregrounds
         .iter()
         .filter_map(|(range, color)| {
@@ -191,7 +200,7 @@ pub(super) fn foreground_highlights(
         return highlights;
     }
     let mut highlights = combine_highlights(
-        highlights,
+        highlights.as_ref().iter().cloned(),
         ranges.iter().map(|(range, color)| {
             (
                 range.clone(),
@@ -208,17 +217,20 @@ pub(super) fn foreground_highlights(
             highlight.style.color = Some(*color);
         }
     }
-    highlights
+    highlights.into()
 }
 
 /// Layers a streamed fade-in over `highlights`: text inside each fade range
 /// loses that share of its color, and a highlight background or decoration
 /// color fades with it so an inline code chip or a link underline does not
 /// appear before its text.
-pub(super) fn fade_highlights(
-    highlights: Vec<(Range<usize>, InlineHighlight)>,
-    fades: &[(Range<usize>, f32)],
-) -> Vec<(Range<usize>, InlineHighlight)> {
+///
+/// `highlights` come back as they are when nothing fades, so shared
+/// highlights stay shared.
+pub(super) fn fade_highlights<H>(highlights: H, fades: &[(Range<usize>, f32)]) -> H
+where
+    H: AsRef<[(Range<usize>, InlineHighlight)]> + From<Vec<(Range<usize>, InlineHighlight)>>,
+{
     if fades.is_empty() {
         return highlights;
     }
@@ -231,7 +243,7 @@ pub(super) fn fade_highlights(
             }),
         )
     });
-    let mut combined = combine_highlights(highlights, fade_highlights);
+    let mut combined = combine_highlights(highlights.as_ref().iter().cloned(), fade_highlights);
     // GPUI fades only the glyph color, so explicit decoration colors fade
     // here too, or a link underline would show before its text does.
     for (_, highlight) in &mut combined {
@@ -258,7 +270,7 @@ pub(super) fn fade_highlights(
             color.fade_out(fade_out);
         }
     }
-    combined
+    combined.into()
 }
 
 /// Builds the [`TextRun`]s for `text_len` bytes of inline text: each
@@ -296,6 +308,23 @@ pub(super) fn text_runs(
         runs.push(default_style.to_run(text_len - ix));
     }
     runs
+}
+
+/// `highlights` with the link at `range` recolored to `color`, keeping each
+/// part's own alpha so a streamed fade still fades the hovered link.
+fn hovered_link_highlights(
+    highlights: &[(Range<usize>, InlineHighlight)],
+    range: &Range<usize>,
+    color: Hsla,
+) -> Vec<(Range<usize>, InlineHighlight)> {
+    let mut highlights = highlights.to_vec();
+    for (part, highlight) in &mut highlights {
+        if part.start >= range.start && part.end <= range.end {
+            let alpha = highlight.style.color.map_or(1., |color| color.a);
+            highlight.style.color = Some(color.opacity(alpha));
+        }
+    }
+    highlights
 }
 
 pub(super) fn code_insets(
@@ -391,6 +420,10 @@ pub(crate) struct InlineState {
     pub(super) selection_rows: Option<Box<selection_paint::Rows>>,
     /// UI owners of retained layouts; cleanup metadata is not document state.
     pub(super) cleanup_senders: Vec<Sender<()>>,
+    /// The link under the pointer and the color it is laid out in, when the
+    /// text view gives hovered links a color of their own. Written where the
+    /// pointer is read (paint and mouse moves) and read by the next layout.
+    pub(super) hovered_link: Option<(Range<usize>, Hsla)>,
 }
 
 impl PartialEq for InlineState {
@@ -554,6 +587,16 @@ impl Drop for InlineState {
 }
 
 impl InlineState {
+    /// Records the hovered link to lay out in its hover color; `true` when
+    /// that changed, so the text has to be laid out again.
+    fn set_hovered_link(&mut self, hovered: Option<(Range<usize>, Hsla)>) -> bool {
+        if self.hovered_link == hovered {
+            return false;
+        }
+        self.hovered_link = hovered;
+        true
+    }
+
     /// Save actually rendered text for selected text to use.
     pub(crate) fn set_text(&mut self, text: SharedString) {
         self.text = text;
@@ -889,6 +932,14 @@ impl Inline {
         });
     }
 
+    /// Records the hovered link to lay out in its hover color; `true` when
+    /// that changed, so the text has to be laid out again.
+    fn set_hovered_link(state: &Mutex<InlineState>, hovered: Option<(Range<usize>, Hsla)>) -> bool {
+        state
+            .lock()
+            .is_ok_and(|mut state| state.set_hovered_link(hovered))
+    }
+
     /// Get the range of the link at given mouse position.
     fn link_range_for_position(
         layout: &TextLayout,
@@ -1125,7 +1176,19 @@ impl Element for Inline {
             .text_style
             .clone()
             .unwrap_or_else(|| window.text_style());
-        let runs = text_runs(self.text.len(), &text_style, &self.highlights);
+        let hovered_link = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| state.hovered_link.clone());
+        let runs = match hovered_link {
+            Some((range, color)) => text_runs(
+                self.text.len(),
+                &text_style,
+                &hovered_link_highlights(&self.highlights, &range, color),
+            ),
+            None => text_runs(self.text.len(), &text_style, &self.highlights),
+        };
 
         // Reuse the previous frame's shaped text when it was shaped from the
         // same text, runs and style; `StyledText` consumes its runs on every
@@ -1249,6 +1312,23 @@ impl Element for Inline {
             .flatten();
         if hovered_link.is_some() {
             window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
+        }
+
+        // The hovered link's color is laid out, so a change shows next frame.
+        // Mouse moves record it as they happen; this catches the link under a
+        // pointer that did not move, such as after a scroll.
+        let link_hover = if self.links.is_empty() {
+            None
+        } else {
+            GlobalState::global(cx).text_view_state().and_then(|view| {
+                let style = &view.read(cx).text_view_style;
+                (style.link_hover() != style.link()).then(|| style.link_hover())
+            })
+        };
+        // `state` is already locked for this paint; locking `self.state`
+        // again here would deadlock.
+        if state.set_hovered_link(hovered_link.clone().zip(link_hover)) {
+            cx.notify(current_view);
         }
 
         if self.link_tooltip
@@ -1432,13 +1512,15 @@ impl Element for Inline {
                 let text_layout = text_layout.clone();
                 let links = self.links.clone();
                 let link_tooltip = self.link_tooltip;
+                let state = self.state.clone();
                 let mut hovered_link = hovered_link;
                 move |event: &MouseMoveEvent, phase, window, cx| {
                     if !phase.bubble() {
                         return;
                     }
                     if !hitbox.is_hovered(window) {
-                        if link_tooltip && hovered_link.take().is_some() {
+                        let unstyled = Self::set_hovered_link(&state, None);
+                        if (link_tooltip && hovered_link.take().is_some()) || unstyled {
                             cx.notify(current_view);
                         }
                         return;
@@ -1446,7 +1528,8 @@ impl Element for Inline {
 
                     let updated =
                         Self::link_range_for_position(&text_layout, &links, event.position);
-                    if hovered_link != updated || (link_tooltip && updated.is_some()) {
+                    let restyled = Self::set_hovered_link(&state, updated.clone().zip(link_hover));
+                    if hovered_link != updated || (link_tooltip && updated.is_some()) || restyled {
                         hovered_link = updated;
                         cx.notify(current_view);
                     }

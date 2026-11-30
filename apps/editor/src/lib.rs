@@ -323,6 +323,9 @@ impl Render for Json5EditorApp {
                             .save_overlay
                             .update(cx, |save, cx| save.dismiss(window, cx))
                         || this
+                            .convert_action
+                            .update(cx, |action, cx| action.dismiss_error(cx))
+                        || this
                             .search_panel
                             .update(cx, |search, cx| search.dismiss(window, cx))
                     {
@@ -779,6 +782,7 @@ impl Render for Json5EditorApp {
                                     .rounded_none(),
                             ),
                     )
+                    .children(convert_action::ConvertAction::toast(&self.convert_action, cx))
                     .child(self.save_overlay.clone())
                     .child(self.info_dialogs.clone()),
             )
@@ -1057,13 +1061,14 @@ pub fn open_prepared_json5_file(
                 return;
             };
             let _ = cx.update_window(window, |_, window, cx| {
-                let Some((editor, syntax, filename, save_overlay)) =
+                let Some((editor, syntax, filename, save_overlay, convert_action)) =
                     cx.try_global::<Json5EditorGlobal>().map(|global| {
                         (
                             global.editor.clone(),
                             global.syntax.clone(),
                             global.filename.clone(),
                             global.save_overlay.clone(),
+                            global.convert_action.clone(),
                         )
                     })
                 else {
@@ -1112,6 +1117,9 @@ pub fn open_prepared_json5_file(
                 });
                 if installed {
                     streaming::finish();
+                    convert_action.update(cx, |action, cx| {
+                        action.dismiss_error(cx);
+                    });
                     save_overlay.update(cx, |save, cx| {
                         save.dismiss(window, cx);
                     });

@@ -191,7 +191,18 @@ impl Theme {
         let fonts_changed =
             (&theme.font_family, &theme.mono_font_family) != (&fonts_before.0, &fonts_before.1);
         if mode_changed || reload_mode || fonts_changed {
-            system_font::resolve_default_font(cx);
+            // Probed once the current update is done, so an app that names its
+            // own UI font right after `init` is never probed: GPUI logs a
+            // warning resolving `.SystemUIFont` where its platform font is not
+            // installed (#4125).
+            cx.defer(|cx| {
+                let before = Theme::global(cx).font_family.clone();
+                system_font::resolve_default_font(cx);
+                if Theme::global(cx).font_family != before {
+                    Self::sync_base(cx);
+                    cx.refresh_windows();
+                }
+            });
             mono_font::resolve_default_mono_font(cx);
         }
         Self::sync_base(cx);

@@ -4,6 +4,7 @@ use crate::input::{
 };
 use gpui::Corners;
 use gpui::Half;
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Edges, Element, ElementId, ElementInputHandler, Entity,
     GlobalElementId,
@@ -20,12 +21,16 @@ use smallvec::SmallVec;
 use std::{collections::BTreeSet, ops::Range, rc::Rc};
 
 use crate::{
-    Scrollbar, ScrollbarPlacement,
-    input::{RopeExt as _, blink_cursor::CURSOR_WIDTH, display_map::LineLayout},
+    Scrollbar, ScrollbarPlacement, Side,
+    input::{
+        RopeExt as _,
+        blink_cursor::CURSOR_WIDTH,
+        display_map::{FontSpan, LineLayout},
+    },
 };
 
 use super::{
-    InputBaseState, PrepaintCaretGeometry, RangeDecorationStyle, TextDecoration,
+    GutterColumn, InputBaseState, PrepaintCaretGeometry, RangeDecorationStyle, TextDecoration,
     layout::{LastLayout, WhitespaceIndicators},
     mode::LayoutMode,
     tab_stops::{expand_tabs, expanded_width, tab_stop_width},
@@ -57,6 +62,10 @@ pub(super) const LINE_NUMBER_RIGHT_MARGIN: Pixels = px(6.);
 const FOLD_ICON_WIDTH: Pixels = px(14.);
 const FOLD_ICON_HITBOX_WIDTH: Pixels = px(18.);
 const CODE_LEFT_PADDING: Pixels = px(2.);
+/// The side of a line decoration's gutter icon, as a fraction of the line height.
+const GUTTER_ICON_SIZE: f32 = 0.6;
+/// Space between a gutter icon and the line numbers, as a fraction of the line height.
+const GUTTER_ICON_GAP: f32 = 0.2;
 /// Space between the gutter decoration strip and the line numbers.
 const GUTTER_DECORATION_GAP: Pixels = px(4.);
 /// Height of the pill an empty gutter decoration paints on a line boundary.
@@ -104,6 +113,7 @@ fn paint_line_number(
     line: &ShapedLine,
     origin: Point<Pixels>,
     column_width: Pixels,
+    align_right: bool,
     line_height: Pixels,
     window: &mut Window,
     cx: &mut App,
@@ -114,7 +124,11 @@ fn paint_line_number(
     }
     let tracking = (line.width() - column_width) / (line.text.len() - 1) as f32;
     let mut cursor = line.cursor();
-    let shifted_x = origin.x + line.width() - column_width;
+    let shifted_x = if align_right {
+        origin.x + line.width() - column_width
+    } else {
+        origin.x
+    };
     for index in 0..line.text.len() {
         let x = cursor.x_offset() - tracking * index as f32;
         let digit = cursor.take_until(index + 1);
@@ -226,6 +240,71 @@ fn compose_decoration_collections<'a>(
     (!styles.is_empty()).then_some(styles)
 }
 
+impl<M: InputModeKind> InputBaseState<M> {
+    /// Forward decorated ranges that change font weight or style to the wrapper under the same
+    /// font, so that a bold run wraps where it is drawn instead of running past the edge.
+    /// Worked out again only when the text or the decorations changed.
+    pub(super) fn sync_font_spans(&mut self, cx: &mut gpui::Context<Self>) {
+        let key = (
+            self.document_revision,
+            self.extras.decorations_revision(),
+            self.masked,
+        );
+        if self.font_spans_key == Some(key) {
+            return;
+        }
+        self.font_spans_key = Some(key);
+        let changes_font =
+            |d: &&TextDecoration| d.style.font_weight.is_some() || d.style.font_style.is_some();
+        // A masked input draws no decorations.
+        let layers: Vec<Vec<TextDecoration>> = if self.masked {
+            Vec::new()
+        } else {
+            self.extras
+                .decoration_layers()
+                .into_iter()
+                .map(|layer| layer.iter().filter(changes_font).cloned().collect())
+                .collect()
+        };
+        let mut spans: Vec<FontSpan> = Vec::new();
+        if layers.iter().any(|layer| !layer.is_empty()) {
+            let styles = compose_decoration_collections(
+                Vec::new(),
+                layers.iter().map(Vec::as_slice),
+                0..self.text.len(),
+            );
+            for (range, style) in styles.unwrap_or_default() {
+                let (weight, font_style) = (style.font_weight, style.font_style);
+                if weight.is_none() && font_style.is_none() {
+                    continue;
+                }
+                match spans.last_mut() {
+                    Some(last)
+                        if last.range.end == range.start
+                            && last.weight == weight
+                            && last.style == font_style =>
+                    {
+                        last.range.end = range.end;
+                    }
+                    _ => spans.push(FontSpan {
+                        range,
+                        weight,
+                        style: font_style,
+                    }),
+                }
+            }
+        }
+        let rows = self.display_map.wrap_row_count();
+        self.display_map.set_font_spans(spans.into(), cx);
+        // This frame's height was set from the rows before; an auto-growing field takes the
+        // new count on the next.
+        if self.mode.is_auto_grow() && self.display_map.wrap_row_count() != rows {
+            self.mode.update_auto_grow(&self.display_map);
+            cx.notify();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct EditorScrollbarLayout {
     bounds: Bounds<Pixels>,
@@ -260,6 +339,7 @@ pub(super) struct EditorScrollbarSnapshot {
     padding_top: Pixels,
     wrap_width: Option<Pixels>,
     placement: ScrollbarPlacement,
+    horizontal_bounds: Option<Bounds<Pixels>>,
 }
 
 impl EditorScrollbarSnapshot {
@@ -272,14 +352,37 @@ impl EditorScrollbarSnapshot {
         scroll_y_f64: f64,
         state: &InputBaseState<M>,
     ) -> Self {
+        let mut layout = EditorScrollbarLayout::new(
+            input_bounds,
+            last_layout.text_origin_x,
+            scroll_size,
+            state.editor_paddings,
+            state.scrollbar_placement,
+        );
+        if state.gutter_side.is_left()
+            && !state.scrollbar_placement.is_left()
+            && last_layout.line_number_width > px(0.)
+        {
+            layout.set_gutter_gap(last_layout.gutter_gap);
+        }
+        let horizontal_bounds = (state.gutter_side.is_right()
+            && state.scrollbar_placement.is_left()
+            && last_layout.line_number_width > px(0.))
+        .then(|| {
+            let inset = (state.editor_paddings.right * 2. + last_layout.line_number_width
+                - last_layout.gutter_gap)
+                .max(px(0.));
+            Bounds::new(
+                layout.bounds.origin,
+                size(
+                    (layout.bounds.size.width - inset).max(px(0.)),
+                    layout.bounds.size.height,
+                ),
+            )
+        });
         Self {
-            layout: EditorScrollbarLayout::new(
-                input_bounds,
-                last_layout.line_number_width,
-                scroll_size,
-                state.editor_paddings,
-                state.scrollbar_placement,
-            ),
+            layout,
+            horizontal_bounds,
             cursor_scroll_offset,
             scroll_height_f64,
             scroll_y_f64,
@@ -289,10 +392,6 @@ impl EditorScrollbarSnapshot {
             wrap_width: last_layout.wrap_width,
             placement: state.scrollbar_placement,
         }
-    }
-    fn with_gutter_gap(mut self, gap: Pixels) -> Self {
-        self.layout.set_gutter_gap(gap);
-        self
     }
 }
 
@@ -311,17 +410,17 @@ impl EditorScrollbarLayout {
 
     fn new(
         input_bounds: Bounds<Pixels>,
-        line_number_width: Pixels,
+        text_origin_x: Pixels,
         scroll_size: Size<Pixels>,
         paddings: Edges<Pixels>,
         placement: ScrollbarPlacement,
     ) -> Self {
         let left = if placement.is_left() {
             -paddings.left
-        } else if line_number_width == px(0.) {
+        } else if text_origin_x == px(0.) {
             px(0.)
         } else {
-            paddings.left + line_number_width - LINE_NUMBER_RIGHT_MARGIN
+            paddings.left + text_origin_x - LINE_NUMBER_RIGHT_MARGIN
         };
 
         let bounds = Bounds::new(
@@ -461,6 +560,9 @@ impl<M: InputModeKind> Element for EditorScrollbar<M> {
             }
             .placement(snapshot.placement)
             .viewport_bounds(snapshot.layout.bounds)
+            .when_some(snapshot.horizontal_bounds, |this, bounds| {
+                this.horizontal_viewport_bounds(bounds)
+            })
             .scroll_viewport_size(snapshot.layout.scroll_viewport_size)
             .scroll_size(snapshot.layout.scroll_size)
             .into_any_element()
@@ -520,27 +622,62 @@ pub(super) fn clamp_vertical_scroll_offset_f64(
     scroll_top.clamp((input_height - scroll_height).min(0.0), 0.0)
 }
 
+/// Where the spacer rows that have a background are painted: their top
+/// relative to the content origin, their height and their color. Rows from
+/// `ghost_end` on are below the ghost lines and move down by their height.
+fn place_spacer_backgrounds(
+    layout: &LastLayout,
+    rows: Vec<(Range<usize>, Hsla)>,
+    ghost_end: Option<usize>,
+) -> Vec<(Pixels, Pixels, Hsla)> {
+    let ghost_height = layout.ghost_lines.map_or(px(0.), |(_, height)| height);
+    rows.into_iter()
+        .map(|(rows, color)| {
+            let mut top = layout.display_row_y(rows.start);
+            if ghost_end.is_some_and(|end| rows.start >= end) {
+                top += ghost_height;
+            }
+            (top, layout.line_height * rows.len(), color)
+        })
+        .collect()
+}
+
 fn editor_gutter_bounds(
     input_bounds: Bounds<Pixels>,
     line_number_width: Pixels,
     ghost_lines_height: Pixels,
     paddings: Edges<Pixels>,
+    side: Side,
 ) -> Bounds<Pixels> {
+    let (x, outer_padding) = if side.is_left() {
+        (input_bounds.origin.x - paddings.left, paddings.left)
+    } else {
+        (input_bounds.right() - line_number_width, paddings.right)
+    };
     Bounds {
-        origin: point(
-            input_bounds.origin.x - paddings.left,
-            input_bounds.origin.y - paddings.top,
-        ),
+        origin: point(x, input_bounds.origin.y - paddings.top),
         size: size(
-            line_number_width + paddings.left,
+            line_number_width + outer_padding,
             input_bounds.size.height + ghost_lines_height + paddings.top + paddings.bottom,
         ),
     }
 }
 
-fn editor_text_bounds(bounds: Bounds<Pixels>, gutter_bounds: Bounds<Pixels>) -> Bounds<Pixels> {
-    let left = gutter_bounds.right().max(bounds.left()).min(bounds.right());
-    Bounds::from_corners(point(left, bounds.top()), bounds.bottom_right())
+/// Return the part of `bounds` on the text's side of the gutter.
+fn editor_text_bounds(
+    bounds: Bounds<Pixels>,
+    gutter_bounds: Bounds<Pixels>,
+    side: Side,
+) -> Bounds<Pixels> {
+    let (left, right) = if side.is_left() {
+        (gutter_bounds.right().max(bounds.left()), bounds.right())
+    } else {
+        (bounds.left(), gutter_bounds.left().min(bounds.right()))
+    };
+    Bounds::from_corners(
+        point(left.min(right), bounds.top()),
+        point(right, bounds.bottom()),
+    )
 }
 
 /// Where a gutter or overview ruler decoration sits, in display rows.
@@ -599,11 +736,9 @@ fn visible_buffer_span(
     if visible_range.is_empty() {
         return 0..0;
     }
-    let last_row = display_map.buffer_line_to_display_row(visible_range.end - 1);
-    let end = if last_row + 1 < display_map.display_row_count() {
-        text.line_start_offset(display_map.display_row_to_buffer_line(last_row + 1))
-    } else {
-        text.len()
+    let end = match display_map.next_visible_buffer_line(visible_range.end - 1) {
+        Some(next_line) => text.line_start_offset(next_line),
+        None => text.len(),
     };
     text.line_start_offset(visible_range.start)..end
 }
@@ -755,6 +890,116 @@ fn layout_overview_ruler<M: InputModeKind>(
         .collect()
 }
 
+/// Return the x and the width of a gutter column, relative to the input bounds.
+///
+/// From the text outward, a gutter holds a margin, then its columns in the
+/// order of `gutter_order`. A gutter on the right is the mirror of one on the
+/// left.
+pub(super) fn gutter_column(
+    last_layout: &LastLayout,
+    folding: bool,
+    column: GutterColumn,
+) -> (Pixels, Pixels) {
+    let width = |column| match column {
+        GutterColumn::FoldIcons => fold_column_width(folding),
+        GutterColumn::LineNumbers => line_number_column_width(last_layout, folding),
+        GutterColumn::Icons => last_layout.gutter_icon_width,
+        GutterColumn::Decorations => last_layout.gutter_decorations_width,
+    };
+    let inset = last_layout
+        .gutter_order
+        .iter()
+        .take_while(|&&other| other != column)
+        .fold(last_layout.gutter_gap, |inset, &other| inset + width(other));
+    (
+        gutter_column_x(last_layout, inset, width(column)),
+        width(column),
+    )
+}
+
+fn fold_column_width(folding: bool) -> Pixels {
+    if folding {
+        FOLD_ICON_HITBOX_WIDTH
+    } else {
+        px(0.)
+    }
+}
+
+fn line_number_column_width(last_layout: &LastLayout, folding: bool) -> Pixels {
+    last_layout.line_number_width
+        - last_layout.gutter_icon_width
+        - last_layout.gutter_decorations_width
+        - last_layout.gutter_gap
+        - fold_column_width(folding)
+}
+
+/// Return the x of a gutter column `inset` from the text, relative to the input bounds.
+fn gutter_column_x(last_layout: &LastLayout, inset: Pixels, width: Pixels) -> Pixels {
+    if last_layout.gutter_side.is_left() {
+        last_layout.gutter_origin_x + last_layout.line_number_width - inset - width
+    } else {
+        last_layout.gutter_origin_x + inset
+    }
+}
+
+/// Return the x of a line number `width` wide, aligned toward the text,
+/// relative to the input bounds.
+fn line_number_x(last_layout: &LastLayout, folding: bool, width: Pixels) -> Pixels {
+    let (numbers_x, numbers_width) = gutter_column(last_layout, folding, GutterColumn::LineNumbers);
+    if last_layout.gutter_side.is_left() {
+        numbers_x + numbers_width - width
+    } else {
+        numbers_x
+    }
+}
+
+/// Return the x of a gutter icon `size` wide, relative to the input bounds.
+///
+/// The rest of the icons' column is the gap toward the line numbers.
+fn gutter_icon_x(last_layout: &LastLayout, folding: bool, size: Pixels) -> Pixels {
+    let (column_x, column_width) = gutter_column(last_layout, folding, GutterColumn::Icons);
+    let position = |column| {
+        last_layout
+            .gutter_order
+            .iter()
+            .position(|&other| other == column)
+    };
+    let inset = if position(GutterColumn::LineNumbers) < position(GutterColumn::Icons) {
+        column_width - size
+    } else {
+        px(0.)
+    };
+    if last_layout.gutter_side.is_left() {
+        column_x + column_width - inset - size
+    } else {
+        column_x + inset
+    }
+}
+
+/// Return the x of the gutter decoration strip, `width` wide, relative to the
+/// input bounds.
+///
+/// The rest of its column is the gap toward the line numbers.
+fn gutter_decorations_x(last_layout: &LastLayout, folding: bool, width: Pixels) -> Pixels {
+    let (column_x, column_width) = gutter_column(last_layout, folding, GutterColumn::Decorations);
+    let position = |column| {
+        last_layout
+            .gutter_order
+            .iter()
+            .position(|&other| other == column)
+    };
+    let inset = if position(GutterColumn::LineNumbers) < position(GutterColumn::Decorations) {
+        column_width - width
+    } else {
+        px(0.)
+    };
+    if last_layout.gutter_side.is_left() {
+        column_x + column_width - inset - width
+    } else {
+        column_x + inset
+    }
+}
+
 use super::MASK_CHAR;
 
 /// Convert a byte offset in the original text to a byte offset in the masked display string.
@@ -896,6 +1141,15 @@ struct FoldIconLayout {
     icons: Vec<(usize, bool, gpui::AnyElement)>,
     inline_masks: Vec<(Bounds<Pixels>, Hsla)>,
     placeholders: Vec<gpui::AnyElement>,
+}
+
+/// Layout information for line decorations.
+#[derive(Default)]
+struct LineDecorationLayout {
+    /// List of (top, height, color) background bands, top relative to the content origin
+    backgrounds: Vec<(Pixels, Pixels, Hsla)>,
+    /// List of (bounds, SVG asset path, color) gutter icons
+    icons: Vec<(Bounds<Pixels>, SharedString, Hsla)>,
 }
 
 const FOLD_COUNT_SCAN_LIMIT: usize = 64 * 1024;
@@ -1308,7 +1562,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         let line_height = last_layout.line_height;
         let visible_range = &last_layout.visible_range;
         let lines = &last_layout.lines;
-        let line_number_width = last_layout.line_number_width;
 
         let active_id = state.active_selection().id;
         let mut scroll_offset = state.scroll_handle.offset();
@@ -1489,9 +1742,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                             TextAlign::Center => CURSOR_WIDTH,
                         };
                         scroll_offset.x = if scroll_offset.x + cursor_pos.x
-                            > (bounds.size.width - line_number_width - safety_margin)
+                            > (last_layout.text_width - safety_margin)
                         {
-                            bounds.size.width - line_number_width - safety_margin - cursor_pos.x
+                            last_layout.text_width - safety_margin - cursor_pos.x
                         } else if scroll_offset.x + cursor_pos.x < px(0.) {
                             -cursor_pos.x
                         } else {
@@ -1518,7 +1771,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 
             // Apply the final horizontal offset to every caret after cursor-follow and
             // deferred scrolling have been resolved, regardless of selection order.
-            let cursor_x = bounds.left() + cursor_pos.x + line_number_width;
+            let cursor_x = bounds.left() + cursor_pos.x + last_layout.text_origin_x;
             cursor_infos.push(CursorRenderInfo {
                 bounds: Bounds::new(
                     point(
@@ -1565,7 +1818,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
     ) -> Option<Path<Pixels>> {
         let corners = Self::layout_range_corners(&range, last_layout)?;
         let points = frame_outline_points(&corners);
-        let origin = bounds.origin + point(last_layout.line_number_width, px(0.));
+        let origin = bounds.origin + point(last_layout.text_origin_x, px(0.));
         let mut builder = gpui::PathBuilder::fill();
         builder.move_to(origin + *points.first()?);
         for point in points.iter().skip(1) {
@@ -1584,7 +1837,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         bounds: &Bounds<Pixels>,
         viewport: &Range<Pixels>,
     ) -> Option<Path<Pixels>> {
-        let origin = bounds.origin + point(last_layout.line_number_width, px(0.));
+        let origin = bounds.origin + point(last_layout.text_origin_x, px(0.));
         let extents = (viewport.start - origin.x)..(viewport.end - origin.x);
         let corners =
             Self::layout_range_corners_with_selection_extents(&range, last_layout, Some(extents))?;
@@ -1617,7 +1870,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             return None;
         }
 
-        let mut row_offset: isize = 0;
+        let mut y = last_layout.visible_top;
         let mut corners = Vec::new();
         for (line_ix, (&line_offset, line)) in last_layout
             .visible_line_byte_offsets
@@ -1625,6 +1878,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             .zip(last_layout.lines.iter())
             .enumerate()
         {
+            let (spacer_above, spacer_below) = last_layout.spacers(line_ix);
+            y += spacer_above;
             let mut offset = line_offset;
             let logical_line_end = line_offset + line.len();
             let next_line_start = last_layout
@@ -1633,7 +1888,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 .copied()
                 .unwrap_or(last_layout.visible_range_offset.end);
             for (row, shaped) in line.wrapped_lines.iter().enumerate() {
-                let y = last_layout.local_row_y(row_offset);
                 let end = offset + shaped.len;
                 let start_ix = range.start.max(offset);
                 let end_ix = range.end.min(end);
@@ -1671,8 +1925,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     });
                 }
                 offset = end;
-                row_offset += 1;
+                y += last_layout.line_height;
             }
+            y += spacer_below;
         }
         (!corners.is_empty()).then_some(corners)
     }
@@ -1721,7 +1976,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     else {
                         continue;
                     };
-                    let origin = bounds.origin + point(last_layout.line_number_width, px(0.));
+                    let origin = bounds.origin + point(last_layout.text_origin_x, px(0.));
                     let corners = pad_frame_corners(&corners, px(1.));
                     let points = frame_outline_points(&corners)
                         .into_iter()
@@ -1752,7 +2007,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 .style("folded.background")
                 .and_then(|style| style.color)
                 .unwrap_or_else(|| gpui::rgb(0x3C3F41).into());
-            let origin = bounds.origin + point(last_layout.line_number_width, px(0.));
+            let origin = bounds.origin + point(last_layout.text_origin_x, px(0.));
             for fold in last_layout
                 .visible_buffer_lines
                 .iter()
@@ -2006,12 +2261,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 
         let start_line = state.display_map.display_row_to_buffer_line(first_display);
 
-        // Viewport-local y of the top of the first visible buffer line.
+        // Viewport-local y of the top of the first visible buffer line, above
+        // the spacers standing above it.
         let anchor_display_row = match state
             .display_map
             .buffer_line_to_display_row_range(start_line)
         {
-            Some(range) => range.start,
+            Some(range) => {
+                let (above, _) = state.display_map.spacer_rows_beside(start_line);
+                range.start - above
+            }
             None => first_display,
         };
         let visible_top =
@@ -2059,7 +2318,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 .measure_line_numbers(line_number_len, &number_style, window);
 
         let mut line_number_width = if state.mode.line_number() {
-            number_width + gap
+            Self::gutter_icon_width(state, window.line_height()) + number_width + gap
         } else if state.is_code_editor() {
             gap
         } else {
@@ -2070,9 +2329,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             line_number_width += FOLD_ICON_HITBOX_WIDTH
         }
 
-        if let Some(width) = state.extras.gutter_decorations_width() {
-            line_number_width += width + GUTTER_DECORATION_GAP;
-        }
+        line_number_width += Self::gutter_decorations_width(state);
 
         if state.is_code_editor() {
             let font_size = style.font_size.to_pixels(window.rem_size());
@@ -2080,6 +2337,26 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         }
 
         (line_number_width, gap)
+    }
+
+    /// Return the width reserved for the gutter icons' column: an icon and its
+    /// gap, while line numbers are shown and a line decoration provider has
+    /// gutter icons.
+    fn gutter_icon_width(state: &InputBaseState<M>, line_height: Pixels) -> Pixels {
+        if state.mode.line_number() && state.extras.has_gutter_icons() {
+            line_height * (GUTTER_ICON_SIZE + GUTTER_ICON_GAP)
+        } else {
+            px(0.)
+        }
+    }
+
+    /// Return the width reserved for the gutter decoration strip's column: the
+    /// strip and its gap, while a gutter decoration collection exists.
+    fn gutter_decorations_width(state: &InputBaseState<M>) -> Pixels {
+        state
+            .extras
+            .gutter_decorations_width()
+            .map_or(px(0.), |width| width + GUTTER_DECORATION_GAP)
     }
 
     /// Layout shaped lines for whitespace indicators (space and tab).
@@ -2324,14 +2601,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         };
         let gutter_bounds = editor_gutter_bounds(
             input_bounds,
-            last_layout.line_number_width
+            (last_layout.line_number_width
                 - if state.is_code_editor() {
                     CODE_LEFT_PADDING
                 } else {
                     px(0.)
-                },
+                })
+            .max(px(0.)),
             ghost_lines_height,
             state.editor_paddings,
+            last_layout.gutter_side,
         );
         let hovered = state.gutter_hovered;
         let opacity = crate::motion::transition(
@@ -2368,7 +2647,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         origin_x: Pixels,
         bounds: &Bounds<Pixels>,
         last_layout: &LastLayout,
-        line_number_right_edge_offset: Pixels,
         viewport_right: Pixels,
         icon_opacity: f32,
         window: &mut Window,
@@ -2393,7 +2671,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 
         let line_number_hitbox = window.insert_hitbox(
             Bounds::new(
-                point(origin_x, bounds.origin.y + last_layout.visible_top),
+                point(
+                    origin_x + last_layout.gutter_origin_x,
+                    bounds.origin.y + last_layout.visible_top,
+                ),
                 size(last_layout.line_number_width, bounds.size.height),
             ),
             HitboxBehavior::Normal,
@@ -2421,7 +2702,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         let fold_infos: Vec<FoldInfo> = {
             let state = self.state.read(cx);
             let mut infos = Vec::with_capacity(last_layout.visible_buffer_lines.len());
-            let mut row_offset: isize = 0;
+            let mut offset_y = last_layout.visible_top;
 
             for (layout_index, (line, &buffer_line)) in last_layout
                 .lines
@@ -2429,9 +2710,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 .zip(last_layout.visible_buffer_lines.iter())
                 .enumerate()
             {
+                let (spacer_above, spacer_below) = last_layout.spacers(layout_index);
+                offset_y += spacer_above;
                 if state.display_map.is_fold_candidate(buffer_line) {
                     let is_folded = state.display_map.is_folded_at(buffer_line);
-                    let offset_y = last_layout.local_row_y(row_offset);
                     if custom_placeholder {
                         infos.push(FoldInfo {
                             buffer_line,
@@ -2605,13 +2887,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     }
                 }
 
-                row_offset += line.wrapped_lines.len() as isize;
+                offset_y += line.wrapped_lines.len() * last_layout.line_height + spacer_below;
             }
 
             infos
         };
 
         let line_height = last_layout.line_height;
+        let (fold_icon_x, _) = gutter_column(last_layout, true, GutterColumn::FoldIcons);
         let icon_relative_pos = point(
             (FOLD_ICON_HITBOX_WIDTH - FOLD_ICON_WIDTH).half(),
             (line_height - FOLD_ICON_WIDTH).half(),
@@ -2621,7 +2904,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         for (ix, info) in fold_infos.iter().enumerate() {
             let fold_icon_bounds = Bounds::new(
                 point(
-                    origin_x + icon_relative_pos.x + line_number_right_edge_offset,
+                    origin_x + icon_relative_pos.x + fold_icon_x,
                     bounds.origin.y + icon_relative_pos.y + info.offset_y,
                 ),
                 size(FOLD_ICON_HITBOX_WIDTH, line_height),
@@ -2707,12 +2990,17 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                                 });
                         let placeholder_position = opening_position.unwrap_or(end);
                         let placeholder_x = bounds.origin.x
-                            + last_layout.line_number_width
+                            + last_layout.text_origin_x
                             + placeholder_position.x;
                         let placeholder_y =
                             bounds.origin.y + info.offset_y + placeholder_position.y;
+                        let text_right = if last_layout.gutter_side.is_right() {
+                            viewport_right
+                        } else {
+                            bounds.right()
+                        };
                         let inline_body_width =
-                            opening_position.map(|_| (bounds.right() - placeholder_x).max(px(0.)));
+                            opening_position.map(|_| (text_right - placeholder_x).max(px(0.)));
                         if let Some(width) = inline_body_width.filter(|width| *width > px(0.)) {
                             let editor_background = self.state.read(cx).editor_style.background;
                             icon_layout.inline_masks.push((
@@ -2925,8 +3213,13 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                             suffix_text.prepaint_at(point(suffix_x, placeholder_y), window, cx);
                             icon_layout.placeholders.push(suffix_text);
 
+                            let text_right = if last_layout.gutter_side.is_right() {
+                                viewport_right
+                            } else {
+                                bounds.right()
+                            };
                             let suffix_hit_width =
-                                (bounds.right() - suffix_x).max(suffix_text_size.width);
+                                (text_right - suffix_x).max(suffix_text_size.width);
                             let mut suffix_hitbox = gpui::div()
                                 .w(suffix_hit_width)
                                 .h(line_height)
@@ -3027,27 +3320,29 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             // Each folded line on screen, the top of its first row, how many
             // rows it wraps to, and where its text ends.
             let mut folded = Vec::new();
-            let mut row_offset: isize = 0;
-            let mut ghost_offset = px(0.);
-            for (line, &buffer_line) in last_layout
+            let mut offset_y = last_layout.visible_top;
+            for (ix, (line, &buffer_line)) in last_layout
                 .lines
                 .iter()
                 .zip(last_layout.visible_buffer_lines.iter())
+                .enumerate()
             {
+                let (spacer_above, spacer_below) = last_layout.spacers(ix);
+                offset_y += spacer_above;
                 let rows = line.wrapped_lines.len();
-                let top = last_layout.local_row_y(row_offset) + ghost_offset;
                 if state.display_map.is_folded_at(buffer_line)
                     && let Some(last) = line.wrapped_lines.last()
                 {
                     let end = line.row_x(rows - 1, last_layout.content_width) + last.width;
-                    folded.push((buffer_line, top, rows, end));
+                    folded.push((buffer_line, offset_y, rows, end));
                 }
-                row_offset += rows as isize;
+                offset_y += rows * line_height;
                 if let Some((row, height)) = ghost_rows
                     && row == buffer_line
                 {
-                    ghost_offset += height;
+                    offset_y += height;
                 }
+                offset_y += spacer_below;
             }
             (
                 state.fold_background,
@@ -3056,7 +3351,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             )
         };
 
-        let origin = bounds.origin + point(last_layout.line_number_width, px(0.));
+        let origin = bounds.origin + point(last_layout.text_origin_x, px(0.));
         for (buffer_line, top, rows, end) in folded {
             if let Some(color) = background {
                 let bounds = Bounds::new(
@@ -3099,6 +3394,88 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             folded_lines.placeholders.push(placeholder);
         }
         folded_lines
+    }
+
+    /// Ask the spacer provider for the spacers of every line, when the rows have
+    /// moved since it was last asked or it was told to be asked again.
+    ///
+    /// The provider is asked outside of any update of the state, so it may read
+    /// this editor as well as others.
+    fn ask_for_spacers(&self, cx: &mut App) {
+        let (provider, lines, version) = {
+            let state = self.state.read(cx);
+            let version = state.display_map.rows_version();
+            if state.spacers_asked == Some(version) {
+                return;
+            }
+            (
+                state.extras.spacer_provider(),
+                0..state.display_map.buffer_line_count(),
+                version,
+            )
+        };
+        let spacers = provider
+            .map(|provider| provider.spacers(lines, cx))
+            .unwrap_or_default();
+        self.state.update(cx, |state, _| {
+            state.display_map.set_spacers(spacers);
+            state.spacers_asked = Some(version);
+        });
+    }
+
+    /// Layout line decoration backgrounds and gutter icons for the visible rows.
+    ///
+    /// Gutter icons are only laid out while their column has a width.
+    fn layout_line_decorations(
+        &self,
+        origin_x: Pixels,
+        bounds: &Bounds<Pixels>,
+        last_layout: &LastLayout,
+        cx: &App,
+    ) -> LineDecorationLayout {
+        let (Some(&first), Some(&last)) = (
+            last_layout.visible_buffer_lines.first(),
+            last_layout.visible_buffer_lines.last(),
+        ) else {
+            return LineDecorationLayout::default();
+        };
+        let state = self.state.read(cx);
+        let decorations = state.extras.line_decorations(first..last + 1, cx);
+        if decorations.is_empty() {
+            return LineDecorationLayout::default();
+        }
+
+        let line_height = last_layout.line_height;
+        let rows: Vec<_> = last_layout.row_extents().collect();
+        let icon_size = line_height * GUTTER_ICON_SIZE;
+        let icon_x = origin_x + gutter_icon_x(last_layout, state.mode.is_folding(), icon_size);
+
+        let mut layout = LineDecorationLayout::default();
+        for decoration in &decorations {
+            let Ok(ix) = last_layout
+                .visible_buffer_lines
+                .binary_search(&decoration.row())
+            else {
+                continue;
+            };
+            let Some(&(top, height)) = rows.get(ix) else {
+                continue;
+            };
+            if let Some(color) = decoration.background() {
+                layout.backgrounds.push((top, height, color));
+            }
+            if let Some((icon, color)) = decoration.gutter_icon()
+                && last_layout.gutter_icon_width > px(0.)
+            {
+                let origin = point(
+                    icon_x,
+                    bounds.origin.y + top + (line_height - icon_size).half(),
+                );
+                let bounds = Bounds::new(origin, size(icon_size, icon_size));
+                layout.icons.push((bounds, icon.clone(), color));
+            }
+        }
+        layout
     }
 
     /// Paint fold icons using prepaint hitboxes.
@@ -3698,9 +4075,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             .and_then(|c| c.key.as_ref())
             .map_or(bounds.size.width, |k| k.2);
         let mut placements = Vec::new();
-        let mut row_offset: isize = 0;
+        let mut y = layout.visible_top;
         for (ix, &row) in layout.visible_buffer_lines.iter().enumerate() {
-            let y = layout.local_row_y(row_offset);
+            let (spacer_above, spacer_below) = layout.spacers(ix);
+            y += spacer_above;
             let start = state.text.line_start_offset(row);
             let end = state.text.line_end_offset(row);
             let spans = state.token_spans();
@@ -3711,11 +4089,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 {
                     placements.push((
                         state.token_context(span, layout.line_height, width),
-                        bounds.origin + position + point(layout.line_number_width, y),
+                        bounds.origin + position + point(layout.text_origin_x, y),
                     ));
                 }
             }
-            row_offset += layout.lines[ix].wrapped_lines.len() as isize;
+            y += layout.lines[ix].size(layout.line_height).height + spacer_below;
         }
         let mut out = Vec::new();
         let mut token_bounds = std::collections::HashMap::new();
@@ -3921,11 +4299,20 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 ..
             } => (highlighter.borrow_mut(), diagnostics),
             _ => {
+                // The words misspelled, under every decoration the app set.
+                let style = diagnostic_highlight_style(
+                    crate::input::DiagnosticSeverity::Error,
+                    state.editor_style.diagnostics,
+                );
+                let misspelled: Vec<_> = (state.misspellings_shown(cx).into_iter())
+                    .map(|range| crate::input::TextDecoration::new(range, style))
+                    .collect();
                 return (!state.masked)
                     .then(|| {
                         compose_decoration_collections(
                             Vec::new(),
-                            state.extras.decoration_layers().into_iter(),
+                            (state.extras.decoration_layers().into_iter())
+                                .chain(std::iter::once(&misspelled[..])),
                             visible_byte_range,
                         )
                     })
@@ -4065,8 +4452,6 @@ pub(super) struct PrepaintState {
     ///
     /// Each is the shaped number and the count of soft wrapped rows it spans.
     line_numbers: Option<Vec<(ShapedLine, usize)>>,
-    gutter_gap: Pixels,
-    line_number_right_edge_offset: Pixels,
     line_number_baseline_offset: Pixels,
     /// Size of the scrollable area by entire lines.
     scroll_size: Size<Pixels>,
@@ -4093,6 +4478,11 @@ pub(super) struct PrepaintState {
     /// Fold icon layout data
     fold_icon_layout: FoldIconLayout,
     folded_lines: FoldedLines,
+    /// Line decoration layout data
+    line_decoration_layout: LineDecorationLayout,
+    /// (top, height, color) of the spacer rows that have a background, top
+    /// relative to the content origin.
+    spacer_backgrounds: Vec<(Pixels, Pixels, Hsla)>,
     // Inline completion rendering data
     /// Shaped ghost lines to paint after cursor row (completion lines 2+)
     ghost_lines: Vec<ShapedLine>,
@@ -4325,6 +4715,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             state.display_map.set_font(font, text_size, cx);
             let tab_size = state.mode.tab_size().tab_size;
             state.display_map.set_tab_size(tab_size, cx);
+            state.sync_font_spans(cx);
             state.display_map.ensure_text_prepared(&state.text, cx);
         });
 
@@ -4361,22 +4752,34 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         } else {
             px(0.)
         };
-        let line_number_right_edge_offset = line_number_width
-            - gutter_gap
-            - if state.mode.is_folding() {
-                FOLD_ICON_HITBOX_WIDTH
-            } else {
-                px(0.)
+        let code_left_padding = if state.is_code_editor() {
+            CODE_LEFT_PADDING
+        } else {
+            px(0.)
+        };
+        let effective_gutter_gap = gutter_gap + code_left_padding;
+
+        let gutter_side = state.gutter_side;
+        let (mut text_origin_x, gutter_origin_x) = if gutter_side.is_left() {
+            (line_number_width, px(0.))
+        } else {
+            (px(0.), bounds.size.width - line_number_width)
+        };
+        let mut reserved_width = line_number_width;
+        if state.scrollbar_placement.is_left() {
+            let clearance = (Scrollbar::vertical(&state.scroll_handle).full_width(cx)
+                - state.editor_paddings.left)
+                .max(RIGHT_MARGIN);
+            if text_origin_x < clearance {
+                reserved_width += clearance - text_origin_x;
+                text_origin_x = clearance;
             }
-            - if state.is_code_editor() {
-                CODE_LEFT_PADDING
-            } else {
-                px(0.)
-            };
+        }
+        let text_width = bounds.size.width - reserved_width;
 
         let mut bounds = bounds;
         let wrap_width = if multi_line && state.soft_wrap {
-            Some(bounds.size.width - line_number_width - RIGHT_MARGIN)
+            Some(text_width - RIGHT_MARGIN)
         } else {
             None
         };
@@ -4388,12 +4791,15 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
 
         let line_height = window.line_height();
         let token_elements = self.measure_tokens(
-            (bounds.size.width - line_number_width - RIGHT_MARGIN).max(px(1.)),
+            (text_width - RIGHT_MARGIN).max(px(1.)),
             line_height,
             bounds.size.height,
             window,
             cx,
         );
+        // Spacers move every row below them, so they are placed once the text
+        // is wrapped to this width and before anything is laid out by row.
+        self.ask_for_spacers(cx);
         if self.state.read(cx).center_cursor_on_next_layout {
             self.state.update(cx, |state, _| {
                 state.center_cursor_on_next_layout = false;
@@ -4435,6 +4841,24 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             bounds.size.height,
             resolved_scroll_y_f64,
         );
+        let spacer_rows = if state.display_map.spacer_row_count() > 0 {
+            visible_buffer_lines
+                .iter()
+                .map(|&line| state.display_map.spacer_rows_beside(line))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // The display rows of the spacers that have a background; placed once
+        // the layout knows where its rows are.
+        let spacer_background_rows: Vec<(Range<usize>, Hsla)> =
+            match (visible_buffer_lines.first(), visible_buffer_lines.last()) {
+                (Some(&first), Some(&last)) => state
+                    .display_map
+                    .spacer_backgrounds(first..last + 1)
+                    .collect(),
+                _ => Vec::new(),
+            };
         let visible_start_offset = state.text.line_start_offset(visible_range.start);
         let visible_end_offset = state
             .text
@@ -4482,6 +4906,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             wrap_width,
             wrapping_indent,
             line_number_width,
+            gutter_gap: effective_gutter_gap,
+            gutter_icon_width: Self::gutter_icon_width(state, line_height),
+            gutter_decorations_width: Self::gutter_decorations_width(state),
+            ghost_lines: None,
+            spacer_rows,
+            gutter_side,
+            gutter_order: state.gutter_order,
+            text_origin_x,
+            gutter_origin_x,
+            text_width,
             space_width,
             lines: Rc::new(vec![]),
             cursor_bounds: None,
@@ -4687,8 +5121,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             )
         };
         let mut scroll_size = size(
-            if longest_line_width + line_number_width + RIGHT_MARGIN > bounds.size.width {
-                longest_line_width + line_number_width + RIGHT_MARGIN
+            if longest_line_width + reserved_width + RIGHT_MARGIN > bounds.size.width {
+                longest_line_width + reserved_width + RIGHT_MARGIN
             } else {
                 longest_line_width
             },
@@ -4698,7 +5132,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         // TODO: should be add some gap to right, to convenient to focus on boundary position
         if last_layout.text_align == TextAlign::Right || last_layout.text_align == TextAlign::Center
         {
-            scroll_size.width = longest_line_width + line_number_width;
+            scroll_size.width = longest_line_width + reserved_width;
         }
 
         // `position_for_index` for example
@@ -4749,6 +5183,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 cx,
             );
         cursor_scroll_offset.y = px(final_scroll_y_f64 as f32);
+        last_layout.ghost_lines = current_row
+            .filter(|_| ghost_line_count > 0)
+            .map(|row| (row, ghost_lines_height));
         let active_row = {
             let state = self.state.read(cx);
             current_row.filter(|_| {
@@ -4756,6 +5193,18 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     || state.has_selection_focus(window, cx)
             })
         };
+        // Ghost lines follow the cursor row's text, so they push down the
+        // spacers below it as well as every row after it.
+        let ghost_end = last_layout.ghost_lines.and_then(|(row, _)| {
+            let rows = self
+                .state
+                .read(cx)
+                .display_map
+                .buffer_line_to_display_row_range(row)?;
+            Some(rows.end)
+        });
+        let spacer_backgrounds =
+            place_spacer_backgrounds(&last_layout, spacer_background_rows, ghost_end);
         // Completion/code-action menus position at the active caret.
         last_layout.cursor_bounds = cursor_infos
             .iter()
@@ -4784,8 +5233,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             state.prepaint_caret_geometry = caret_geometry;
         });
 
-        let selection_viewport = (input_bounds.left() + last_layout.line_number_width)
-            ..(input_bounds.right() + self.state.read(cx).editor_paddings.right);
+        let selection_viewport = {
+            let left = input_bounds.left() + last_layout.text_origin_x;
+            let right =
+                if last_layout.gutter_side.is_right() && last_layout.line_number_width > px(0.) {
+                    input_bounds.left() + last_layout.gutter_origin_x
+                } else {
+                    input_bounds.right() + self.state.read(cx).editor_paddings.right
+                };
+            left..right
+        };
         let search_match_paths = self.layout_search_matches(&last_layout, &mut bounds, cx);
         let selection_paths =
             self.layout_selections(&last_layout, &mut bounds, &selection_viewport, window, cx);
@@ -4844,8 +5301,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
 
         let indent_guides_path =
             self.layout_indent_guides(state, &bounds, &last_layout, &text_style, window);
-        state.editor_scrollbar_snapshot.set(Some(
-            EditorScrollbarSnapshot::new(
+        state
+            .editor_scrollbar_snapshot
+            .set(Some(EditorScrollbarSnapshot::new(
                 input_bounds,
                 &last_layout,
                 scroll_size,
@@ -4853,20 +5311,15 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 cursor_scroll_offset,
                 final_scroll_y_f64,
                 state,
-            )
-            .with_gutter_gap(gutter_gap),
-        ));
+            )));
+        let gutter_visual_width = (last_layout.line_number_width - code_left_padding).max(px(0.));
         let gutter_hitbox = (line_numbers.is_some() || state.mode.is_folding()).then(|| {
             let bounds = editor_gutter_bounds(
                 input_bounds,
-                last_layout.line_number_width
-                    - if state.is_code_editor() {
-                        CODE_LEFT_PADDING
-                    } else {
-                        px(0.)
-                    },
+                gutter_visual_width,
                 ghost_lines_height,
                 state.editor_paddings,
+                last_layout.gutter_side,
             );
             window.insert_hitbox(bounds, HitboxBehavior::Normal)
         });
@@ -4876,7 +5329,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             original_x,
             &bounds,
             &last_layout,
-            line_number_right_edge_offset,
             selection_viewport.end,
             icon_opacity,
             window,
@@ -4897,14 +5349,24 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 .unwrap_or_default();
             (rows.end.saturating_sub(1), ghost_lines_height)
         });
+        let gutter_decorations_x = {
+            let state = self.state.read(cx);
+            gutter_decorations_x(
+                &last_layout,
+                state.mode.is_folding(),
+                state.extras.gutter_decorations_width().unwrap_or_default(),
+            )
+        };
         let gutter_decorations = self.layout_gutter_decorations(
-            original_x,
+            original_x + gutter_decorations_x,
             &bounds,
             &input_bounds,
             &last_layout,
             ghost_rows,
             cx,
         );
+        let line_decoration_layout =
+            self.layout_line_decorations(original_x, &bounds, &last_layout, cx);
         let hitbox = window.insert_hitbox(input_bounds, HitboxBehavior::Normal);
         self.request_reveal(
             input_bounds,
@@ -4966,6 +5428,15 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     });
                     caret_moved || layout.line_height != last_layout.line_height
                 });
+            state.last_gutter_bounds = (gutter_visual_width > px(0.)).then(|| {
+                editor_gutter_bounds(
+                    input_bounds,
+                    gutter_visual_width,
+                    ghost_lines_height,
+                    state.editor_paddings,
+                    last_layout.gutter_side,
+                )
+            });
             state.last_layout = Some(last_layout.clone());
             state.last_bounds = Some(bounds);
             state.last_cursor = Some(state.cursor());
@@ -4991,8 +5462,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             last_layout,
             scroll_size,
             line_numbers,
-            gutter_gap,
-            line_number_right_edge_offset,
             line_number_baseline_offset,
             cursor_infos,
             cursor_scroll_offset,
@@ -5010,6 +5479,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             gutter_hover,
             fold_icon_layout,
             folded_lines,
+            line_decoration_layout,
+            spacer_backgrounds,
             ghost_first_line,
             ghost_lines,
             ghost_lines_height,
@@ -5071,6 +5542,28 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         } else {
             editor_style.background
         };
+        let line_backgrounds = prepaint
+            .line_decoration_layout
+            .backgrounds
+            .iter()
+            .chain(&prepaint.spacer_backgrounds)
+            .map(|&(top, height, color)| {
+                (
+                    origin.y + top,
+                    height,
+                    if disabled { color.opacity(0.5) } else { color },
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let row_bg_width =
+            (input_bounds.right() + editor_paddings.right - input_bounds.origin.x).max(px(0.));
+        for &(y, height, color) in &line_backgrounds {
+            window.paint_quad(fill(
+                Bounds::new(point(input_bounds.origin.x, y), size(row_bg_width, height)),
+                color,
+            ));
+        }
 
         for background in std::mem::take(&mut prepaint.folded_lines.backgrounds) {
             window.paint_quad(background);
@@ -5078,35 +5571,24 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
 
         // Paint active line
         if let Some(line_numbers) = prepaint.line_numbers.as_ref() {
-            let mut row_offset: isize = 0;
-
-            // Each item is the normal lines.
-            for ((_, rows), &buffer_line) in line_numbers
+            // Each item is the normal lines, painted where its row is laid out.
+            for (((_, rows), &buffer_line), (top, _)) in line_numbers
                 .iter()
                 .zip(prepaint.last_layout.visible_buffer_lines.iter())
+                .zip(prepaint.last_layout.row_extents())
             {
                 let is_active = prepaint.active_row == Some(buffer_line);
-                let p = point(
-                    input_bounds.origin.x,
-                    origin.y + prepaint.last_layout.local_row_y(row_offset),
-                );
+                let p = point(input_bounds.origin.x, origin.y + top);
                 let height = line_height * *rows as f32;
                 // Paint the current line background
                 if is_active {
                     if let Some(bg_color) = active_line_color {
                         window.paint_quad(fill(
-                            Bounds::new(
-                                p,
-                                size(
-                                    (input_bounds.right() + editor_paddings.right - p.x).max(px(0.)),
-                                    height,
-                                ),
-                            ),
+                            Bounds::new(p, size(row_bg_width, height)),
                             bg_color,
                         ));
                     }
                 }
-                row_offset += *rows as isize;
             }
         }
 
@@ -5121,19 +5603,26 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             px(0.)
         };
 
+        let code_left_padding = if self.state.read(cx).is_code_editor() {
+            CODE_LEFT_PADDING
+        } else {
+            px(0.)
+        };
+        let gutter_visual_width =
+            (prepaint.last_layout.line_number_width - code_left_padding).max(px(0.));
         let gutter_bounds = editor_gutter_bounds(
             input_bounds,
-            prepaint.last_layout.line_number_width
-                - if self.state.read(cx).is_code_editor() {
-                    CODE_LEFT_PADDING
-                } else {
-                    px(0.)
-                },
+            gutter_visual_width,
             prepaint.ghost_lines_height,
             editor_paddings,
+            prepaint.last_layout.gutter_side,
         );
         let text_mask = (prepaint.last_layout.line_number_width > px(0.)).then(|| ContentMask {
-            bounds: editor_text_bounds(window.content_mask().bounds, gutter_bounds),
+            bounds: editor_text_bounds(
+                window.content_mask().bounds,
+                gutter_bounds,
+                prepaint.last_layout.gutter_side,
+            ),
         });
 
         let cursor_row_y = window.with_content_mask(text_mask, |window| {
@@ -5142,17 +5631,18 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             // gpui's `paint` only draws glyphs, underlines, and strikethroughs, so decoration
             // backgrounds need their own pass. It runs ahead of the indent guides, selections,
             // and text so a highlighted range sits under them instead of covering them.
-            let mut row_offset: isize = 0;
-            let mut ghost_offset = px(0.);
-            for (line, &buffer_line) in prepaint
+            //
+            // Every row is painted where it is laid out: past the ghost lines
+            // and the spacers above it.
+            for (line, (top, _)) in prepaint
                 .last_layout
                 .lines
                 .iter()
-                .zip(prepaint.last_layout.visible_buffer_lines.iter())
+                .zip(prepaint.last_layout.row_extents())
             {
                 let p = point(
-                    origin.x + prepaint.last_layout.line_number_width + scroll_offset,
-                    origin.y + prepaint.last_layout.local_row_y(row_offset) + ghost_offset,
+                    origin.x + prepaint.last_layout.text_origin_x + scroll_offset,
+                    origin.y + top,
                 );
 
                 line.paint_background(
@@ -5162,13 +5652,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     window,
                     cx,
                 );
-
-                row_offset += line.wrapped_lines.len() as isize;
-
-                // Ghost lines shift every later line down.
-                if Some(buffer_line) == prepaint.current_row {
-                    ghost_offset += prepaint.ghost_lines_height;
-                }
             }
 
             // Paint indent guides
@@ -5225,24 +5708,23 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             }
 
             // Paint text with inline completion ghost line support
-            let mut row_offset: isize = 0;
-            let mut ghost_offset = px(0.);
             let ghost_lines = &prepaint.ghost_lines;
             let has_ghost_lines = !ghost_lines.is_empty();
 
             // Track the y-position of the cursor row for positioning the first line suffix
             let mut cursor_row_y = None;
 
-            for (line, &buffer_line) in prepaint
+            for ((line, &buffer_line), (top, height)) in prepaint
                 .last_layout
                 .lines
                 .iter()
                 .zip(prepaint.last_layout.visible_buffer_lines.iter())
+                .zip(prepaint.last_layout.row_extents())
             {
                 let row = buffer_line;
-                let line_y = origin.y + prepaint.last_layout.local_row_y(row_offset) + ghost_offset;
+                let line_y = origin.y + top;
                 let p = point(
-                    origin.x + prepaint.last_layout.line_number_width + (scroll_offset),
+                    origin.x + prepaint.last_layout.text_origin_x + (scroll_offset),
                     line_y,
                 );
 
@@ -5254,7 +5736,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     window,
                     cx,
                 );
-                row_offset += line.wrapped_lines.len() as isize;
 
                 if Some(row) == prepaint.current_row {
                     cursor_row_y = Some(line_y);
@@ -5262,21 +5743,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
 
                 // After the cursor row, paint ghost lines (which shifts subsequent content down)
                 if has_ghost_lines && Some(row) == prepaint.current_row {
-                    let ghost_x = origin.x + prepaint.last_layout.line_number_width;
-                    let ghost_base_y =
-                        origin.y + prepaint.last_layout.local_row_y(row_offset) + ghost_offset;
+                    let ghost_x = origin.x + prepaint.last_layout.text_origin_x;
+                    let mut ghost_y = line_y + height;
 
-                    for (ghost_ix, ghost_line) in ghost_lines.iter().enumerate() {
-                        let ghost_p =
-                            point(ghost_x, ghost_base_y + line_height * (ghost_ix as f32));
+                    for ghost_line in ghost_lines {
+                        let ghost_p = point(ghost_x, ghost_y);
 
                         // Paint semi-transparent background for ghost line
                         let ghost_bounds = Bounds::new(
                             ghost_p,
-                            size(
-                                bounds.size.width - prepaint.last_layout.line_number_width,
-                                line_height,
-                            ),
+                            size(prepaint.last_layout.text_width, line_height),
                         );
                         window.paint_quad(fill(ghost_bounds, editor_background));
 
@@ -5289,8 +5765,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                             window,
                             cx,
                         );
+                        ghost_y += line_height;
                     }
-                    ghost_offset += line_height * (ghost_lines.len() as f32);
                 }
             }
 
@@ -5316,9 +5792,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
 
         // Paint line numbers
         if let Some(line_numbers) = prepaint.line_numbers.as_ref() {
-            let mut row_offset: isize = 0;
-            let mut ghost_offset = px(0.);
-
             // The gutter is a fixed overlay above horizontally scrolling text.
             // Always give it an opaque editor background when the theme does not
             // provide a dedicated gutter color, and cover the complete gutter so
@@ -5327,34 +5800,34 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 .editor_gutter_background
                 .unwrap_or(editor_background);
             window.paint_quad(fill(gutter_bounds, gutter_bg));
+            for &(y, height, color) in &line_backgrounds {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(gutter_bounds.origin.x, y),
+                        size(gutter_bounds.size.width, height),
+                    ),
+                    color,
+                ));
+            }
 
+            let state = self.state.read(cx);
+            let folding = state.mode.is_folding();
             let gutter_left_padding =
                 window.text_style().font_size.to_pixels(window.rem_size())
-                    * self.state.read(cx).gutter_left_padding_em;
-            let state = self.state.read(cx);
-            let number_column_width = (prepaint.last_layout.line_number_width
-                - gutter_left_padding
-                - prepaint.gutter_gap
-                - if state.mode.is_folding() {
-                    FOLD_ICON_HITBOX_WIDTH
-                } else {
-                    px(0.)
-                }
-                - if state.is_code_editor() {
-                    CODE_LEFT_PADDING
-                } else {
-                    px(0.)
-                })
-            .max(px(1.));
+                    * state.gutter_left_padding_em;
+            let number_column_width =
+                (line_number_column_width(&prepaint.last_layout, folding) - gutter_left_padding)
+                    .max(px(1.));
+            let align_right = prepaint.last_layout.gutter_side.is_left();
 
-            for ((line_no, rows), &buffer_line) in line_numbers
+            // Each item is the normal lines, numbered where its row is laid
+            // out, so a spacer row has no number.
+            for (((line_no, rows), &buffer_line), (top, _)) in line_numbers
                 .iter()
                 .zip(prepaint.last_layout.visible_buffer_lines.iter())
+                .zip(prepaint.last_layout.row_extents())
             {
-                let p = point(
-                    input_bounds.origin.x,
-                    origin.y + prepaint.last_layout.local_row_y(row_offset) + ghost_offset,
-                );
+                let y = origin.y + top;
                 let is_active = prepaint.active_row == Some(buffer_line);
 
                 let height = line_height * *rows as f32;
@@ -5362,7 +5835,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     if let Some(bg_color) = active_line_color {
                         window.paint_quad(fill(
                             Bounds::new(
-                                point(gutter_bounds.origin.x, p.y),
+                                point(gutter_bounds.origin.x, y),
                                 size(gutter_bounds.size.width, height),
                             ),
                             bg_color,
@@ -5370,31 +5843,30 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     }
                 }
 
+                let x = line_number_x(&prepaint.last_layout, folding, line_no.width);
                 let number_origin = point(
-                    p.x + prepaint.line_number_right_edge_offset - line_no.width,
-                    p.y + prepaint.line_number_baseline_offset,
+                    input_bounds.origin.x + x,
+                    y + prepaint.line_number_baseline_offset,
                 );
                 paint_line_number(
                     line_no,
                     number_origin,
                     number_column_width,
+                    align_right,
                     line_height,
                     window,
                     cx,
                 );
-                row_offset += *rows as isize;
-
-                if !prepaint.ghost_lines.is_empty() && prepaint.current_row == Some(buffer_line) {
-                    ghost_offset += prepaint.ghost_lines_height;
-                }
             }
 
+            let separator_x = if prepaint.last_layout.gutter_side.is_left() {
+                gutter_bounds.right() - px(1.)
+            } else {
+                gutter_bounds.origin.x
+            };
             window.paint_quad(fill(
                 Bounds::new(
-                    point(
-                        gutter_bounds.origin.x + gutter_bounds.size.width - px(1.),
-                        gutter_bounds.origin.y,
-                    ),
+                    point(separator_x, gutter_bounds.origin.y),
                     size(px(1.), gutter_bounds.size.height),
                 ),
                 editor_style
@@ -5422,6 +5894,17 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             window,
             cx,
         );
+
+        for (bounds, icon, color) in std::mem::take(&mut prepaint.line_decoration_layout.icons) {
+            let _ = window.paint_svg(
+                bounds,
+                icon,
+                None,
+                gpui::TransformationMatrix::default(),
+                color,
+                cx,
+            );
+        }
 
         // Paint inline completion first line suffix (after cursor on same line)
         window.with_content_mask(text_mask, |window| {

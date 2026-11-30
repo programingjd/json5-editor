@@ -288,18 +288,18 @@ impl Colorize for Hsla {
         if rgb.a < 1. {
             return format!(
                 "#{:02X}{:02X}{:02X}{:02X}",
-                ((rgb.r * 255.) as u32),
-                ((rgb.g * 255.) as u32),
-                ((rgb.b * 255.) as u32),
-                ((self.a * 255.) as u32)
+                (rgb.r.clamp(0., 1.) * 255.).round() as u8,
+                (rgb.g.clamp(0., 1.) * 255.).round() as u8,
+                (rgb.b.clamp(0., 1.) * 255.).round() as u8,
+                (self.a.clamp(0., 1.) * 255.).round() as u8
             );
         }
 
         format!(
             "#{:02X}{:02X}{:02X}",
-            ((rgb.r * 255.) as u32),
-            ((rgb.g * 255.) as u32),
-            ((rgb.b * 255.) as u32)
+            (rgb.r.clamp(0., 1.) * 255.).round() as u8,
+            (rgb.g.clamp(0., 1.) * 255.).round() as u8,
+            (rgb.b.clamp(0., 1.) * 255.).round() as u8
         )
     }
 

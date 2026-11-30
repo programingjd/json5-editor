@@ -8,7 +8,7 @@
 
 use gpui::{
     IntoElement, AnyElement, App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId,
-    InspectorElementId, LayoutId, Pixels, Point, Size, Style, WeakEntity, Window, px,
+    InspectorElementId, LayoutId, Pixels, Point, Position, Size, Style, WeakEntity, Window, px,
 };
 
 use crate::input::{EditorState, PrepaintCaretGeometry};
@@ -100,7 +100,14 @@ impl Element for CaretAnchoredPopup {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         // The real layout happens in prepaint, once the anchor is resolved.
-        let layout_id = window.request_layout(Style::default(), [], cx);
+        let layout_id = window.request_layout(
+            Style {
+                position: Position::Absolute,
+                ..Style::default()
+            },
+            [],
+            cx,
+        );
         (layout_id, ())
     }
 

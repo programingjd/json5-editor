@@ -77,6 +77,7 @@ pub struct Positioner {
     corner_position: Option<Rc<Cell<Point<Pixels>>>>,
     on_position: Option<Box<dyn Fn(ResolvedPosition)>>,
     margin: Pixels,
+    boundary: Option<Bounds<Pixels>>,
     occlude: bool,
     children: Vec<AnyElement>,
 }
@@ -99,6 +100,7 @@ impl Positioner {
             corner_position: None,
             on_position: None,
             margin: px(4.),
+            boundary: None,
             occlude: false,
             children: Vec::new(),
         }
@@ -115,6 +117,7 @@ impl Positioner {
             corner_position: None,
             on_position: None,
             margin: px(4.),
+            boundary: None,
             occlude: false,
             children: Vec::new(),
         }
@@ -190,6 +193,29 @@ impl Positioner {
     pub fn margin(mut self, margin: Pixels) -> Self {
         self.margin = margin;
         self
+    }
+
+    /// Keeps the popup inside `boundary`, in window coordinates, instead of
+    /// the whole viewport: it flips and clamps against the boundary's edges.
+    /// The viewport's margin still applies where the boundary reaches it.
+    pub fn boundary(mut self, boundary: Bounds<Pixels>) -> Self {
+        self.boundary = Some(boundary);
+        self
+    }
+}
+
+/// `margin` grown so that it also keeps clear of what lies outside
+/// `boundary`.
+fn boundary_margin(
+    margin: Edges<Pixels>,
+    boundary: Bounds<Pixels>,
+    viewport_size: Size<Pixels>,
+) -> Edges<Pixels> {
+    Edges {
+        top: margin.top.max(boundary.top()),
+        right: margin.right.max(viewport_size.width - boundary.right()),
+        bottom: margin.bottom.max(viewport_size.height - boundary.bottom()),
+        left: margin.left.max(boundary.left()),
     }
 }
 
@@ -423,11 +449,16 @@ impl Element for Positioner {
         {
             *position = tracked.get();
         }
+        let viewport_size = window.viewport_size();
+        let margin = frame.map(|inset| *inset + self.margin);
         let position = resolve_in(
             strategy,
             popup_size,
-            window.viewport_size(),
-            frame.map(|inset| *inset + self.margin),
+            viewport_size,
+            match self.boundary {
+                Some(boundary) => boundary_margin(margin, boundary, viewport_size),
+                None => margin,
+            },
             LayoutDirection::global(cx),
         );
         if let Some(callback) = &self.on_position {

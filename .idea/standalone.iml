@@ -11,6 +11,8 @@
       <sourceFolder url="file://$MODULE_DIR$/worker/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/apps/editor/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/apps/http_client/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/http_client/proxy/src" isTestSource="false" />
+      <excludeFolder url="file://$MODULE_DIR$/http_client/proxy/target" />
       <excludeFolder url="file://$MODULE_DIR$/target" />
     </content>
     <orderEntry type="inheritedJdk" />

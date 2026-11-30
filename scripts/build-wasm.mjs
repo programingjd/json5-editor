@@ -16,7 +16,7 @@ if (profiles.length > 1 || args.length !== profiles.length + Number(httpClient))
 const profile = profiles[0] === '--debug' ? 'dev' : 'release';
 const root = resolve(fileURLToPath(new URL('../', import.meta.url)));
 const containerfile = fileURLToPath(new URL('./Containerfile', import.meta.url));
-const image = 'localhost/gpui-json5-editor-builder:nightly';
+const image = 'localhost/gpui-json5-editor-builder:stable';
 const volumes = ['gpui-json5-editor-cargo-target', 'gpui-json5-editor-cargo-registry', 'gpui-json5-editor-rustup'];
 const require = createRequire(new URL('../editor/package.json', import.meta.url));
 const { parse: parseToml } = require('smol-toml');

@@ -1694,6 +1694,10 @@ impl FlowRender {
 }
 
 /// The text before an object or image, or after the last one.
+///
+/// Its highlights and links are shared with the flow items of every frame
+/// that draws them as they are, and through those with the flow's layout
+/// key, which then finds them unchanged by pointer.
 #[derive(Default)]
 struct FlowText {
     /// The child this text ends at, an object or image; `None` for the text
@@ -1701,9 +1705,9 @@ struct FlowText {
     /// paragraph's state holds the last.
     end: Option<usize>,
     text: SharedString,
-    highlights: Vec<(Range<usize>, InlineHighlight)>,
+    highlights: Arc<[(Range<usize>, InlineHighlight)]>,
     /// The links drawn as links, resolved and replaced.
-    links: Vec<(Range<usize>, LinkMark)>,
+    links: Arc<[(Range<usize>, LinkMark)]>,
 }
 
 /// What a paragraph's render depends on besides its children and links: the
@@ -3228,7 +3232,8 @@ impl Paragraph {
 
     /// The items an inline flow lays out for this paragraph. The text comes
     /// from [`FlowRender`]; objects, images and what changes every frame are
-    /// added to it here.
+    /// added to it here. A text with nothing layered on it takes the cached
+    /// highlights and links themselves, not copies.
     fn inline_flow_items(
         &self,
         leaf_key: Option<TextLeafKey>,
@@ -3316,12 +3321,8 @@ impl Paragraph {
                     InlineFlowItem::Text {
                         text, highlights, ..
                     } => {
-                        *highlights = foreground_highlights(
-                            std::mem::take(highlights),
-                            text,
-                            offset,
-                            foregrounds,
-                        );
+                        *highlights =
+                            foreground_highlights(highlights.clone(), text, offset, foregrounds);
                         offset += text.len();
                     }
                     InlineFlowItem::Object { style, .. } => {
@@ -3376,8 +3377,8 @@ impl Paragraph {
                     FlowText {
                         end: Some(ix),
                         text: std::mem::take(&mut text).into(),
-                        highlights: std::mem::take(&mut highlights),
-                        links: std::mem::take(&mut links),
+                        highlights: std::mem::take(&mut highlights).into(),
+                        links: std::mem::take(&mut links).into(),
                     }
                 });
                 offset = 0;
@@ -3388,8 +3389,8 @@ impl Paragraph {
                 texts.push(FlowText {
                     end: Some(ix),
                     text: std::mem::take(&mut text).into(),
-                    highlights: std::mem::take(&mut highlights),
-                    links: std::mem::take(&mut links),
+                    highlights: std::mem::take(&mut highlights).into(),
+                    links: std::mem::take(&mut links).into(),
                 });
                 offset = 0;
                 continue;
@@ -3416,8 +3417,8 @@ impl Paragraph {
         texts.push(FlowText {
             end: None,
             text: text.into(),
-            highlights,
-            links,
+            highlights: highlights.into(),
+            links: links.into(),
         });
 
         let render = Arc::new(FlowRender {

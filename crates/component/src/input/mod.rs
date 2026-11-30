@@ -25,17 +25,20 @@ pub use gpui_base::input::{
     Backspace, BufferPoint, CompletionMenuOptions, CompletionProvider, Copy, Cut, Delete,
     DeleteToBeginningOfLine, DeleteToEndOfLine, DeleteToNextWordEnd, DeleteToPreviousWordStart,
     DisplayMap, DisplayPoint, DocumentColorProvider, DocumentRangeSemanticTokensProvider,
-    EditorState, Enter, Escape, FoldRange, HighlightStyleResolver, HoverPopoverState,
+    EditorState, Enter, Escape, FoldRange, GutterColumn, HighlightStyleResolver, HoverPopoverState,
     HoverProvider, Indent, IndentInline, InputEdit, InputEditsEvent, InputEvent, InputHighlighter,
-    InputHighlighterFactory, InputState, InputTextChange, InputTextChangeOrigin, InputTextEdit,
-    Lsp, MaskPattern, MoveDown, MoveEnd, MoveHome, MoveLeft, MovePageDown, MovePageUp, MoveRight,
-    MoveToEnd, MoveToEndOfLine, MoveToNextWord, MoveToPreviousWord, MoveToStart, MoveToStartOfLine,
-    MoveUp, Outdent, OutdentInline, Paste, Point, PrepaintCaretGeometry, RangeDecoration,
-    RangeDecorationCollection, RangeDecorationStyle, Redo, Replace, Rope, RopeExt, RopeLines,
-    Search, SelectAll, SelectToEnd, SelectToEndOfLine, SelectToNextWordEnd,
-    SelectToPreviousWordStart, SelectToStart, SelectToStartOfLine, Selection, ShowCompletions,
-    TabSize, TextDecoration, TextDecorationCollection, TextareaState, Undo, WrappingIndent,
+    InputHighlighterFactory, InputHit, InputHitArea, InputState, InputTextChange,
+    InputTextChangeOrigin, InputTextEdit, LineDecoration, LineDecorationCollection,
+    LineDecorationProvider, Lsp, MaskPattern, MoveDown, MoveEnd, MoveHome, MoveLeft, MovePageDown,
+    MovePageUp, MoveRight, MoveToEnd, MoveToEndOfLine, MoveToNextWord, MoveToPreviousWord,
+    MoveToStart, MoveToStartOfLine, MoveUp, Outdent, OutdentInline, Paste, Point,
+    PrepaintCaretGeometry, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Redo,
+    Replace, Rope, RopeExt, RopeLines, Search, SelectAll, SelectToEnd, SelectToEndOfLine,
+    SelectToNextWordEnd, SelectToPreviousWordStart, SelectToStart, SelectToStartOfLine, Selection,
+    ShowCompletions, ShowHover, Spacer, SpacerProvider, TabSize, TextDecoration,
+    TextDecorationCollection, TextareaState, Undo, WrappingIndent,
 };
+pub use gpui_base::input::{CorrectSpelling, LearnSpelling, Misspelling, SpellChecker};
 pub use gpui_base::input::{EditorMode, InputMode, InputModeKind, TextareaMode};
 pub use gutter_style::GutterStyle;
 #[doc(hidden)]
@@ -51,6 +54,7 @@ pub use gpui_base::input::{
 pub use group::*;
 pub use input::*;
 pub use lsp_types::Position;
+pub use search::{ReplaceAll, ReplaceNext};
 pub use state::AnyInputState;
 pub use textarea::Textarea;
 

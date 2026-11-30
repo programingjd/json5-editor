@@ -256,6 +256,10 @@ impl gpui_base::RootPlugin for WindowState {
             )))
             .child(surface)
     }
+
+    fn has_open_layers(&self, _cx: &App) -> bool {
+        false
+    }
 }
 impl Render for WindowState {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

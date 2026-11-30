@@ -10,7 +10,7 @@ use gpui::{
 };
 
 /// A control's root element whose accessibility node may be marked disabled.
-pub(crate) struct A11yDisabled<E> {
+pub struct A11yDisabled<E> {
     inner: E,
     disabled: bool,
 }
@@ -24,7 +24,7 @@ impl<E> A11yDisabled<E> {
 /// Marks a control's accessibility node disabled while `disabled` is true.
 ///
 /// Call it at the end of the control's builder chain.
-pub(crate) trait A11yDisabledExt: Sized {
+pub trait A11yDisabledExt: Sized {
     type Output: IntoElement;
 
     fn a11y_disabled(self, disabled: bool) -> Self::Output;

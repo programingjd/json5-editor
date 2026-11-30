@@ -1,7 +1,7 @@
 //! Cancellable, cooperative layout updates for large inputs.
 use super::kind::InputModeKind;
 use super::state::InputBaseState;
-use super::{DisplayPoint, WrappingIndent};
+use super::{BufferPoint, DisplayPoint, WrappingIndent};
 use gpui::{AppContext as _, Context, Pixels, Window, point, px};
 use std::time::Duration;
 
@@ -22,6 +22,12 @@ export function yieldForLayout() {
 extern "C" {
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = yieldForLayout)]
     fn yield_for_layout() -> js_sys::Promise;
+}
+
+enum RewrapScrollAnchor {
+    Buffer(BufferPoint),
+    SpacerAbove { line: usize, dist: usize },
+    SpacerBelow { line: usize, offset: usize },
 }
 
 async fn yield_layout() {
@@ -137,13 +143,35 @@ impl<M: InputModeKind> InputBaseState<M> {
                             let height_f64 = f64::from(f32::from(layout.line_height.max(px(1.))));
                             let top = (-offset_y_f64 / height_f64).max(0.0);
                             let row = top.floor() as usize;
-                            (
-                                state
-                                    .display_map
-                                    .display_pos_to_buffer_pos(DisplayPoint::new(row, 0)),
-                                height_f64,
-                                top - row as f64,
-                            )
+                            let target = if state.display_map.is_spacer_row(row) {
+                                let line = state.display_map.display_row_to_buffer_line(row);
+                                match state.display_map.buffer_line_to_display_row_range(line) {
+                                    Some(range) if row < range.start => {
+                                        RewrapScrollAnchor::SpacerAbove {
+                                            line,
+                                            dist: range.start - row,
+                                        }
+                                    }
+                                    Some(range) if row >= range.end => {
+                                        RewrapScrollAnchor::SpacerBelow {
+                                            line,
+                                            offset: row - range.end,
+                                        }
+                                    }
+                                    _ => RewrapScrollAnchor::Buffer(
+                                        state
+                                            .display_map
+                                            .display_pos_to_buffer_pos(DisplayPoint::new(row, 0)),
+                                    ),
+                                }
+                            } else {
+                                RewrapScrollAnchor::Buffer(
+                                    state
+                                        .display_map
+                                        .display_pos_to_buffer_pos(DisplayPoint::new(row, 0)),
+                                )
+                            };
+                            (target, height_f64, top - row as f64)
                         });
                         current.report_timing(restarts);
                         let installing = web_time::Instant::now();
@@ -151,7 +179,35 @@ impl<M: InputModeKind> InputBaseState<M> {
                         state.display_map.finish_rewrap(job.take().unwrap());
                         let mut target_y_f64 = offset_y_f64;
                         if let Some((anchor, height_f64, fraction)) = anchor {
-                            let row = state.display_map.buffer_pos_to_display_pos(anchor).row;
+                            let row = match anchor {
+                                RewrapScrollAnchor::Buffer(pos) => {
+                                    state.display_map.buffer_pos_to_display_pos(pos).row
+                                }
+                                RewrapScrollAnchor::SpacerAbove { line, dist } => {
+                                    match state.display_map.buffer_line_to_display_row_range(line) {
+                                        Some(range) => {
+                                            let (above, _) =
+                                                state.display_map.spacer_rows_beside(line);
+                                            range.start.saturating_sub(dist.min(above))
+                                        }
+                                        None => state.display_map.buffer_line_to_display_row(line),
+                                    }
+                                }
+                                RewrapScrollAnchor::SpacerBelow { line, offset } => {
+                                    match state.display_map.buffer_line_to_display_row_range(line) {
+                                        Some(range) => {
+                                            let (_, below) =
+                                                state.display_map.spacer_rows_beside(line);
+                                            if below > 0 {
+                                                range.end + offset.min(below - 1)
+                                            } else {
+                                                range.end.saturating_sub(1)
+                                            }
+                                        }
+                                        None => state.display_map.buffer_line_to_display_row(line),
+                                    }
+                                }
+                            };
                             target_y_f64 = -height_f64 * (row as f64 + fraction);
                             state.deferred_scroll_y_f64 = Some(target_y_f64);
                             state.deferred_scroll_offset =

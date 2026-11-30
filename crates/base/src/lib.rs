@@ -63,6 +63,8 @@ pub use checkbox::{
 pub use component_traits::FocusableExt;
 pub use component_traits::{Disableable, Selectable};
 pub use element_ext::ElementExt;
+#[doc(hidden)]
+pub use a11y_disabled::A11yDisabledExt;
 pub use event::{InteractiveElementExt, OngoingScrollExt};
 pub use focus_trap::FocusTrapElement;
 #[doc(hidden)]

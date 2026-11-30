@@ -1,15 +1,21 @@
 [package]
 name = "gpui-kit"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
 repository = "https://github.com/longbridge/gpui-kit"
 description = "Editor-owned GPUI facade for JSON5 Editor"
 
+[features]
+default = []
+# Run the browser platform on Web Workers. It needs a nightly toolchain with
+# `build-std` and atomics; leave it out to build for wasm32 on stable Rust.
+web-threads = ["gpui_web/multithreaded"]
+
 [dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.8" }
 gpui-base = { path = "../base" }
 gpui-component = { path = "../component" }
 gpui-kit-assets = { path = "../assets" }
-gpui_web = { package = "gpui-pre-web", version = "=0.3.8" }
+gpui_web = { package = "gpui-pre-web", version = "=0.3.8", default-features = false }

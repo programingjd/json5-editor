@@ -1,22 +1,31 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
+use gpui_kit::base::animation::ease_out_cubic;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, Size,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size,
     button::{Button, ButtonRounded, ButtonVariants as _},
     input::EditorState,
 };
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px, rems,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, Context, ElementId,
+    Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render,
+    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div, hsla, px,
+    rems,
 };
 
 use crate::tree_sitter_highlighter::ParseSnapshot;
+
+const TOAST_DURATION: Duration = Duration::from_secs(5);
+const TOAST_ENTRANCE_DURATION: Duration = Duration::from_millis(160);
+const TOAST_ENTRANCE_OFFSET: Pixels = px(8.);
 
 pub(super) struct ConvertAction {
     editor: Entity<EditorState>,
     syntax: Rc<RefCell<ParseSnapshot>>,
     busy: bool,
     error: Option<SharedString>,
+    error_revision: u64,
+    _dismiss_task: Option<Task<()>>,
 }
 
 impl ConvertAction {
@@ -30,11 +39,37 @@ impl ConvertAction {
             syntax,
             busy: false,
             error: None,
+            error_revision: 0,
+            _dismiss_task: None,
         })
     }
 
     pub(super) fn is_busy(&self) -> bool {
         self.busy
+    }
+
+    pub(super) fn dismiss_error(&mut self, cx: &mut Context<Self>) -> bool {
+        self._dismiss_task = None;
+        if self.error.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn show_error(&mut self, message: SharedString, cx: &mut Context<Self>) {
+        self.error = Some(message);
+        self.error_revision = self.error_revision.wrapping_add(1);
+        let revision = self.error_revision;
+        self._dismiss_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOAST_DURATION).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.error_revision == revision {
+                    this.dismiss_error(cx);
+                }
+            });
+        }));
     }
 
     pub(super) fn convert(&mut self, cx: &mut Context<Self>) {
@@ -43,6 +78,7 @@ impl ConvertAction {
         }
         self.busy = true;
         self.error = None;
+        self._dismiss_task = None;
         self.editor
             .update(cx, |editor, cx| editor.set_readonly(true, cx));
         crate::request_convert_to_json();
@@ -60,7 +96,7 @@ impl ConvertAction {
         if !self.busy {
             return;
         }
-        self.error = if !error.is_empty() {
+        let next_error = if !error.is_empty() {
             Some(error.into())
         } else if self.syntax.borrow().revision != revision {
             Some("Document changed during conversion. Try again.".into())
@@ -74,48 +110,147 @@ impl ConvertAction {
         self.editor
             .update(cx, |editor, cx| editor.set_readonly(false, cx));
         self.busy = false;
+        if let Some(message) = next_error {
+            self.show_error(message, cx);
+        } else {
+            self.error = None;
+            self._dismiss_task = None;
+        }
         cx.notify();
     }
+
+    pub(super) fn toast(entity: &Entity<Self>, cx: &App) -> Option<AnyElement> {
+        let state = entity.read(cx);
+        let error = state.error.clone()?;
+        let revision = state.error_revision;
+        let error_accent = crate::palette::get(cx).error_marker;
+
+        let card = div()
+            .id(("convert-error-toast", revision))
+            .role(Role::Alert)
+            .relative()
+            .flex()
+            .items_center()
+            .gap_3()
+            .min_w_0()
+            .max_w(px(360.))
+            .max_h_full()
+            .overflow_hidden()
+            .pl_4()
+            .pr_2()
+            .py_2p5()
+            .bg(cx.theme().popover)
+            .font_family(cx.theme().font_family.clone())
+            .text_color(cx.theme().popover_foreground)
+            .border_1()
+            .border_color(error_accent.opacity(0.65))
+            .rounded(cx.theme().radius)
+            .shadow(toast_shadow(1.))
+            .occlude()
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .size_2()
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(error_accent),
+            )
+            .child(div().min_w_0().flex_shrink(1.).text_xs().child(error))
+            .child(
+                Button::new("dismiss-convert-error")
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .with_size(Size::XSmall)
+                    .custom(crate::toolbar_button_style(cx))
+                    .rounded(ButtonRounded::Small)
+                    .icon(Icon::default().data(include_bytes!("../../../assets/icons/close.svg")))
+                    .accessibility_label("Dismiss error")
+                    .tooltip_with(|window, cx| {
+                        crate::shortcuts::tooltip("Dismiss", "Escape", window, cx)
+                    })
+                    .on_click({
+                        let action = entity.clone();
+                        move |_, _, cx| {
+                            action.update(cx, |action, cx| {
+                                action.dismiss_error(cx);
+                            });
+                        }
+                    }),
+            );
+
+        let card = if cx.reduce_motion() {
+            card.into_any_element()
+        } else {
+            card.with_animation(
+                ElementId::NamedInteger("convert-error-toast-enter".into(), revision),
+                Animation::new(TOAST_ENTRANCE_DURATION).with_easing(ease_out_cubic),
+                move |this, delta| {
+                    this.top(-TOAST_ENTRANCE_OFFSET * (1. - delta))
+                        .opacity(delta)
+                        .shadow(toast_shadow(delta.powi(3)))
+                },
+            )
+            .into_any_element()
+        };
+
+        Some(
+            div()
+                .absolute()
+                .top_3()
+                .bottom_3()
+                .left_3()
+                .right_5()
+                .flex()
+                .items_start()
+                .justify_end()
+                .child(card)
+                .into_any_element(),
+        )
+    }
+}
+
+fn toast_shadow(strength: f32) -> Vec<BoxShadow> {
+    let ink = hsla(0., 0., 0., 0.1 * strength.clamp(0., 1.));
+    vec![
+        BoxShadow::new(px(0.), px(10.), ink)
+            .blur_radius(px(7.5))
+            .spread_radius(px(-3.)),
+        BoxShadow::new(px(0.), px(4.), ink)
+            .blur_radius(px(3.))
+            .spread_radius(px(-4.)),
+    ]
 }
 
 impl Render for ConvertAction {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy;
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
+        Button::new("convert-document-to-json")
+            .cursor_pointer()
+            .with_size(Size::Small)
+            .custom(crate::toolbar_button_style(cx))
+            .rounded(ButtonRounded::Size(px(4.)))
             .child(
-                Button::new("convert-document-to-json")
-                    .cursor_pointer()
-                    .with_size(Size::Small)
-                    .custom(crate::toolbar_button_style(cx))
-                    .rounded(ButtonRounded::Size(px(4.)))
-                    .child(
-                        div()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(rems(0.5625))
-                            .font_weight(gpui_kit::FontWeight::NORMAL)
-                            .child("JSON"),
-                    )
-                    .accessibility_label("Convert to JSON")
-                    .tooltip_with(move |window, cx| {
-                        crate::shortcuts::tooltip(
-                            if busy {
-                                "Converting to JSON…"
-                            } else {
-                                "Convert to JSON"
-                            },
-                            crate::shortcuts::CONVERT,
-                            window,
-                            cx,
-                        )
-                    })
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.convert(cx))),
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(rems(0.5625))
+                    .font_weight(gpui_kit::FontWeight::NORMAL)
+                    .child("JSON"),
             )
-            .when_some(self.error.clone(), |this, error| {
-                this.child(div().text_xs().text_color(cx.theme().danger).child(error))
+            .accessibility_label("Convert to JSON")
+            .tooltip_with(move |window, cx| {
+                crate::shortcuts::tooltip(
+                    if busy {
+                        "Converting to JSON…"
+                    } else {
+                        "Convert to JSON"
+                    },
+                    crate::shortcuts::CONVERT,
+                    window,
+                    cx,
+                )
             })
+            .disabled(self.busy)
+            .on_click(cx.listener(|this, _, _, cx| this.convert(cx)))
     }
 }
