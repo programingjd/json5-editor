@@ -58,6 +58,7 @@ pub(super) enum BodyAction {
     Replace,
     Open,
     Revert,
+    Indent,
     Convert,
     Download,
 }
@@ -77,7 +78,13 @@ impl BodyAction {
     pub(super) fn requires_editing(self) -> bool {
         matches!(
             self,
-            Self::Undo | Self::Redo | Self::Replace | Self::Open | Self::Revert | Self::Convert
+            Self::Undo
+                | Self::Redo
+                | Self::Replace
+                | Self::Open
+                | Self::Revert
+                | Self::Indent
+                | Self::Convert
         )
     }
 
@@ -123,6 +130,10 @@ impl BodyAction {
             Revert => (
                 "Revert body",
                 Some(include_bytes!("../../../assets/icons/revert.svg")),
+            ),
+            Indent => (
+                "Indent",
+                Some(include_bytes!("../../../assets/icons/reformat-code.svg")),
             ),
             Convert => ("Convert to JSON", None),
             Download => (

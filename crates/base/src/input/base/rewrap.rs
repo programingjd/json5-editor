@@ -30,7 +30,7 @@ enum RewrapScrollAnchor {
     SpacerBelow { line: usize, offset: usize },
 }
 
-async fn yield_layout() {
+pub(super) async fn yield_layout() {
     // A browser task lets input and painting run between layout batches.
     let _ = wasm_bindgen_futures::JsFuture::from(yield_for_layout()).await;
 }

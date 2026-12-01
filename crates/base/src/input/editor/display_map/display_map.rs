@@ -28,6 +28,12 @@ use crate::input::rope_ext::RopeExt as _;
 ///
 /// Coordinates describe the prepared text projection, including offscreen
 /// lines. They exclude inline completion ghost lines and other painted geometry.
+struct PreparedReplacement {
+    job: super::RewrapJob,
+    reset_folds: bool,
+    remaining_edits: usize,
+}
+
 pub struct DisplayMap {
     wrap_map: WrapMap,
     fold_map: FoldMap,
@@ -40,7 +46,7 @@ pub struct DisplayMap {
     /// Counts the changes of the spacers, so that [`Self::version`] moves with
     /// them.
     spacers_version: usize,
-    prepared_replacement: Option<super::RewrapJob>,
+    prepared_replacement: Option<PreparedReplacement>,
 }
 
 impl DisplayMap {
@@ -79,8 +85,32 @@ impl DisplayMap {
     }
 
     pub(crate) fn stage_prepared_replacement(&mut self, job: super::RewrapJob) {
-        debug_assert!(job.is_complete());
-        self.prepared_replacement = Some(job);
+        self.stage_prepared_wrap(job, true);
+    }
+
+    pub(crate) fn stage_prepared_wrap(&mut self, job: super::RewrapJob, reset_folds: bool) {
+        self.stage_prepared_wrap_after(job, reset_folds, 1);
+    }
+
+    pub(crate) fn stage_prepared_wrap_after(
+        &mut self,
+        job: super::RewrapJob,
+        reset_folds: bool,
+        edit_count: usize,
+    ) {
+        debug_assert!(job.is_complete() && edit_count > 0);
+        self.prepared_replacement = Some(PreparedReplacement {
+            job,
+            reset_folds,
+            remaining_edits: edit_count,
+        });
+    }
+
+    pub(crate) fn flush_prepared_replacement(&mut self, current_text: &Rope, cx: &mut App) {
+        if self.prepared_replacement.take().is_some() {
+            self.wrap_map.set_text(current_text, cx);
+            self.rebuild_fold_projection();
+        }
     }
 
     // ==================== Core Coordinate Mapping ====================
@@ -399,7 +429,10 @@ impl DisplayMap {
     // ==================== Text and Layout Updates ====================
 
     pub fn adjust_folds_for_edit(&mut self, old_text: &Rope, range: &Range<usize>, new_text: &str) {
-        if self.prepared_replacement.is_some()
+        if self
+            .prepared_replacement
+            .as_ref()
+            .is_some_and(|prepared| prepared.reset_folds)
             || (self.fold_map.folded_ranges().is_empty()
                 && self.fold_map.fold_candidates().is_empty())
         {
@@ -440,11 +473,23 @@ impl DisplayMap {
         new_text: &Rope,
         cx: &mut App,
     ) {
+        if let Some(prepared) = self.prepared_replacement.as_mut()
+            && prepared.remaining_edits > 1
+        {
+            prepared.remaining_edits -= 1;
+            return;
+        }
         if let Some(prepared) = self.prepared_replacement.take() {
-            debug_assert_eq!(prepared.text(), changed_text);
-            let prev_version = self.rows_version();
-            self.wrap_map = WrapMap::from_prepared(prepared, prev_version);
-            self.fold_map = FoldMap::new();
+            debug_assert_eq!(prepared.job.text(), changed_text);
+            if prepared.job.text() == changed_text {
+                let prev_version = self.rows_version();
+                self.wrap_map = WrapMap::from_prepared(prepared.job, prev_version);
+                if prepared.reset_folds {
+                    self.fold_map = FoldMap::new();
+                }
+            } else {
+                self.wrap_map.set_text(changed_text, cx);
+            }
         } else {
             self.wrap_map
                 .on_text_changed(changed_text, range, new_text, cx);

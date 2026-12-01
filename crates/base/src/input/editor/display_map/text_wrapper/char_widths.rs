@@ -331,7 +331,33 @@ pub(super) struct LineWidths<'a> {
     tab_stop: f64,
 }
 
+/// Owned width snapshot for incremental wrapping of a single long line.
+pub(super) struct OwnedLineWidths {
+    prefix: Vec<f64>,
+    tabs: Vec<usize>,
+    tab_stop: f64,
+}
+
+impl OwnedLineWidths {
+    pub(super) fn width(&self, range: Range<usize>) -> Pixels {
+        LineWidths {
+            prefix: &self.prefix,
+            tabs: &self.tabs,
+            tab_stop: self.tab_stop,
+        }
+        .width(range)
+    }
+}
+
 impl LineWidths<'_> {
+    pub(super) fn to_owned(&self) -> OwnedLineWidths {
+        OwnedLineWidths {
+            prefix: self.prefix.to_vec(),
+            tabs: self.tabs.to_vec(),
+            tab_stop: self.tab_stop,
+        }
+    }
+
     /// Width of `line[range]` measured as a string of its own, so tab stops count from `range.start`.
     pub(super) fn width(&self, range: Range<usize>) -> Pixels {
         let first = self.tabs.partition_point(|&tab| tab < range.start);

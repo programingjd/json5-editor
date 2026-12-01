@@ -15,7 +15,7 @@ use gpui_kit::base::{
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, Size,
     button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _},
-    input::{Editor, EditorState, Input, InputState, Textarea, TextareaState},
+    input::{Editor, EditorState, HistoryReplay, Input, InputState, Textarea, TextareaState},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     popover::Popover,
     scroll::ScrollableElement as _,
@@ -23,14 +23,15 @@ use gpui_kit::component::{
     tooltip::Tooltip,
 };
 use gpui_kit::{
-    Along, Anchor, AnyElement, App, AppContext as _, Axis, BorderStyle, Bounds, ClipboardItem,
-    Context, Corners, CursorStyle, DispatchPhase, Div, DragMoveEvent, Edges, Element, ElementId,
-    EmptyView, Entity, FocusHandle, Focusable as _, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, LayoutId,
-    MouseButton, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement as _, Pixels, Point,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
-    Subscription, TextLayout, TextStyleRefinement, WeakEntity, Window, accesskit::Role, canvas,
-    deferred, div, prelude::FluentBuilder as _, px, relative, rems, transparent_black,
+    Along, Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Axis, BorderStyle,
+    Bounds, ClipboardItem, Context, Corners, CursorStyle, DispatchPhase, Div, DragMoveEvent, Edges,
+    Element, ElementId, EmptyView, Entity, FocusHandle, Focusable as _, GlobalElementId, Hitbox,
+    HitboxBehavior, Hsla, InspectorElementId, InteractiveElement as _, IntoElement, KeyBinding,
+    KeyDownEvent, LayoutId, MouseButton, MouseMoveEvent, MouseUpEvent, PaintQuad,
+    ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, TextLayout,
+    TextStyleRefinement, Transformation, WeakEntity, Window, accesskit::Role, canvas, deferred, div,
+    percentage, prelude::FluentBuilder as _, px, relative, rems, transparent_black,
 };
 use js_sys::Function;
 use serde::{Deserialize, Serialize};
@@ -806,6 +807,74 @@ impl JsonBody {
     }
 }
 
+#[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
+export function prefersReducedMotion() {
+    return typeof window !== 'undefined'
+        && typeof window.matchMedia === 'function'
+        && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+"#)]
+extern "C" {
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = prefersReducedMotion)]
+    fn prefers_reduced_motion() -> bool;
+}
+
+const PASTE_SPINNER_TRACK_SVG: &[u8] = br#"<svg width="14" height="14" viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="7" cy="7" r="6" stroke="white" stroke-width="2"/></svg>"#;
+const PASTE_SPINNER_ARC_SVG: &[u8] = br#"<svg width="14" height="14" viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M2.757 2.757A6 6 0 0 1 11.243 2.757" stroke="white" stroke-width="2"/></svg>"#;
+
+fn editor_busy_label(editor: &EditorState) -> Option<&'static str> {
+    if editor.is_paste_busy() {
+        Some("Indenting pasted content")
+    } else {
+        match editor.history_busy() {
+            Some(HistoryReplay::Undo) => Some("Undoing changes"),
+            Some(HistoryReplay::Redo) => Some("Redoing changes"),
+            None => None,
+        }
+    }
+}
+
+fn editor_busy_spinner(label: &'static str, palette: &palette::Palette, cx: &App) -> AnyElement {
+    let track = Icon::default()
+        .data(PASTE_SPINNER_TRACK_SVG)
+        .with_size(Size::Size(px(14.)))
+        .text_color(palette.border);
+    let arc = Icon::default()
+        .data(PASTE_SPINNER_ARC_SVG)
+        .with_size(Size::Size(px(14.)))
+        .text_color(palette.ui_foreground);
+    let arc = if cx.reduce_motion() || prefers_reduced_motion() {
+        arc.into_any_element()
+    } else {
+        arc.with_animation(
+            "request-paste-busy-spinner",
+            Animation::new(Duration::from_millis(800)).repeat(),
+            |this, delta| this.transform(Transformation::rotate(percentage(delta))),
+        )
+        .into_any_element()
+    };
+
+    div()
+        .id("request-paste-busy-status")
+        .role(Role::Status)
+        .aria_label(label)
+        .absolute()
+        .top_2()
+        .right_5()
+        .size_4()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .relative()
+                .size(px(14.))
+                .child(div().absolute().inset_0().child(track))
+                .child(div().absolute().inset_0().child(arc)),
+        )
+        .into_any_element()
+}
+
 pub(super) struct HttpClient {
     dates: RequestDates,
     method: HttpMethod,
@@ -854,6 +923,7 @@ pub(super) struct HttpClient {
     _url_subscription: Subscription,
     _timeout_subscription: Subscription,
     _pane_layout_subscription: Subscription,
+    _request_paste_subscription: Subscription,
 }
 
 impl HttpClient {
@@ -1002,6 +1072,15 @@ impl HttpClient {
                         )
                         .is_ok()
             });
+            editor.set_clipboard_paste_transformer(crate::paste_format::json5_paste_transformer);
+        });
+        let mut was_busy = None;
+        let request_paste_subscription = cx.observe(&request.editor, move |_, editor, cx| {
+            let busy = editor_busy_label(editor.read(cx));
+            if busy != was_busy {
+                was_busy = busy;
+                cx.notify();
+            }
         });
         let archive_body_text = |format| {
             if body_format == format {
@@ -1080,6 +1159,7 @@ impl HttpClient {
             _url_subscription: url_subscription,
             _timeout_subscription: timeout_subscription,
             _pane_layout_subscription: pane_layout_subscription,
+            _request_paste_subscription: request_paste_subscription,
         }
     }
 
@@ -1525,7 +1605,25 @@ impl HttpClient {
             Search | Replace => body.search.update(cx, |search, cx| {
                 search.open(matches!(action, Replace), window, cx);
             }),
+            Indent => {
+                body.error = None;
+                body.editor.update(cx, |editor, cx| {
+                    if !editor.is_editable() {
+                        return;
+                    }
+                    let current = editor.text().to_string();
+                    let formatted = crate::json5_format::auto_indent(&current, 2);
+                    if formatted != current {
+                        editor.replace_all(formatted, window, cx);
+                    }
+                    editor.focus(window, cx);
+                });
+                cx.notify();
+            }
             Open | Revert | Convert | Download => {
+                if matches!(action, Convert) && !body.editor.read(cx).is_editable() {
+                    return;
+                }
                 let name = match action {
                     Open => "open",
                     Revert => "revert",
@@ -1580,8 +1678,10 @@ impl HttpClient {
                 .update(cx, |editor, cx| editor.set_readonly(false, cx));
             if error.is_empty() {
                 if body.syntax.borrow().revision == revision {
-                    body.editor
-                        .update(cx, |editor, cx| editor.replace_all(content, window, cx));
+                    if !(body.editor.read(cx).text().len() == 0 && content.is_empty()) {
+                        body.editor
+                            .update(cx, |editor, cx| editor.replace_all(content, window, cx));
+                    }
                 } else {
                     error = "Body changed during conversion. Try again.".into();
                 }
@@ -1947,6 +2047,7 @@ impl HttpClient {
                     });
                 })
         };
+        let key_owner = owner.clone();
         let revert_owner = owner.clone();
         let search = body.search.clone();
         div()
@@ -1962,13 +2063,25 @@ impl HttpClient {
             .flex_col()
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
+                let modifiers = event.keystroke.modifiers;
                 let handled = match key {
                     "escape" => search.update(cx, |panel, cx| panel.dismiss(window, cx)),
                     "f3" => {
                         search.update(cx, |panel, cx| {
-                            panel.navigate_match(event.keystroke.modifiers.shift, cx)
+                            panel.navigate_match(modifiers.shift, cx)
                         });
                         true
+                    }
+                    "i" if !response
+                        && (modifiers.control || modifiers.platform)
+                        && !modifiers.alt
+                        && !modifiers.shift =>
+                    {
+                        key_owner
+                            .update(cx, |this, cx| {
+                                this.run_body_action(false, Indent, window, cx);
+                            })
+                            .is_ok()
                     }
                     _ => false,
                 };
@@ -2033,6 +2146,7 @@ impl HttpClient {
                                         )
                                 }),
                         )
+                        .content(button(Indent))
                         .content(button(Convert))
                 })
                 .content(button(Download)),
@@ -2055,13 +2169,22 @@ impl HttpClient {
                     "Loading body…"
                 }))
             })
-            .child(
+            .child({
+                let busy_label = if !response {
+                    editor_busy_label(body.editor.read(cx))
+                } else {
+                    None
+                };
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(body.render(response, loading, cx)),
-            )
+                    .child(body.render(response, loading, cx))
+                    .when_some(busy_label, |pane, label| {
+                        pane.child(editor_busy_spinner(label, palette, cx))
+                    })
+            })
     }
 
     fn request_body_content(&self, cx: &mut Context<Self>) -> AnyElement {

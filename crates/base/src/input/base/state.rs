@@ -285,7 +285,7 @@ impl ColumnarPoint {
 /// `Paste` action ran so a clipboard read that resolves later can tell
 /// whether it still applies. See [`InputBaseState::paste_target`].
 #[derive(Debug, PartialEq)]
-struct PasteTarget {
+pub(super) struct PasteTarget {
     document_revision: u64,
     selections: Vec<CursorSelection>,
 }
@@ -361,6 +361,16 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) focus_handle: FocusHandle,
     selection_focus: Option<WeakFocusHandle>,
     clipboard_paste_handler: Option<Rc<dyn Fn(&Self, &str) -> bool>>,
+    pub(super) clipboard_paste_transformer:
+        Option<Rc<dyn Fn(&Self, String) -> super::paste::PasteTransform>>,
+    pub(super) paste_busy: bool,
+    pub(super) paste_epoch: u64,
+    pub(super) paste_task: Option<gpui::Task<()>>,
+    pub(super) committing_paste: bool,
+    pub(super) history_busy: Option<super::history::HistoryReplay>,
+    pub(super) history_epoch: u64,
+    pub(super) history_task: Option<gpui::Task<()>>,
+    pub(super) committing_history: bool,
     context_menu_selection_focus: Option<WeakFocusHandle>,
     pub(super) mode: LayoutMode,
     pub(super) text: Rope,
@@ -804,7 +814,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         InputPresentation {
             focus_handle: self.focus_handle.clone(),
             disabled: self.disabled,
-            readonly: self.readonly || self.is_rewrapping(),
+            readonly: self.readonly || self.is_temporarily_readonly(),
             loading: self.loading,
             masked: self.masked,
             multi_line: self.is_multi_line(),
@@ -858,7 +868,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub fn context_menu_capabilities(&self) -> InputContextMenuCapabilities {
         InputContextMenuCapabilities::new()
             .disabled(self.disabled)
-            .readonly(self.readonly || self.is_rewrapping())
+            .readonly(self.readonly || self.is_temporarily_readonly())
             .code_editor(self.is_code_editor())
             .selection(!self.active_selection().is_empty())
             .masked(self.masked)
@@ -974,6 +984,15 @@ impl<M: InputModeKind> InputBaseState<M> {
             focus_handle: focus_handle.clone(),
             selection_focus: None,
             clipboard_paste_handler: None,
+            clipboard_paste_transformer: None,
+            paste_busy: false,
+            paste_epoch: 0,
+            paste_task: None,
+            committing_paste: false,
+            history_busy: None,
+            history_epoch: 0,
+            history_task: None,
+            committing_history: false,
             context_menu_selection_focus: None,
             text: "".into(),
             display_map: DisplayMap::new(text_style.font(), window.rem_size(), None),
@@ -1363,6 +1382,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_pending_paste(cx);
+        self.cancel_pending_history(cx);
         let content = value.into();
         self.inline_tokens = None;
         self.undo_manager.set_ignoring(true);
@@ -1396,6 +1417,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_pending_history(cx);
         self.replace_text(text, window, cx);
         self.reset_selection();
         self.reset_lsp_state();
@@ -1423,6 +1445,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_pending_history(cx);
         let text = text.into();
         if text.is_empty() {
             return;
@@ -1454,6 +1477,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_pending_history(cx);
         let text: SharedString = text.into();
         self.with_edits_allowed(|this| {
             this.undo_manager.set_pending_intent(EditIntent::Atomic);
@@ -1473,6 +1497,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_pending_history(cx);
         let text: SharedString = text.into();
         self.with_edits_allowed(|this| {
             this.undo_manager.set_pending_intent(EditIntent::Atomic);
@@ -1548,6 +1573,8 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         self.disabled = disabled;
         if disabled {
+            self.cancel_pending_paste(cx);
+            self.cancel_pending_history(cx);
             M::hide_context_menu(self, cx);
             M::clear_inline_completion(self, cx);
         }
@@ -1574,6 +1601,8 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         self.readonly = readonly;
         if readonly {
+            self.cancel_pending_paste(cx);
+            self.cancel_pending_history(cx);
             M::hide_context_menu(self, cx);
             M::clear_inline_completion(self, cx);
             self.search_session.replace_mode = false;
@@ -1585,8 +1614,12 @@ impl<M: InputModeKind> InputBaseState<M> {
     ///
     /// This is false when the input is `disabled` or `readonly`, the programmatic
     /// APIs (e.g.: [`Self::set_value`], [`Self::insert`]) are not limited by this.
+    pub(super) fn is_temporarily_readonly(&self) -> bool {
+        self.is_rewrapping() || self.is_replaying_history_async()
+    }
+
     pub fn is_editable(&self) -> bool {
-        !self.disabled && !self.readonly && !self.is_rewrapping()
+        !self.disabled && !self.readonly && !self.is_temporarily_readonly()
     }
 
     /// Returns true if an IME composition is currently in progress.
@@ -1799,7 +1832,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     /// Report the change with its own snapshot before the legacy notification.
-    fn emit_change(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn emit_change(&mut self, cx: &mut Context<Self>) {
         if let Some(original) = self.ime_original_text.take() {
             self.last_input_edits = vec![(
                 Self::full_input_edit(&original, &self.text),
@@ -3479,6 +3512,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         if !self.is_editable() {
             return;
         }
+        self.cancel_pending_paste(cx);
         if let Some(clipboard) = cx.read_from_clipboard() {
             self.insert_clipboard(clipboard, window, cx);
             return;
@@ -3489,16 +3523,18 @@ impl<M: InputModeKind> InputBaseState<M> {
         // that dispatched `Paste`, or the browser refuses the read.
         let read = cx.read_from_clipboard_async();
         let target = self.paste_target();
+        let epoch = self.begin_paste_request();
         cx.spawn_in(window, async move |this, cx| match read.await {
             Ok(Some(clipboard)) => {
                 this.update_in(cx, |this, window, cx| {
                     // The read can sit behind a permission prompt for as
                     // long as the user likes. If they edited, moved the
-                    // caret or left the input meanwhile, the paste would
-                    // land where they no longer mean it to; drop it, as the
-                    // browser's own paste event only reaches the focused
-                    // input too.
-                    if this.is_editable()
+                    // caret, started a newer paste or left the input
+                    // meanwhile, the paste would land where they no longer
+                    // mean it to; drop it, as the browser's own paste event
+                    // only reaches the focused input too.
+                    if this.paste_epoch == epoch
+                        && this.is_editable()
                         && this.focus_handle.is_focused(window)
                         && this.paste_target() == target
                     {
@@ -3516,59 +3552,11 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Where a paste would go right now: the document as edited so far and
     /// the selections it would replace. Two equal targets mean an edit made
     /// for one still applies to the other.
-    fn paste_target(&self) -> PasteTarget {
+    pub(super) fn paste_target(&self) -> PasteTarget {
         PasteTarget {
             document_revision: self.document_revision,
             selections: self.selections.iter().copied().collect(),
         }
-    }
-
-    /// Inserts the clipboard text the way `Paste` does: one atomic edit,
-    /// newlines dropped on a single-line input, one line per selection when
-    /// the counts match on a multi-line one. A clipboard without text (an
-    /// image, say) is left alone rather than replacing the selection with
-    /// nothing.
-    fn insert_clipboard(
-        &mut self,
-        clipboard: ClipboardItem,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(mut new_text) = clipboard.text().filter(|text| !text.is_empty()) else {
-            return;
-        };
-        if self.handle_clipboard_paste(&new_text) {
-            return;
-        }
-        // A paste is one atomic edit, never part of a typing run.
-        self.undo_manager.set_pending_intent(EditIntent::Atomic);
-
-        if !self.is_multi_line() {
-            new_text = new_text.replace('\n', "");
-            self.replace_text_in_range_silent(None, &new_text, window, cx);
-            return;
-        }
-
-        // Distribute one clipboard line per selection when the counts match.
-        // Otherwise insert the whole clipboard text at each cursor.
-        if !self.selections.is_single() {
-            self.selections.merge_overlapping();
-        }
-        let lines: Vec<String> = new_text.split('\n').map(|s| s.to_string()).collect();
-        let count = self.selections.len();
-        if count > 1 && lines.len() == count {
-            let mut selections: Vec<CursorSelection> = self.selections.iter().copied().collect();
-            selections.sort_by_key(|sel| sel.start);
-            let edits: Vec<(Range<usize>, String)> = selections
-                .iter()
-                .zip(lines)
-                .map(|(sel, line)| (sel.start..sel.end, line))
-                .collect();
-            self.replace_text_in_ranges(&edits, window, cx);
-        } else {
-            self.replace_text_in_range_silent(None, &new_text, window, cx);
-        }
-        self.scroll_to(self.cursor(), None, cx);
     }
 
     /// The intent of a batch the caller did not label: inserting text at
@@ -3677,80 +3665,10 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.replay_history(false, window, cx);
     }
 
-    fn replay_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_editable() {
-            return;
-        }
-        let replay = if undo {
-            self.undo_manager.undo()
-        } else {
-            self.undo_manager.redo()
-        };
-        let Some(replay) = replay else {
-            return;
-        };
-        let token_aware = self.inline_tokens.is_some()
-            || replay
-                .changes
-                .iter()
-                .any(|change| change.token_delta.is_some());
-        let emit_events = self.emit_events;
-        let mut text_edits = Vec::with_capacity(replay.changes.len());
-        if token_aware {
-            self.emit_events = false;
-            self.last_input_edits.clear();
-        }
-        self.replaying_history = token_aware;
-        self.undo_manager.set_ignoring(true);
-        for change in &replay.changes {
-            let (range, text): (Range<usize>, &String) = if undo {
-                (change.new_range.into(), &change.old_text)
-            } else {
-                (change.old_range.into(), &change.new_text)
-            };
-            text_edits.push(InputTextEdit {
-                range: range.clone(),
-                replacement: text.to_owned().into(),
-            });
-            let range_utf16 = self.range_to_utf16(&range);
-            self.replace_text_in_range_silent(Some(range_utf16), text, window, cx);
-            self.replay_tokens(&range, text.len(), change.token_delta.as_deref(), undo);
-        }
-        self.restore_selections(replay.selections);
-        self.mode
-            .restore_auto_closed_pairs(replay.auto_closed_pairs.unwrap_or_default());
-        if token_aware {
-            // Token replay bypasses IME normalization; a stale marked range
-            // would otherwise describe text that no longer exists.
-            self.ime_marked_range = None;
-        }
-        self.undo_manager.set_ignoring(false);
-        self.replaying_history = false;
-        self.emit_events = emit_events;
-        if emit_events && !text_edits.is_empty() {
-            cx.emit(InputEvent::DetailedChange(InputTextChange {
-                edits: text_edits,
-                origin: if undo {
-                    InputTextChangeOrigin::Undo
-                } else {
-                    InputTextChangeOrigin::Redo
-                },
-            }));
-        }
-        if token_aware {
-            if emit_events {
-                self.emit_change(cx);
-            } else {
-                self.last_input_edits.clear();
-            }
-        }
-        cx.notify();
-    }
-
     /// Restore a set of selections captured in a transaction, clamping offsets
     /// to the current text length and out of tokens. `None` leaves the current
     /// selections as the replay left them.
-    fn restore_selections(&mut self, selections: Option<Vec<CursorSelection>>) {
+    pub(super) fn restore_selections(&mut self, selections: Option<Vec<CursorSelection>>) {
         let Some(selections) = selections else {
             return;
         };
@@ -4453,6 +4371,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         if M::is_context_menu_open(self, cx) {
             return;
         }
+        self.cancel_pending_paste(cx);
 
         M::hide_context_menu(self, cx);
         self.undo_manager.break_transaction_coalescing();
@@ -4824,6 +4743,12 @@ impl<M: InputModeKind> InputBaseState<M> {
         if !self.is_editable() || edits.is_empty() {
             return;
         }
+        if !self.committing_paste {
+            self.cancel_pending_paste(cx);
+        }
+        if !self.committing_history {
+            self.cancel_pending_history(cx);
+        }
 
         // Every edit invalidates provider responses for the previous document,
         // including deletion and indentation which do not trigger completion.
@@ -4891,10 +4816,10 @@ impl<M: InputModeKind> InputBaseState<M> {
         // Several edits reach the highlighter as one batch, so it reparses
         // once for the change instead of once per edit.
         let mut highlighter_edits = Vec::new();
-        // Token-aware history replay applies several replacements but emits one
-        // `Change` at the end, so its edits accumulate instead of being
-        // discarded with each silent replacement.
-        let accumulate_replay_edits = self.replaying_history && !self.emit_events;
+        // History replay can apply several replacements before emitting one `Change`,
+        // so its edits accumulate instead of being discarded with each silent replacement.
+        let accumulate_replay_edits =
+            (self.replaying_history || self.committing_history) && !self.emit_events;
         if !accumulate_replay_edits {
             self.last_input_edits.clear();
         }
@@ -4923,7 +4848,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                 .on_text_changed(&self.text, range, &Rope::from(*new_text), cx);
 
             let edit = super::mode::replacement_input_edit(&old_text, &self.text, range, new_text);
-            if self.emit_events || self.replaying_history {
+            if self.emit_events || self.replaying_history || self.committing_history {
                 self.last_input_edits.push((edit, self.text.clone()));
             }
 
@@ -5117,10 +5042,8 @@ impl<M: InputModeKind> InputBaseState<M> {
 
 impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = item.text()
-            && !self.handle_clipboard_paste(&text)
-        {
-            self.replace_text_in_range(None, &text, window, cx);
+        if self.is_editable() {
+            self.insert_clipboard(item, window, cx);
         }
     }
 
@@ -5357,10 +5280,10 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
 
         // Single-line path
         let old_text = self.text.clone();
-        // Token-aware history replay applies several replacements but emits one
-        // `Change` at the end, so its edits accumulate instead of being
-        // discarded with each silent replacement.
-        let accumulate_replay_edits = self.replaying_history && !self.emit_events;
+        // History replay can apply several replacements before emitting one `Change`,
+        // so its edits accumulate instead of being discarded with each silent replacement.
+        let accumulate_replay_edits =
+            (self.replaying_history || self.committing_history) && !self.emit_events;
         if !accumulate_replay_edits {
             self.last_input_edits.clear();
         }
@@ -5442,7 +5365,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         } else {
             super::mode::replacement_input_edit(&old_text, &self.text, &range, new_text)
         };
-        if self.emit_events || self.replaying_history {
+        if self.emit_events || self.replaying_history || self.committing_history {
             self.last_input_edits.push((edit, self.text.clone()));
         }
 

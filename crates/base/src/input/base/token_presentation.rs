@@ -209,7 +209,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             span: span.clone(),
             selected: selection.start < range.end && range.start < selection.end,
             disabled: self.disabled,
-            readonly: self.readonly || self.is_rewrapping(),
+            readonly: self.readonly || self.is_temporarily_readonly(),
             line_height,
             available_width: width,
         }

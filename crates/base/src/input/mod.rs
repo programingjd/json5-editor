@@ -30,6 +30,8 @@ mod editor;
 mod element;
 #[path = "editor/highlighting.rs"]
 mod highlighting;
+#[path = "base/history.rs"]
+mod history;
 #[path = "editor/indent.rs"]
 mod indent;
 #[path = "base/inline_tokens.rs"]
@@ -63,6 +65,8 @@ mod mask_pattern;
 mod mode;
 #[path = "base/movement.rs"]
 mod movement;
+#[path = "base/paste.rs"]
+mod paste;
 #[path = "base/preparation.rs"]
 mod preparation;
 #[path = "base/rewrap.rs"]
@@ -74,6 +78,8 @@ mod scrollbar_presentation;
 mod search;
 #[path = "base/selection.rs"]
 mod selection;
+pub use paste::{PasteTransform, PasteTransformStep, PasteTransformer};
+pub use history::HistoryReplay;
 #[path = "editor/spacers.rs"]
 mod spacers;
 #[path = "base/spelling.rs"]

@@ -1,5 +1,5 @@
 use gpui_kit::component::{
-    ActiveTheme as _, Colorize as _, Icon, Sizable as _, Size,
+    ActiveTheme as _, Colorize as _, Disableable as _, Icon, Sizable as _, Size,
     button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _},
     input::{
         AutoClosingPair, BracketPair, Editor, EditorState, SyntaxContext, TextDecoration,
@@ -19,8 +19,10 @@ mod convert_action;
 mod error_scrollbar;
 mod filename;
 mod info_dialogs;
+mod json5_format;
 mod overlay_frame;
 mod palette;
+mod paste_format;
 mod prepared_document;
 mod save_overlay;
 mod search_panel;
@@ -41,6 +43,7 @@ gpui_kit::actions!(
         PreviousSearchMatch,
         OpenFile,
         SaveFile,
+        IndentDocument,
         ConvertToJson,
         CollapseAllScopes,
         ExpandAllScopes,
@@ -151,6 +154,7 @@ impl Json5EditorApp {
             state.set_gutter_reserved_digits(Some(7), cx);
             state.set_gutter_line_number_font_size(Some(GUTTER_LINE_NUMBER_FONT_SIZE), cx);
             state.set_indent_guide_offset(px(-3.), cx);
+            state.set_clipboard_paste_transformer(paste_format::json5_paste_transformer);
             state.set_scrollbar_renderer(Some(Rc::new(move |context, window, cx| {
                 error_scrollbar::render(&editor_for_scrollbar, context, window, cx)
             })));
@@ -232,11 +236,28 @@ impl Json5EditorApp {
             });
             let conversion_observer = cx.observe(&convert_action, |_, _, cx| cx.notify());
             let mut was_rewrapping = false;
+            let mut was_pasting = false;
+            let mut was_history_busy = None;
             let layout_observer = cx.observe(&editor, move |_, editor, cx| {
-                let busy = editor.read(cx).is_rewrapping();
+                let state = editor.read(cx);
+                let busy = state.is_rewrapping();
                 if busy != was_rewrapping {
                     was_rewrapping = busy;
                     set_layout_busy(busy);
+                }
+                let paste_busy = state.is_paste_busy();
+                if paste_busy != was_pasting {
+                    was_pasting = paste_busy;
+                    set_paste_busy(paste_busy);
+                }
+                let history_busy = state.history_busy();
+                if history_busy != was_history_busy {
+                    was_history_busy = history_busy;
+                    set_history_busy(match history_busy {
+                        Some(gpui_kit::component::input::HistoryReplay::Undo) => "undo",
+                        Some(gpui_kit::component::input::HistoryReplay::Redo) => "redo",
+                        None => "",
+                    });
                 }
             });
             Self {
@@ -274,6 +295,23 @@ impl Json5EditorApp {
 
     fn modal_open(&self, cx: &App) -> bool {
         self.save_overlay.read(cx).is_open() || self.info_dialogs.read(cx).is_open()
+    }
+
+    fn indent(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open(cx) || self.convert_action.read(cx).is_busy() {
+            return;
+        }
+        self.editor.update(cx, |editor, cx| {
+            if !editor.is_editable() {
+                return;
+            }
+            let current = editor.text().to_string();
+            let formatted = json5_format::auto_indent(&current, 2);
+            if formatted != current {
+                editor.replace_all(formatted, window, cx);
+            }
+            editor.focus(window, cx);
+        });
     }
 
     fn change_scopes(&self, command: ScopeCommand, cx: &mut Context<Self>) {
@@ -376,6 +414,10 @@ impl Render for Json5EditorApp {
                 if !this.modal_open(cx) {
                     this.save(window, cx);
                 }
+            }))
+            .capture_action(cx.listener(|this, _: &IndentDocument, window, cx| {
+                cx.stop_propagation();
+                this.indent(window, cx);
             }))
             .capture_action(cx.listener(|this, _: &ConvertToJson, _, cx| {
                 cx.stop_propagation();
@@ -671,6 +713,24 @@ impl Render for Json5EditorApp {
                                                 )
                                             });
                                         }
+                                    })),
+                            )
+                            .content(
+                                Button::new("indent-json5")
+                                    .cursor_pointer()
+                                    .with_size(Size::Small)
+                                    .custom(button_style.clone())
+                                    .rounded(ButtonRounded::Size(px(4.)))
+                                    .icon(Icon::default().data(include_bytes!(
+                                        "../../../assets/icons/reformat-code.svg"
+                                    )))
+                                    .accessibility_label("Indent")
+                                    .tooltip_with(|window, cx| {
+                                        shortcuts::tooltip("Indent", shortcuts::INDENT, window, cx)
+                                    })
+                                    .disabled(self.convert_action.read(cx).is_busy())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.indent(window, cx);
                                     })),
                             )
                             .content(self.convert_action.clone())
@@ -1205,6 +1265,8 @@ extern "C" {
     fn is_mac_platform() -> bool;
     fn update_document_name(name: &str);
     fn set_layout_busy(busy: bool);
+    fn set_paste_busy(busy: bool);
+    fn set_history_busy(activity: &str);
     fn request_toggle_color_scheme();
     fn open_file_picker();
     fn request_open_document(name: &str, contents: &str);

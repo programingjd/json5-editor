@@ -67,6 +67,8 @@ export async function startEditor({ initialDocument = null } = {}) {
   });
 
   window.addEventListener('gpui-json5-layout-busy', (event) => indicators.layout(event.detail));
+  window.addEventListener('gpui-json5-paste-busy', (event) => indicators.indenting(event.detail));
+  window.addEventListener('gpui-json5-history-busy', (event) => indicators.replaying(event.detail));
   window.addEventListener('gpui-json5-filename', ({ detail: name }) => {
     document.title = `${name} — JSON5 Editor`;
   });

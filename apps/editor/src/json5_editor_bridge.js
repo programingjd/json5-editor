@@ -108,3 +108,11 @@ export function request_toggle_color_scheme() {
 export function set_layout_busy(busy) {
   window.dispatchEvent(new CustomEvent('gpui-json5-layout-busy', { detail: busy }));
 }
+
+export function set_paste_busy(busy) {
+  window.dispatchEvent(new CustomEvent('gpui-json5-paste-busy', { detail: busy }));
+}
+
+export function set_history_busy(activity) {
+  window.dispatchEvent(new CustomEvent('gpui-json5-history-busy', { detail: activity }));
+}

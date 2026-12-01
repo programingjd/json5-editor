@@ -12,8 +12,12 @@ mod body_toolbar;
 mod buttons;
 mod client;
 mod header_picker;
+#[path = "../../editor/src/json5_format.rs"]
+mod json5_format;
 #[path = "../../editor/src/palette.rs"]
 mod palette;
+#[path = "../../editor/src/paste_format.rs"]
+mod paste_format;
 mod query;
 mod request_date;
 mod request_defaults;

@@ -412,6 +412,12 @@
       "source": "https://intellij-icons.jetbrains.design/icons/JpaIcons/icons/newui/moveToAnotherChangelog.svg",
       "sha256": "05350b731663086a7c3153d788f1069e3d1bc54924f40b4691cd1c00c325acf1",
       "provider": "jetbrains"
+    },
+    {
+      "file": "icons/reformat-code.svg",
+      "source": "https://intellij-icons.jetbrains.design/icons/AllIcons/expui/actions/reformatCode.svg",
+      "sha256": "28ae353d10fc1733979d9839a68e4c05d7be44108036e1bcd59c13275f2e17ec",
+      "provider": "jetbrains"
     }
   ]
 }

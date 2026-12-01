@@ -7,6 +7,7 @@ use gpui_kit::{
 
 pub(super) const OPEN: &str = "Ctrl/Cmd+O";
 pub(super) const SAVE: &str = "Ctrl/Cmd+S";
+pub(super) const INDENT: &str = "Ctrl/Cmd+I";
 pub(super) const CONVERT: &str = "Ctrl/Cmd+J";
 pub(super) const COLLAPSE_ALL: &str = "Ctrl/Cmd+Shift+-";
 pub(super) const EXPAND_ALL: &str = "Ctrl/Cmd+Shift++ or Ctrl/Cmd+Shift+=";
@@ -63,6 +64,7 @@ pub(super) fn init(cx: &mut App) {
     accelerator(cx, "r", crate::OpenReplace, "Json5Editor");
     accelerator(cx, "o", crate::OpenFile, "Json5Editor");
     accelerator(cx, "s", crate::SaveFile, "Json5Editor");
+    accelerator(cx, "i", crate::IndentDocument, "Json5Editor");
     accelerator(cx, "j", crate::ConvertToJson, "Json5Editor");
     accelerator(cx, "shift--", crate::CollapseAllScopes, "Json5Editor");
     accelerator(cx, "shift-+", crate::ExpandAllScopes, "Json5Editor");
@@ -196,6 +198,7 @@ const SECTIONS: &[(&str, &[u8], &[Shortcut])] = &[
         &[
             Shortcut::new("Open file", OPEN),
             Shortcut::new("Download file", SAVE),
+            Shortcut::new("Indent document", INDENT),
             Shortcut::new("Convert to JSON", CONVERT),
         ],
     ),

@@ -4,6 +4,9 @@ use std::fmt::Write as _;
 use tree_sitter::{Node, Tree};
 
 pub(super) fn convert(tree: &Tree, source: &str, compact: bool) -> Result<String, String> {
+    if crate::parser::is_blank(source) {
+        return Ok(String::new());
+    }
     let root = tree.root_node();
     if root.has_error() {
         return Err("Cannot convert invalid JSON5 syntax".into());
