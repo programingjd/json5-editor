@@ -1,11 +1,14 @@
 use std::{rc::Rc, time::Duration};
 
+use gpui_base::LogicalStyledExt as _;
+
 use crate::{
     ActiveTheme, Colorize as _, Disableable, Icon, Placement, RoleOverride, Selectable, Sizable,
     Size, StyleSized, StyledExt,
     button::ButtonIcon,
     button::Caret,
     h_flex,
+    spinner::Spinner,
     styled::{FocusLine, focus_style},
     tooltip::{ManagedTooltipExt as _, Tooltip},
 };
@@ -38,6 +41,7 @@ impl From<Pixels> for ButtonRounded {
 pub struct ButtonCustomVariant {
     color: Hsla,
     foreground: Hsla,
+    hover_foreground: Option<Hsla>,
     shadow: bool,
     hover: Hsla,
     active: Hsla,
@@ -92,6 +96,7 @@ impl ButtonCustomVariant {
         Self {
             color: cx.theme().transparent,
             foreground: cx.theme().foreground,
+            hover_foreground: None,
             hover: cx.theme().transparent,
             active: cx.theme().transparent,
             shadow: false,
@@ -105,6 +110,12 @@ impl ButtonCustomVariant {
 
     pub fn foreground(mut self, color: Hsla) -> Self {
         self.foreground = color;
+        self
+    }
+
+    /// Set foreground color on hover, default is the [`foreground`](Self::foreground) color.
+    pub fn hover_foreground(mut self, color: Hsla) -> Self {
+        self.hover_foreground = Some(color);
         self
     }
 
@@ -181,6 +192,7 @@ pub struct Button {
 
     open: bool,
     toggled: Option<bool>,
+    expanded: Option<bool>,
     role: RoleOverride,
     variant: ButtonVariant,
     rounded: ButtonRounded,
@@ -232,6 +244,7 @@ impl Button {
             selected: false,
             open: false,
             toggled: None,
+            expanded: None,
             role: RoleOverride::default(),
             variant: ButtonVariant::default(),
             rounded: ButtonRounded::Medium,
@@ -418,6 +431,11 @@ impl Button {
         self
     }
 
+    pub fn aria_expanded(mut self, expanded: bool) -> Self {
+        self.expanded = Some(expanded);
+        self
+    }
+
     #[inline]
     fn shows_selected_style(&self) -> bool {
         self.selected || self.open
@@ -520,6 +538,8 @@ impl RenderOnce for Button {
         let tooltip_show_delay = self.tooltip_show_delay;
         let hover_group = self.hover_group;
         let hover_group_held = self.hover_group_held;
+        let (border_corners, border_edges) =
+            super::logical_corners_edges(self.border_corners, self.border_edges, cx);
         let mut base = self.base;
         let children = self.children;
         let instance_style = base.style().clone();
@@ -598,23 +618,17 @@ impl RenderOnce for Button {
                     }
                 }
             })
-            .when(self.border_corners.top_left, |this| {
-                this.rounded_tl(rounding)
-            })
-            .when(self.border_corners.top_right, |this| {
-                this.rounded_tr(rounding)
-            })
-            .when(self.border_corners.bottom_left, |this| {
-                this.rounded_bl(rounding)
-            })
-            .when(self.border_corners.bottom_right, |this| {
+            .when(border_corners.top_left, |this| this.rounded_tl(rounding))
+            .when(border_corners.top_right, |this| this.rounded_tr(rounding))
+            .when(border_corners.bottom_left, |this| this.rounded_bl(rounding))
+            .when(border_corners.bottom_right, |this| {
                 this.rounded_br(rounding)
             })
             .when(self.variant.is_default() || self.outline, |this| {
-                this.when(self.border_edges.left, |this| this.border_l_1())
-                    .when(self.border_edges.right, |this| this.border_r_1())
-                    .when(self.border_edges.top, |this| this.border_t_1())
-                    .when(self.border_edges.bottom, |this| this.border_b_1())
+                this.when(border_edges.left, |this| this.border_l_1())
+                    .when(border_edges.right, |this| this.border_r_1())
+                    .when(border_edges.top, |this| this.border_t_1())
+                    .when(border_edges.bottom, |this| this.border_b_1())
             })
             .when(!self.disabled && !selected, |this| {
                 this.border_color(normal_style.border)
@@ -657,7 +671,17 @@ impl RenderOnce for Button {
             .accessibility_label
             .clone()
             .or_else(|| self.label.clone());
+        // A loading button with no icon shows the spinner where an icon would sit.
+        let icon = self.icon.or_else(|| {
+            self.loading.then(|| {
+                ButtonIcon::from(
+                    Spinner::new()
+                        .when_some(self.loading_icon.clone(), |this, icon| this.icon(icon)),
+                )
+            })
+        });
         let content = h_flex()
+            .flex_row_dir(cx)
             .id("label")
             .size_full()
             .min_w_0()
@@ -672,7 +696,7 @@ impl RenderOnce for Button {
                 _ => this.gap_2(),
             })
             .refine_style(&self.content_style)
-            .when_some(self.icon, |this, icon| {
+            .when_some(icon, |this, icon| {
                 this.child(
                     icon.loading_icon(self.loading_icon)
                         .loading(self.loading)
@@ -732,6 +756,7 @@ impl RenderOnce for Button {
                 gpui::accesskit::Toggled::False
             })
         })
+        .when_some(self.expanded, |this, expanded| this.aria_expanded(expanded))
         .track_focus(&focus_handle)
         .tab_index(self.tab_index)
         .tab_stop(self.tab_stop)
@@ -743,14 +768,17 @@ impl RenderOnce for Button {
         // background changes nothing.
         .when(loading && !disabled, |this| this.opacity(0.8))
         .when(!disabled, |this| {
-            this.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            this.on_any_mouse_down(move |event, window, cx| {
+                // A press with any mouse button must not focus the button.
+                window.prevent_default();
+                if event.button != MouseButton::Left {
+                    return;
+                }
+
                 if loading {
                     cx.stop_propagation();
                     return;
                 }
-
-                // Avoid focus on mouse down.
-                window.prevent_default();
 
                 // Pressing a button must not start the window-level text selection.
                 crate::global_state::GlobalState::suppress_text_selection(cx);
@@ -1107,6 +1135,7 @@ impl ButtonVariant {
             Self::Link => cx.theme().link_hover,
             Self::Text => cx.theme().foreground,
             Self::Ghost => cx.theme().accent_foreground,
+            Self::Custom(colors) => colors.hover_foreground.unwrap_or(colors.foreground),
             _ => self.text_color(outline, cx),
         };
 

@@ -1,8 +1,8 @@
 use std::{panic::Location, rc::Rc};
 
-use crate::StyledExt;
+use crate::{InteractiveElementExt as _, StyledExt};
 
-use super::{Scrollbar, ScrollbarAxis, ScrollbarHandle};
+use super::{ScrollableMask, Scrollbar, ScrollbarAxis, ScrollbarHandle};
 use gpui::{
     App, Div, Element, ElementId, InteractiveElement, IntoElement, Overflow, ParentElement,
     PointRefinement, RenderOnce, ScrollHandle, Stateful, StatefulInteractiveElement,
@@ -123,7 +123,7 @@ where
         let content_id = (self.id.clone(), "content");
         let scrollbar_id = (self.id.clone(), "scrollbar");
 
-        let content = self
+        let mut content = self
             .element
             .id(content_id)
             .flex_none()
@@ -132,6 +132,15 @@ where
                 ScrollbarAxis::Horizontal => this.w_auto().min_w_full(),
                 ScrollbarAxis::Both => this.size_auto().min_size_full(),
             });
+        // The wrapper holds the caller's maximum size. Left on the content
+        // too, it would cap the content at the area's size on the scrolled
+        // axis, so nothing would overflow and the area would not scroll.
+        let max_size = &mut content.style().max_size;
+        match self.axis {
+            ScrollbarAxis::Vertical => max_size.height = None,
+            ScrollbarAxis::Horizontal => max_size.width = None,
+            ScrollbarAxis::Both => *max_size = Default::default(),
+        }
 
         // Keep the scroll area in the normal flow: its content size must
         // propagate to auto-sized ancestors (e.g. a Dialog that grows with
@@ -149,6 +158,7 @@ where
             })
             // On a single-axis area gpui otherwise remaps the other axis' delta
             // onto ours, so a purely horizontal swipe scrolls this vertically.
+            .lock_scroll_axis()
             .child(content);
 
         div()
@@ -156,7 +166,15 @@ where
             .size_full()
             .refine_style(&root_style)
             .relative()
+            .flex()
+            .map(|this| match self.axis {
+                ScrollbarAxis::Horizontal => this.flex_row(),
+                ScrollbarAxis::Vertical | ScrollbarAxis::Both => this.flex_col(),
+            })
             .child(scroll_area)
+            .when(self.axis == ScrollbarAxis::Horizontal, |this| {
+                this.child(ScrollableMask::vertical_wheel(&scroll_handle))
+            })
             .child(render_scrollbar(
                 scrollbar_id,
                 &scroll_handle,

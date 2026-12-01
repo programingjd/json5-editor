@@ -73,3 +73,81 @@ test('incremental syntax diagnostics recover after undoing an invalid edit', () 
   result.free();
   processor.free();
 });
+
+test('indent formatting preserves JSON5 syntax and is idempotent on comments', () => {
+  const processor = new DocumentProcessor();
+  processor.open('{\n// one\n// two\n/*\n  keep\nflush\n*/\na:1\n}').free();
+  const once = processor.save_formatted('indent');
+  assert.equal(once, '{\n  // one\n  // two\n  /*\n  keep\n  flush\n  */\n  a: 1\n}');
+  processor.open(once).free();
+  assert.equal(processor.save_formatted('indent'), once);
+  processor.free();
+});
+
+test('blank documents have no syntax diagnostics and convert to empty output', () => {
+  const processor = new DocumentProcessor();
+  try {
+    for (const source of ['', '   \n\t\r\n  ', '\uFEFF', '\uFEFF  \n']) {
+      const result = processor.open(source);
+      assert.deepEqual(JSON.parse(result.diagnostics()), []);
+      assert.equal(result.highlights().length, 0);
+      assert.equal(result.folds().length, 0);
+      assert.equal(result.brackets().length, 0);
+      result.free();
+      assert.equal(processor.convert_to_json(false), '');
+      assert.equal(processor.convert_to_json(true), '');
+    }
+  } finally {
+    processor.free();
+  }
+});
+
+test('clearing the document clears diagnostics and preserves incremental error recovery', () => {
+  const processor = new DocumentProcessor();
+  try {
+    processor.open('{a: 1}').free();
+    let result = processor.apply_edits(JSON.stringify([edit(processor.view(), 0, processor.view().length, '')]));
+    assert.deepEqual(JSON.parse(result.diagnostics()), []);
+    result.free();
+    assert.equal(processor.convert_to_json(false), '');
+
+    result = processor.apply_edits(JSON.stringify([edit(processor.view(), 0, 0, '   \n  ')]));
+    assert.deepEqual(JSON.parse(result.diagnostics()), []);
+    result.free();
+    assert.equal(processor.convert_to_json(false), '');
+
+    result = processor.apply_edits(JSON.stringify([edit(processor.view(), processor.view().length, 0, '{')]));
+    assert.ok(JSON.parse(result.diagnostics()).length > 0);
+    result.free();
+    assert.throws(() => processor.convert_to_json(false), /Cannot convert invalid JSON5 syntax/);
+
+    result = processor.apply_edits(JSON.stringify([edit(processor.view(), processor.view().length, 0, '}')]));
+    assert.deepEqual(JSON.parse(result.diagnostics()), []);
+    result.free();
+    assert.equal(processor.convert_to_json(false), '{}');
+  } finally {
+    processor.free();
+  }
+});
+
+test('non-empty comment-only and invalid characters still report syntax errors', () => {
+  const processor = new DocumentProcessor();
+  try {
+    for (const source of ['// comment\n', '/* comment */', '\u200B']) {
+      const result = processor.open(source);
+      assert.ok(JSON.parse(result.diagnostics()).length > 0);
+      result.free();
+      assert.throws(() => processor.convert_to_json(false), /Cannot convert invalid JSON5 syntax/);
+    }
+
+    processor.open('\u0085').free();
+    assert.throws(() => processor.convert_to_json(false), /Cannot convert invalid JSON5 syntax/);
+    processor.open('').free();
+    const nel = processor.apply_edits(JSON.stringify([edit('', 0, 0, '\u0085')]));
+    assert.ok(JSON.parse(nel.diagnostics()).length > 0);
+    nel.free();
+    assert.throws(() => processor.convert_to_json(false), /Cannot convert invalid JSON5 syntax/);
+  } finally {
+    processor.free();
+  }
+});

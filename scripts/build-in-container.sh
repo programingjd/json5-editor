@@ -8,14 +8,14 @@ case "$BUILD_PROFILE" in
     *) echo 'Expected release or dev build profile.' >&2; exit 1 ;;
 esac
 
-rustup update nightly --no-self-update
-rustup target add wasm32-unknown-unknown --toolchain nightly
+rustup update stable --no-self-update
+rustup target add wasm32-unknown-unknown --toolchain stable
 wasm-opt --version
 wasm-bindgen --version
 
 build_module() {
     local package="$1" module="$2" output="$3"
-    cargo +nightly rustc --locked --profile "$BUILD_PROFILE" \
+    cargo +stable rustc --locked --profile "$BUILD_PROFILE" \
         -p "$package" \
         -- -C link-arg=-zstack-size=8388608
     wasm-bindgen "/target/wasm32-unknown-unknown/$ARTIFACT_DIRECTORY/$module.wasm" \
@@ -31,7 +31,11 @@ build_module() {
     fi
 }
 
-build_module json5-web-editor gpui_json5_editor_web /workspace/standalone/editor/src/wasm
+case "${2:-editor}" in
+    editor) build_module json5-web-editor gpui_json5_editor_web /workspace/standalone/editor/src/wasm ;;
+    http_client) build_module http_client gpui_http_client_web /workspace/standalone/http_client/src/wasm ;;
+    *) echo 'Expected editor or http_client.' >&2; exit 1 ;;
+esac
 build_module gpui-json5-processor gpui_json5_processor /workspace/standalone/editor/src/worker-wasm
 
-cargo +nightly run --locked --target host-tuple --manifest-path /workspace/standalone/tools/sbom/Cargo.toml -- /workspace/standalone
+cargo +stable run --locked --target host-tuple --manifest-path /workspace/standalone/tools/sbom/Cargo.toml -- /workspace/standalone

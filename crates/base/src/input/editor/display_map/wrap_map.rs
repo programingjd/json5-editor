@@ -4,7 +4,7 @@ use gpui::{App, Font, Pixels};
 use ropey::Rope;
 
 use super::fold_map::FoldMap;
-use super::text_wrapper::{LineItem, TextWrapper, WrapDisplayPoint, WrappingIndent};
+use super::text_wrapper::{FontSpan, LineItem, TextWrapper, WrapDisplayPoint, WrappingIndent};
 use super::{BufferPoint, WrapPoint};
 use crate::input::RopeExt;
 
@@ -19,10 +19,10 @@ impl WrapMap {
         }
     }
 
-    pub(super) fn from_prepared(job: super::RewrapJob) -> Self {
-        Self {
-            wrapper: job.into_wrapper(),
-        }
+    pub(super) fn from_prepared(job: super::RewrapJob, prev_version: usize) -> Self {
+        let mut wrapper = job.into_wrapper();
+        wrapper.ensure_version_past(prev_version);
+        Self { wrapper }
     }
 
     #[inline]
@@ -96,6 +96,7 @@ impl WrapMap {
         cx: &mut App,
     ) {
         self.wrapper.adjust_inline_metrics(range, new_text.len());
+        self.wrapper.adjust_font_spans(range, new_text.len());
         // The first prepaint supplies the input's actual font.
         if !self.wrapper.is_prepared() {
             self.wrapper.set_default_text(changed_text);
@@ -112,6 +113,10 @@ impl WrapMap {
         self.wrapper.set_inline_metrics(metrics, cx)
     }
 
+    pub(super) fn set_font_spans(&mut self, spans: std::rc::Rc<[FontSpan]>, cx: &mut App) {
+        self.wrapper.set_font_spans(spans, cx);
+    }
+
     pub(super) fn on_layout_changed(&mut self, wrap_width: Option<Pixels>, cx: &mut App) -> bool {
         self.wrapper.set_wrap_width(wrap_width, cx)
     }
@@ -122,6 +127,14 @@ impl WrapMap {
         cx: &mut App,
     ) -> bool {
         self.wrapper.set_wrapping_indent(wrapping_indent, cx)
+    }
+
+    pub(super) fn set_tab_size(&mut self, tab_size: usize, cx: &mut App) -> bool {
+        self.wrapper.set_tab_size(tab_size, cx)
+    }
+
+    pub(super) fn prepare_wrap_width(&mut self, wrap_width: Pixels) {
+        self.wrapper.prepare_wrap_width(wrap_width);
     }
 
     pub(super) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) -> bool {

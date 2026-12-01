@@ -5,9 +5,9 @@ import { licenseArchive } from './license-archive.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const archives = [
-  ['extensions/dist', 'chrome-extension-unpacked.zip'],
-  ['extensions/dist-firefox', 'firefox-extension-unpacked.zip'],
-  ['www/dist', 'standalone.zip'],
+  ['extensions/editor/dist', 'chrome-extension-unpacked.zip'],
+  ['extensions/editor/dist-firefox', 'firefox-extension-unpacked.zip'],
+  ['editor/dist', 'standalone.zip'],
 ];
 
 async function collectFiles(directory, prefix = '', files = new Map()) {

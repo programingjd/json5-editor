@@ -1,20 +1,77 @@
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use instant::Instant;
+
 use gpui::{
     App, Axis, BorderStyle, Bounds, ContentMask, Edges, Element, ElementId, GlobalElementId,
-    Hitbox, Hsla, InteractiveElement as _, IntoElement, IsZero as _, LayoutId, PaintQuad,
-    ParentElement as _, Point, Position, ScrollHandle, ScrollWheelEvent,
+    Hitbox, Hsla, InteractiveElement as _, IntoElement, IsZero as _, LayoutId, OngoingScroll,
+    PaintQuad, ParentElement as _, Point, Position, ScrollDelta, ScrollHandle, ScrollWheelEvent,
     StatefulInteractiveElement as _, Style, StyleRefinement, Styled as _, Window, div, px,
     relative,
 };
 use gpui::{Corners, Pixels};
 
-use crate::{AxisExt, ScrollbarHandle, StyledExt as _};
+use crate::{AxisExt, OngoingScrollExt as _, ScrollbarHandle, StyledExt as _};
 
+thread_local! {
+    static LAST_HORIZONTAL_SCROLL_CLAIM: Cell<Option<HorizontalScrollClaim>> =
+        const { Cell::new(None) };
+}
+
+/// Offsets closer than this count as unchanged, so a sub-pixel residue left at
+/// an edge does not read as room to scroll.
+const CLAIM_EPSILON: Pixels = px(0.5);
+
+/// A scroll step that a horizontal [`ScrollableMask`] used to move its content.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HorizontalScrollClaim {
+    /// When the step was handled.
+    at: Instant,
+    /// How far the content moved: positive moves it right (reveals what is on
+    /// the left), negative moves it left.
+    delta_x: Pixels,
+}
+
+impl HorizontalScrollClaim {
+    /// When the step was handled.
+    pub fn at(&self) -> Instant {
+        self.at
+    }
+
+    /// How far the content moved: positive moves it right, negative moves it left.
+    pub fn delta_x(&self) -> Pixels {
+        self.delta_x
+    }
+}
+
+/// The last scroll step a horizontal [`ScrollableMask`] used to move its
+/// content, i.e. one that changed the clamped offset rather than pushing
+/// against an edge.
+///
+/// Hosts that put their own pan gesture over GPUI content (e.g. a swipe that
+/// opens a side drawer on mobile) use it to let a horizontal strip such as a
+/// markdown table scroll first: while the strip still has room in the swipe's
+/// direction it claims the swipe; once it reaches that edge the claims stop and
+/// the host may take over. Read on the thread that dispatches input.
+pub fn last_horizontal_scroll_claim() -> Option<HorizontalScrollClaim> {
+    LAST_HORIZONTAL_SCROLL_CLAIM.get()
+}
+
+/// Default element id for a mask: the call site, so two masks built in
+/// different places never share their per-gesture axis lock.
 #[inline]
 #[track_caller]
 fn caller_id() -> ElementId {
     ElementId::CodeLocation(*std::panic::Location::caller())
 }
 
+/// A horizontal scroll viewport that only consumes horizontal wheel deltas.
+///
+/// GPUI's native `overflow_x_scroll` maps vertical wheel input onto horizontal
+/// scrolling when there is no vertical overflow. This wrapper keeps the visual
+/// clipping and scroll offset, while delegating wheel input to [`ScrollableMask`]
+/// so vertical wheel events can continue bubbling to the parent scroller.
 pub(crate) fn horizontal_scroll_area(
     id: impl Into<ElementId>,
     scroll_handle: &ScrollHandle,
@@ -57,6 +114,20 @@ pub(crate) fn horizontal_scroll_area(
         .child(frame)
 }
 
+/// Keeps a rounded scroll viewport's corners clean at every scroll offset.
+///
+/// GPUI clips children with a rectangular content mask, so content scrolled
+/// under a rounded frame paints square into the corner notches — the regions
+/// inside the frame's rect corners but outside its border arcs. Rounding the
+/// content itself (e.g. a table's first row) only helps while its own corners
+/// sit at the viewport corners; once the content scrolls, the clipped edge
+/// meets the notch square again. The cover fills each notch with the backdrop
+/// color, which reads as a rounded clip. The frame's own border needs no help:
+/// gpui paints an element's border after its children, so it already draws
+/// over both the scrolled content and these covers.
+///
+/// Like [`ScrollableMask`], it must be a sibling of the scrolled element so it
+/// does not move with the scroll offset.
 pub struct RoundedFrameCover {
     corner_radii: Corners<Option<gpui::AbsoluteLength>>,
     backdrop: Option<Hsla>,
@@ -64,6 +135,7 @@ pub struct RoundedFrameCover {
 }
 
 impl RoundedFrameCover {
+    /// A frame with the same radius on all four corners.
     pub fn uniform(radius: Pixels) -> Self {
         let radius = Some(radius.into());
         Self {
@@ -78,11 +150,19 @@ impl RoundedFrameCover {
         }
     }
 
+    /// The frame's border width, when the cover is a child of the bordered
+    /// element itself: the cover's bounds are then the content box, so the
+    /// painted notches are grown outward by this width to reach the border
+    /// box. The border itself needs no repaint — gpui paints an element's
+    /// border after its children, so the frame's own border already draws
+    /// over the covers.
     pub fn frame_border(mut self, width: Pixels) -> Self {
         self.frame_border = width;
         self
     }
 
+    /// The color behind the frame, used to fill the corner notches.
+    /// Defaults to the theme background.
     pub fn backdrop(mut self, color: Hsla) -> Self {
         self.backdrop = Some(color);
         self
@@ -209,6 +289,9 @@ impl Element for RoundedFrameCover {
     }
 }
 
+/// The notch at one frame corner: the square of side `radius` anchored at
+/// `corner`, minus the quarter disc of the border arc. `x_dir`/`y_dir` point
+/// from the corner toward the frame's inside (`±1`).
 fn corner_notch_path(
     corner: Point<Pixels>,
     x_dir: f32,
@@ -240,29 +323,80 @@ fn corner_notch_path(
     builder.build().ok()
 }
 
+/// Make a scrollable mask element to cover the parent view with the mouse wheel event listening.
+///
+/// When the mouse wheel is scrolled, will move the `scroll_handle` scrolling with the `axis` direction.
+/// You can use this `scroll_handle` to control what you want to scroll.
+/// This is only can handle once axis scrolling.
+///
+/// Axis-dominant wheel events are consumed in the capture phase, so the mask
+/// wins over ancestor scrollers (e.g. `gpui::list`) that register their
+/// listeners after their children; events dominated by the other axis keep
+/// propagating. The mask stays inert while occluded.
+///
+/// Dominance is decided per gesture, not per event: a precise (trackpad) delta
+/// locks onto the axis its gesture started on, so mid-swipe wobble cannot flip
+/// which mask consumes the events. Line deltas keep the per-event comparison.
+///
+/// At the scroll edge the two axes differ, matching platform scrollers:
+/// a vertical mask hands the event over to the ancestor scroller (CSS
+/// `overscroll-behavior: auto` chaining), while a horizontal mask keeps
+/// consuming it — a bubbled horizontal delta would get mapped onto a
+/// vertical-only ancestor by gpui's own wheel listener (see #2468).
+///
+/// A mouse wheel has no horizontal axis, so a horizontal mask leaves it to the
+/// parent. Over a native horizontal scroller, [`Self::vertical_wheel`] scrolls
+/// sideways with it instead.
 pub struct ScrollableMask<H: ScrollbarHandle + Clone = ScrollHandle> {
     axis: Axis,
     id: ElementId,
     scroll_handle: H,
+    /// Only turn a plain wheel's vertical lines into horizontal scrolling,
+    /// leaving every other event to the scroller below.
+    vertical_wheel: bool,
     debug: Option<Hsla>,
 }
 
 impl<H: ScrollbarHandle + Clone> ScrollableMask<H> {
+    /// Create a new scrollable mask element.
     #[track_caller]
     pub fn new(axis: Axis, scroll_handle: &H) -> Self {
         Self {
             scroll_handle: scroll_handle.clone(),
             axis,
             id: caller_id(),
+            vertical_wheel: false,
             debug: None,
         }
     }
 
+    /// Create a mask over a native horizontal scroller — one with
+    /// `overflow_x_scroll` and a locked scroll axis, such as a strip of tabs —
+    /// that scrolls it sideways with a plain mouse wheel's vertical lines, the
+    /// only axis such a wheel has.
+    ///
+    /// Once the scroller cannot move that way, the wheel goes on to the parent,
+    /// so a page still scrolls past the strip. Trackpad gestures and
+    /// horizontal wheels are left to the scroller, with its own axis lock and
+    /// bounce.
+    #[track_caller]
+    pub fn vertical_wheel(scroll_handle: &H) -> Self {
+        Self {
+            vertical_wheel: true,
+            ..Self::new(Axis::Horizontal, scroll_handle)
+        }
+    }
+
+    /// Set a specific element id, default is the [`std::panic::Location::caller`].
+    ///
+    /// Only needed when one call site creates several masks of the same axis,
+    /// which would otherwise share their gesture axis lock.
     pub fn id(mut self, id: impl Into<ElementId>) -> Self {
         self.id = id.into();
         self
     }
 
+    /// Enable the debug border, to show the mask bounds.
     #[allow(dead_code)]
     pub fn debug(mut self) -> Self {
         self.debug = Some(gpui::yellow());
@@ -305,8 +439,12 @@ impl<H: ScrollbarHandle + Clone> Element for ScrollableMask<H> {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
-        // Set the layout style relative to the table view to get same size.
+        // Cover the parent whatever its layout: pinned to its top-left corner
+        // rather than left at a static position that depends on whether the
+        // parent stacks its children in a column or a row.
         style.position = Position::Absolute;
+        style.inset.top = px(0.).into();
+        style.inset.left = px(0.).into();
         style.flex_grow = 1.0;
         style.flex_shrink = 1.0;
         style.size.width = relative(1.).into();
@@ -324,21 +462,12 @@ impl<H: ScrollbarHandle + Clone> Element for ScrollableMask<H> {
         window: &mut Window,
         _: &mut App,
     ) -> Self::PrepaintState {
-        // Move y to bounds height to cover the parent view.
-        let cover_bounds = Bounds {
-            origin: Point {
-                x: bounds.origin.x,
-                y: bounds.origin.y - bounds.size.height,
-            },
-            size: bounds.size,
-        };
-
-        window.insert_hitbox(cover_bounds, gpui::HitboxBehavior::Normal)
+        window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)
     }
 
     fn paint(
         &mut self,
-        _: Option<&GlobalElementId>,
+        global_id: Option<&GlobalElementId>,
         _: Option<&gpui::InspectorElementId>,
         _: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
@@ -347,8 +476,18 @@ impl<H: ScrollbarHandle + Clone> Element for ScrollableMask<H> {
         _: &mut App,
     ) {
         let is_horizontal = self.axis.is_horizontal();
+        let vertical_wheel = self.vertical_wheel;
         let line_height = window.line_height();
         let bounds = hitbox.bounds;
+        let ongoing_scroll = global_id
+            .map(|global_id| {
+                window.with_element_state::<Rc<RefCell<OngoingScroll>>, _>(global_id, |state, _| {
+                    let state = state.unwrap_or_default();
+                    (state.clone(), state)
+                })
+            })
+            .unwrap_or_default();
+
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if let Some(color) = self.debug {
                 window.paint_quad(PaintQuad {
@@ -365,6 +504,7 @@ impl<H: ScrollbarHandle + Clone> Element for ScrollableMask<H> {
                 let view_id = window.current_view();
                 let scroll_handle = self.scroll_handle.clone();
                 let hitbox_id = hitbox.id;
+                let ongoing_scroll = ongoing_scroll.clone();
 
                 move |event: &ScrollWheelEvent, phase, window, cx| {
                     // Handle in the capture phase: ancestor scrollers such as
@@ -383,6 +523,51 @@ impl<H: ScrollbarHandle + Clone> Element for ScrollableMask<H> {
 
                     let mut offset = scroll_handle.offset();
                     let mut delta = event.delta.pixel_delta(line_height);
+
+                    // A plain mouse wheel's vertical lines move the scroller
+                    // sideways; once it is at its edge the parent scrolls
+                    // instead, as for a vertical mask.
+                    if vertical_wheel {
+                        let ScrollDelta::Lines(lines) = event.delta else {
+                            return;
+                        };
+                        if lines.x != 0. || lines.y == 0. || !lines.y.is_finite() {
+                            return;
+                        }
+                        let axis_max = (scroll_handle.content_size().width
+                            - scroll_handle.viewport_bounds().size.width)
+                            .max(px(0.));
+                        let current = offset.x.clamp(-axis_max, px(0.));
+                        let new_offset = (current + delta.y).clamp(-axis_max, px(0.));
+                        if new_offset == current {
+                            return;
+                        }
+
+                        offset.x = new_offset;
+                        scroll_handle.set_offset(offset);
+                        cx.notify(view_id);
+                        cx.stop_propagation();
+                        return;
+                    }
+
+                    // With nothing to scroll sideways, a swipe that moves
+                    // vertically at all belongs to the parent scroller.
+                    if is_horizontal
+                        && !delta.y.is_zero()
+                        && scroll_handle.content_size().width
+                            <= scroll_handle.viewport_bounds().size.width
+                    {
+                        return;
+                    }
+
+                    // Lock the gesture to the axis it started on, so a diagonal
+                    // trackpad swipe cannot flip which mask consumes it from one
+                    // event to the next. Line deltas carry no touch phase.
+                    if event.delta.precise() {
+                        ongoing_scroll
+                            .borrow_mut()
+                            .lock_axis(&mut delta, event.touch_phase);
+                    }
 
                     // Limit for only one way scrolling at same time.
                     // When use MacBook touchpad we may get both x and y delta,
@@ -418,6 +603,24 @@ impl<H: ScrollbarHandle + Clone> Element for ScrollableMask<H> {
                         cx.notify(view_id);
                         cx.stop_propagation();
                         return;
+                    }
+
+                    // Record whether this step actually moves the content
+                    // (see [`last_horizontal_scroll_claim`]). The current offset
+                    // is clamped for comparison only: the next offset must use
+                    // the raw value, which may sit past the edge until prepaint.
+                    if !delta.x.is_zero() {
+                        let axis_max = (scroll_handle.content_size().width
+                            - scroll_handle.viewport_bounds().size.width)
+                            .max(px(0.));
+                        let current = offset.x.clamp(-axis_max, px(0.));
+                        let moved = (offset.x + delta.x).clamp(-axis_max, px(0.)) - current;
+                        if moved.abs() >= CLAIM_EPSILON {
+                            LAST_HORIZONTAL_SCROLL_CLAIM.set(Some(HorizontalScrollClaim {
+                                at: Instant::now(),
+                                delta_x: moved,
+                            }));
+                        }
                     }
 
                     offset.x += delta.x;

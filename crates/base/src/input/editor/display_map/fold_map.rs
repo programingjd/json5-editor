@@ -31,7 +31,12 @@ pub(super) struct FoldMap {
 
     needs_rebuild: bool,
 
+    /// Bumped whenever the folded ranges change.
+    version: usize,
+
     cached_wrap_row_count: usize,
+
+    cached_wrap_version: Option<usize>,
 }
 
 impl FoldMap {
@@ -44,13 +49,16 @@ impl FoldMap {
             folded: Vec::new(),
             folded_prefix_ends: Vec::new(),
             needs_rebuild: true,
+            version: 0,
             cached_wrap_row_count: 0,
+            cached_wrap_version: None,
         }
     }
 
     pub(super) fn mark_dirty_with_wrap_count(&mut self, wrap_row_count: usize) {
         self.needs_rebuild = true;
         self.cached_wrap_row_count = wrap_row_count;
+        self.cached_wrap_version = None;
     }
 
     pub(super) fn display_row_count(&self) -> usize {
@@ -137,6 +145,7 @@ impl FoldMap {
         self.candidates = candidates;
 
         // Remove any folded ranges that are no longer in candidates
+        let prev_folded = self.folded.clone();
         self.folded.retain_mut(|fold| {
             let Ok(index) = self
                 .candidates
@@ -147,6 +156,9 @@ impl FoldMap {
             *fold = self.candidates[index];
             true
         });
+        if self.folded != prev_folded {
+            self.version = self.version.wrapping_add(1);
+        }
         self.needs_rebuild = true;
     }
 
@@ -169,6 +181,7 @@ impl FoldMap {
         // Keep an affected fold only while the parser still reports its
         // opening line as a fold candidate. Refresh its end line so harmless
         // edits on the closing line don't unfold it or leave stale bounds.
+        let prev_folded = self.folded.clone();
         self.folded.retain(|fold| {
             let updated = new_candidates
                 .iter()
@@ -183,6 +196,9 @@ impl FoldMap {
             {
                 *fold = *updated;
             }
+        }
+        if self.folded != prev_folded {
+            self.version = self.version.wrapping_add(1);
         }
 
         // Add new candidates
@@ -204,10 +220,12 @@ impl FoldMap {
             {
                 self.folded.insert(index, self.candidates[candidate]);
                 self.needs_rebuild = true;
+                self.version = self.version.wrapping_add(1);
             }
         } else if let Ok(index) = index {
             self.folded.remove(index);
             self.needs_rebuild = true;
+            self.version = self.version.wrapping_add(1);
         }
     }
 
@@ -244,6 +262,12 @@ impl FoldMap {
         &self.candidates
     }
 
+    /// A number that changes whenever the folded ranges change.
+    #[inline]
+    pub(super) fn version(&self) -> usize {
+        self.version
+    }
+
     #[inline]
     pub(super) fn folded_ranges(&self) -> &[FoldRange] {
         &self.folded
@@ -251,14 +275,20 @@ impl FoldMap {
 
     #[inline]
     pub(super) fn clear_folds(&mut self) {
-        self.folded.clear();
-        self.folded_prefix_ends.clear();
-        self.needs_rebuild = true;
+        if !self.folded.is_empty() {
+            self.folded.clear();
+            self.folded_prefix_ends.clear();
+            self.needs_rebuild = true;
+            self.version = self.version.wrapping_add(1);
+        }
     }
 
     pub(super) fn fold_all(&mut self) {
-        self.folded.clone_from(&self.candidates);
-        self.needs_rebuild = true;
+        if self.folded != self.candidates {
+            self.folded.clone_from(&self.candidates);
+            self.needs_rebuild = true;
+            self.version = self.version.wrapping_add(1);
+        }
     }
 
     pub(super) fn set_scope_folded(
@@ -314,6 +344,9 @@ impl FoldMap {
             self.folded.len() != before
         };
         self.needs_rebuild |= changed;
+        if changed {
+            self.version = self.version.wrapping_add(1);
+        }
         changed
     }
 
@@ -327,6 +360,9 @@ impl FoldMap {
         // them with the refreshed candidates in `merge_candidates_for_edit`.
         // This lets edits to a closing line update its bounds without
         // expanding the scope while the parser catches up.
+        if line_delta != 0 && !self.folded.is_empty() {
+            self.version = self.version.wrapping_add(1);
+        }
         if line_delta != 0 {
             for fold in &mut self.folded {
                 if fold.start_line > edit_end_line {
@@ -358,13 +394,18 @@ impl FoldMap {
 
     pub(super) fn rebuild(&mut self, wrap_map: &WrapMap) {
         let wrap_row_count = wrap_map.wrap_row_count();
+        let wrap_version = wrap_map.wrapper().version();
 
         // Performance optimization: skip rebuild if nothing changed
-        if !self.needs_rebuild && wrap_row_count == self.cached_wrap_row_count {
+        if !self.needs_rebuild
+            && wrap_row_count == self.cached_wrap_row_count
+            && self.cached_wrap_version == Some(wrap_version)
+        {
             return;
         }
 
         self.cached_wrap_row_count = wrap_row_count;
+        self.cached_wrap_version = Some(wrap_version);
 
         self.folded_prefix_ends.clear();
         let mut last_end = 0;

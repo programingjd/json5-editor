@@ -1,3 +1,7 @@
+use std::ops::Range;
+
+use gpui::SharedString;
+
 use super::auto_close::AutoClosedPairs;
 use crate::input::change::Change;
 
@@ -40,8 +44,14 @@ struct PendingTransaction {
     auto_closed_pairs_after: Option<AutoClosedPairs>,
 }
 
+pub(crate) struct ReplayChange {
+    pub(super) range: Range<usize>,
+    pub(super) replacement: SharedString,
+    pub(super) token_delta: Option<Box<super::inline_tokens::TokenDelta>>,
+}
+
 pub(crate) struct Replay {
-    pub(super) changes: Vec<Change>,
+    pub(super) changes: Vec<ReplayChange>,
     pub(super) selections: Option<Vec<CursorSelection>>,
     pub(super) auto_closed_pairs: Option<AutoClosedPairs>,
 }
@@ -55,6 +65,7 @@ pub(crate) struct UndoManager {
     pending: Option<PendingTransaction>,
     pending_intent: Option<EditIntent>,
     coalescing_boundary: bool,
+    generation: u64,
 }
 
 impl UndoManager {
@@ -67,6 +78,7 @@ impl UndoManager {
             pending: None,
             pending_intent: None,
             coalescing_boundary: false,
+            generation: 0,
         }
     }
 
@@ -157,6 +169,7 @@ impl UndoManager {
             return;
         }
 
+        self.generation = self.generation.wrapping_add(1);
         self.redo_transactions.clear();
         let can_coalesce = !self.coalescing_boundary
             && intent != EditIntent::Atomic
@@ -275,7 +288,7 @@ impl UndoManager {
         self.coalescing_boundary = true;
     }
 
-    fn commit_all_transactions(&mut self) {
+    pub(super) fn commit_all_transactions(&mut self) {
         if self.transaction_depth == 0 {
             return;
         }
@@ -301,13 +314,36 @@ impl UndoManager {
         self.pending = None;
         self.pending_intent = None;
         self.coalescing_boundary = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub(super) fn history_generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(super) fn peek_undo(&self) -> Option<&[Change]> {
+        self.undo_transactions.last().map(|t| t.changes.as_slice())
+    }
+
+    pub(super) fn peek_redo(&self) -> Option<&[Change]> {
+        self.redo_transactions.last().map(|t| t.changes.as_slice())
     }
 
     pub(super) fn undo(&mut self) -> Option<Replay> {
         self.commit_all_transactions();
         let transaction = self.undo_transactions.pop()?;
+        self.generation = self.generation.wrapping_add(1);
         let replay = Replay {
-            changes: transaction.changes.iter().rev().cloned().collect(),
+            changes: transaction
+                .changes
+                .iter()
+                .rev()
+                .map(|change| ReplayChange {
+                    range: change.new_range.into(),
+                    replacement: change.old_text.clone().into(),
+                    token_delta: change.token_delta.clone(),
+                })
+                .collect(),
             selections: transaction.selections_before.clone(),
             auto_closed_pairs: transaction.auto_closed_pairs_before.clone(),
         };
@@ -319,8 +355,17 @@ impl UndoManager {
     pub(super) fn redo(&mut self) -> Option<Replay> {
         self.commit_all_transactions();
         let transaction = self.redo_transactions.pop()?;
+        self.generation = self.generation.wrapping_add(1);
         let replay = Replay {
-            changes: transaction.changes.clone(),
+            changes: transaction
+                .changes
+                .iter()
+                .map(|change| ReplayChange {
+                    range: change.old_range.into(),
+                    replacement: change.new_text.clone().into(),
+                    token_delta: change.token_delta.clone(),
+                })
+                .collect(),
             selections: transaction.selections_after.clone(),
             auto_closed_pairs: transaction.auto_closed_pairs_after.clone(),
         };

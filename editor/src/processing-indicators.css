@@ -161,8 +161,8 @@
 
 #parser-busy {
   position: fixed;
-  top: 8px;
-  right: 12px;
+  top: calc(var(--editor-top, 0px) + 8px);
+  left: max(var(--editor-left, 0px), calc(var(--editor-left, 0px) + var(--editor-width, 100vw) - 36px));
   z-index: 1;
   display: grid;
   place-items: center;

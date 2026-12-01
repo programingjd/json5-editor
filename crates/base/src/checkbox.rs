@@ -8,10 +8,14 @@ use gpui::{
 };
 use smallvec::SmallVec;
 
-use crate::{RoleOverride, StateStyle, StyledExt as _, TestSupportExt as _};
+use crate::{
+    RoleOverride, StateStyle, StyledExt as _, TestSupportExt as _,
+    a11y_disabled::A11yDisabledExt as _,
+};
 
 type ChangeHandler = Rc<dyn Fn(CheckboxState, &ClickEvent, &mut Window, &mut App)>;
 
+/// The semantic value exposed by an unstyled [`Checkbox`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CheckboxState {
     #[default]
@@ -37,6 +41,10 @@ impl CheckboxState {
     }
 }
 
+/// An unstyled checkbox that owns toggle, focus, keyboard, and accessibility behavior.
+///
+/// The application owns all layout and visual state rendering. Child elements can
+/// present the check mark, indeterminate mark, label, or any other design-system UI.
 #[derive(IntoElement)]
 pub struct Checkbox {
     id: ElementId,
@@ -55,6 +63,7 @@ pub struct Checkbox {
 }
 
 impl Checkbox {
+    /// Creates an unchecked checkbox with a stable element identifier.
     pub fn new(id: impl Into<ElementId>) -> Self {
         let id = id.into();
         Self {
@@ -78,11 +87,13 @@ impl Checkbox {
         self
     }
 
+    /// Sets the controlled semantic state.
     pub fn state(mut self, state: CheckboxState) -> Self {
         self.state = state;
         self
     }
 
+    /// Sets the checked state, clearing any indeterminate state.
     pub fn checked(self, checked: bool) -> Self {
         self.state(if checked {
             CheckboxState::Checked
@@ -91,6 +102,10 @@ impl Checkbox {
         })
     }
 
+    /// Sets or clears the indeterminate state.
+    ///
+    /// Clearing indeterminate leaves the checkbox unchecked. Applications with a
+    /// controlled value can call [`Self::state`] when another fallback is desired.
     pub fn indeterminate(self, indeterminate: bool) -> Self {
         if indeterminate {
             self.state(CheckboxState::Indeterminate)
@@ -101,21 +116,32 @@ impl Checkbox {
         }
     }
 
+    /// Sets whether pointer and keyboard activation are ignored.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
     }
 
+    /// Defines application-owned styles for the checkbox's semantic states.
     pub fn styles(mut self, build: impl FnOnce(CheckboxStyles) -> CheckboxStyles) -> Self {
         self.semantic_styles = build(self.semantic_styles);
         self
     }
 
+    /// Sets the label exposed to accessibility clients.
+    ///
+    /// A checkbox without text children has no accessible name, so set this
+    /// whenever it is drawn without visible text.
     pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
         self.accessibility_label = Some(label.into());
         self
     }
 
+    /// Handles an activation with the next controlled state.
+    ///
+    /// An indeterminate checkbox becomes checked when activated. The activating
+    /// [`ClickEvent`] is reported so callers can read its modifiers, for example
+    /// to extend a selection.
     pub fn on_change(
         mut self,
         handler: impl Fn(CheckboxState, &ClickEvent, &mut Window, &mut App) + 'static,
@@ -124,16 +150,19 @@ impl Checkbox {
         self
     }
 
+    /// Sets the focus traversal index. The default is `0`.
     pub fn tab_index(mut self, tab_index: isize) -> Self {
         self.tab_index = tab_index;
         self
     }
 
+    /// Sets whether this checkbox participates in keyboard focus traversal.
     pub fn tab_stop(mut self, tab_stop: bool) -> Self {
         self.tab_stop = tab_stop;
         self
     }
 
+    /// Uses a caller-owned focus handle instead of creating keyed state.
     pub fn track_focus(mut self, focus_handle: &FocusHandle) -> Self {
         self.provided_focus_handle = Some(focus_handle.clone());
         self
@@ -165,6 +194,7 @@ impl Checkbox {
     }
 }
 
+/// Semantic styles supported by [`Checkbox`].
 #[derive(Default)]
 pub struct CheckboxStyles {
     checked: StyleRefinement,
@@ -173,18 +203,21 @@ pub struct CheckboxStyles {
 }
 
 impl CheckboxStyles {
+    /// Refines the root style when the checkbox is checked.
     pub fn checked(mut self, build: impl FnOnce(StateStyle) -> StateStyle) -> Self {
         self.checked
             .refine(&build(StateStyle::default()).into_refinement());
         self
     }
 
+    /// Refines the root style when the checkbox is indeterminate.
     pub fn indeterminate(mut self, build: impl FnOnce(StateStyle) -> StateStyle) -> Self {
         self.indeterminate
             .refine(&build(StateStyle::default()).into_refinement());
         self
     }
 
+    /// Refines the root style when the checkbox is disabled.
     pub fn disabled(mut self, build: impl FnOnce(StateStyle) -> StateStyle) -> Self {
         self.disabled
             .refine(&build(StateStyle::default()).into_refinement());
@@ -192,6 +225,10 @@ impl CheckboxStyles {
     }
 }
 
+/// An unstyled checkbox indicator part with typed checkbox-state projection.
+///
+/// This renders its `Div` directly. Applications own its geometry, visual
+/// presentation, and children.
 #[derive(IntoElement)]
 pub struct CheckboxIndicator {
     base: Div,
@@ -202,6 +239,7 @@ pub struct CheckboxIndicator {
     children: SmallVec<[AnyElement; 1]>,
 }
 
+/// Semantic styles supported by [`CheckboxIndicator`].
 #[derive(Default)]
 pub struct CheckboxIndicatorStyles {
     checked: StyleRefinement,
@@ -346,11 +384,13 @@ impl RenderOnce for Checkbox {
             .when_some(self.accessibility_label, |this, label| {
                 this.aria_label(label)
             })
-            .when(!disabled, |this| {
+            // Keep the current focus in the dispatch tree when activation
+            // disables this control, so Tab can still leave in either direction.
+            .when(!disabled || focus_handle.is_focused(window), |this| {
                 this.track_focus(
                     &focus_handle
                         .tab_index(self.tab_index)
-                        .tab_stop(self.tab_stop),
+                        .tab_stop(self.tab_stop && !disabled),
                 )
             })
             .when_some(
@@ -363,5 +403,6 @@ impl RenderOnce for Checkbox {
             )
             .children(self.children)
             .refine_style(&style)
+            .a11y_disabled(disabled)
     }
 }

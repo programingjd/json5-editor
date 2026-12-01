@@ -125,6 +125,19 @@ impl TextView {
         self
     }
 
+    /// Replaces each link before it is drawn; `None` draws it as plain text.
+    /// See [`gpui_base::text::TextView::link`].
+    pub fn link<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&gpui_base::text::Link, &App) -> Option<gpui_base::text::Link>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.inner = self.inner.link(f);
+        self
+    }
+
     pub fn on_reveal<F>(mut self, f: F) -> Self
     where
         F: Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static,

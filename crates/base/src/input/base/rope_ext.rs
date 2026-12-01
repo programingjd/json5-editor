@@ -2,7 +2,9 @@ use std::ops::Range;
 
 use ropey::{LineType, Rope, RopeSlice};
 use sum_tree::Bias;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
 
+/// Parser-independent byte/row/column position used for incremental edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Point {
     pub row: usize,
@@ -15,6 +17,7 @@ impl Point {
     }
 }
 
+/// Parser-independent description of an incremental text replacement.
 #[derive(Debug, Clone, Copy)]
 pub struct InputEdit {
     pub start_byte: usize,
@@ -27,6 +30,7 @@ pub struct InputEdit {
 
 use lsp_types::Position;
 
+/// An iterator over the lines of a `Rope`.
 pub struct RopeLines<'a> {
     rope: &'a Rope,
     row: usize,
@@ -34,6 +38,7 @@ pub struct RopeLines<'a> {
 }
 
 impl<'a> RopeLines<'a> {
+    /// Create a new `RopeLines` iterator.
     pub fn new(rope: &'a Rope) -> Self {
         let end_row = rope.lines_len();
         Self {
@@ -73,45 +78,200 @@ impl<'a> Iterator for RopeLines<'a> {
 impl std::iter::ExactSizeIterator for RopeLines<'_> {}
 impl std::iter::FusedIterator for RopeLines<'_> {}
 
+/// An extension trait for [`Rope`] to provide additional utility methods.
 pub trait RopeExt {
+    /// Start offset of the line at the given row (0-based) index.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use gpui_base::input::{Rope, RopeExt};
+    ///
+    /// let rope = Rope::from("Hello\nWorld\r\nThis is a test 中文\nRope");
+    /// assert_eq!(rope.line_start_offset(0), 0);
+    /// assert_eq!(rope.line_start_offset(1), 6);
+    /// ```
     fn line_start_offset(&self, row: usize) -> usize;
 
+    /// Line the end offset (including `\n`) of the line at the given row (0-based) index.
+    ///
+    /// Return the end of the rope if the row is out of bounds.
+    ///
+    /// ```
+    /// use gpui_base::input::{Rope, RopeExt};
+    /// let rope = Rope::from("Hello\nWorld\r\nThis is a test 中文\nRope");
+    /// assert_eq!(rope.line_end_offset(0), 5); // "Hello\n"
+    /// assert_eq!(rope.line_end_offset(1), 12); // "World\r\n"
+    /// ```
     fn line_end_offset(&self, row: usize) -> usize;
 
+    /// Return a line slice at the given row (0-based) index. including `\r` if present, but not `\n`.
+    ///
+    /// ```
+    /// use gpui_base::input::{Rope, RopeExt};
+    /// let rope = Rope::from("Hello\nWorld\r\nThis is a test 中文\nRope");
+    /// assert_eq!(rope.slice_line(0).to_string(), "Hello");
+    /// assert_eq!(rope.slice_line(1).to_string(), "World\r");
+    /// assert_eq!(rope.slice_line(2).to_string(), "This is a test 中文");
+    /// assert_eq!(rope.slice_line(6).to_string(), ""); // out of bounds
+    /// ```
     fn slice_line(&self, row: usize) -> RopeSlice<'_>;
 
+    /// Return a slice of rows in the given range (0-based, end exclusive).
+    ///
+    /// If the range is out of bounds, it will be clamped to the valid range.
+    ///
+    /// ```
+    /// use gpui_base::input::{Rope, RopeExt};
+    /// let rope = Rope::from("Hello\nWorld\r\nThis is a test 中文\nRope");
+    /// assert_eq!(rope.slice_lines(0..2).to_string(), "Hello\nWorld\r");
+    /// assert_eq!(rope.slice_lines(1..3).to_string(), "World\r\nThis is a test 中文");
+    /// assert_eq!(rope.slice_lines(2..5).to_string(), "This is a test 中文\nRope");
+    /// assert_eq!(rope.slice_lines(3..10).to_string(), "Rope");
+    /// assert_eq!(rope.slice_lines(5..10).to_string(), ""); // out of bounds
+    /// ```
     fn slice_lines(&self, rows_range: Range<usize>) -> RopeSlice<'_>;
 
+    /// Return an iterator over all lines in the rope.
+    ///
+    /// Each line slice includes `\r` if present, but not `\n`.
+    ///
+    /// ```
+    /// use gpui_base::input::{Rope, RopeExt};
+    /// let rope = Rope::from("Hello\nWorld\r\nThis is a test 中文\nRope");
+    /// let lines: Vec<_> = rope.iter_lines().map(|r| r.to_string()).collect();
+    /// assert_eq!(lines, vec!["Hello", "World\r", "This is a test 中文", "Rope"]);
+    /// ```
     fn iter_lines(&self) -> RopeLines<'_>;
 
+    /// Return the number of lines in the rope.
+    ///
+    /// ```
+    /// use gpui_base::input::{Rope, RopeExt};
+    /// let rope = Rope::from("Hello\nWorld\r\nThis is a test 中文\nRope");
+    /// assert_eq!(rope.lines_len(), 4);
+    /// ```
     fn lines_len(&self) -> usize;
 
+    /// Return the length of the row (0-based) in characters, including `\r` if present, but not `\n`.
+    ///
+    /// If the row is out of bounds, return 0.
+    ///
+    /// ```
+    /// use gpui_base::input::{Rope, RopeExt};
+    /// let rope = Rope::from("Hello\nWorld\r\nThis is a test 中文\nRope");
+    /// assert_eq!(rope.line_len(0), 5); // "Hello"
+    /// assert_eq!(rope.line_len(1), 6); // "World\r"
+    /// assert_eq!(rope.line_len(2), 21); // "This is a test 中文"
+    /// assert_eq!(rope.line_len(4), 0); // out of bounds
+    /// ```
     fn line_len(&self, row: usize) -> usize;
 
+    /// Replace the text in the given byte range with new text.
+    ///
+    /// # Panics
+    ///
+    /// - If the range is not on char boundary.
+    /// - If the range is out of bounds.
+    ///
+    /// ```
+    /// use gpui_base::input::{Rope, RopeExt};
+    /// let mut rope = Rope::from("Hello\nWorld\r\nThis is a test 中文\nRope");
+    /// rope.replace(6..11, "Universe");
+    /// assert_eq!(rope.to_string(), "Hello\nUniverse\r\nThis is a test 中文\nRope");
+    /// ```
     fn replace(&mut self, range: Range<usize>, new_text: &str);
 
+    /// Get char at the given offset (byte).
+    ///
+    /// - If the offset is in the middle of a multi-byte character will panic.
+    /// - If the offset is out of bounds, return None.
     fn char_at(&self, offset: usize) -> Option<char>;
 
+    /// Get the byte offset from the given line, column [`Position`] (0-based).
+    ///
+    /// The column is in characters.
     fn position_to_offset(&self, line_col: &Position) -> usize;
 
+    /// Get the line, column [`Position`] (0-based) from the given byte offset.
+    ///
+    /// The column is in characters.
     fn offset_to_position(&self, offset: usize) -> Position;
 
+    /// Get point (row, column) from the given byte offset.
+    ///
+    /// The column is in bytes.
     fn offset_to_point(&self, offset: usize) -> Point;
 
+    /// Get byte offset from the given point (row, column).
+    ///
+    /// The column is 0-based in bytes.
     fn point_to_offset(&self, point: Point) -> usize;
 
+    /// Get the word byte range at the given byte offset (0-based).
     fn word_range(&self, offset: usize) -> Option<Range<usize>>;
 
+    /// Get word at the given byte offset (0-based).
     fn word_at(&self, offset: usize) -> String;
 
+    /// Convert offset in UTF-16 to byte offset (0-based).
+    ///
+    /// Runs in O(log N) time.
     fn offset_utf16_to_offset(&self, offset_utf16: usize) -> usize;
 
+    /// Convert byte offset (0-based) to offset in UTF-16.
+    ///
+    /// Runs in O(log N) time.
     fn offset_to_offset_utf16(&self, offset: usize) -> usize;
 
+    /// Get a clipped offset (avoid in a char boundary).
+    ///
+    /// - If Bias::Left and inside the char boundary, return the ix - 1;
+    /// - If Bias::Right and in inside char boundary, return the ix + 1;
+    /// - Otherwise return the ix.
+    ///
+    /// ```
+    /// use gpui_base::input::{Rope, RopeExt};
+    /// use sum_tree::Bias;
+    ///
+    /// let rope = Rope::from("Hello 中文🎉 test\nRope");
+    /// assert_eq!(rope.clip_offset(5, Bias::Left), 5);
+    /// // Inside multi-byte character '中' (3 bytes)
+    /// assert_eq!(rope.clip_offset(7, Bias::Left), 6);
+    /// assert_eq!(rope.clip_offset(7, Bias::Right), 9);
+    /// ```
     fn clip_offset(&self, offset: usize, bias: Bias) -> usize;
 
+    /// Convert offset in characters to byte offset (0-based).
+    ///
+    /// Run in O(n) time.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use gpui_base::input::{Rope, RopeExt};
+    /// let rope = Rope::from("a 中文🎉 test\nRope");
+    /// assert_eq!(rope.char_index_to_offset(0), 0);
+    /// assert_eq!(rope.char_index_to_offset(1), 1);
+    /// assert_eq!(rope.char_index_to_offset(3), "a 中".len());
+    /// assert_eq!(rope.char_index_to_offset(5), "a 中文🎉".len());
+    /// ```
     fn char_index_to_offset(&self, char_index: usize) -> usize;
 
+    /// Convert byte offset (0-based) to offset in characters.
+    ///
+    /// Run in O(n) time.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use gpui_base::input::{Rope, RopeExt};
+    /// let rope = Rope::from("a 中文🎉 test\nRope");
+    /// assert_eq!(rope.offset_to_char_index(0), 0);
+    /// assert_eq!(rope.offset_to_char_index(1), 1);
+    /// assert_eq!(rope.offset_to_char_index(3), 3);
+    /// assert_eq!(rope.offset_to_char_index(4), 3);
+    /// ```
     fn offset_to_char_index(&self, offset: usize) -> usize;
 }
 
@@ -285,5 +445,51 @@ impl RopeExt for Rope {
     fn offset_to_char_index(&self, offset: usize) -> usize {
         let offset = self.clip_offset(offset, Bias::Right);
         self.slice(..offset).chars().count()
+    }
+}
+
+/// The start of the grapheme cluster before `offset`, or of the cluster `offset` is inside.
+pub(crate) fn previous_grapheme_boundary(rope: &Rope, offset: usize) -> usize {
+    let offset = rope.clip_offset(offset, Bias::Right);
+    if offset == 0 {
+        return 0;
+    }
+    let mut cursor = GraphemeCursor::new(offset, rope.len(), true);
+    let (mut chunk, mut chunk_start) = rope.chunk(offset - 1);
+    loop {
+        match cursor.prev_boundary(chunk, chunk_start) {
+            Ok(boundary) => return boundary.unwrap_or(0),
+            Err(GraphemeIncomplete::PrevChunk) => {
+                (chunk, chunk_start) = rope.chunk(chunk_start - 1);
+            }
+            Err(GraphemeIncomplete::PreContext(end)) => {
+                let (context, context_start) = rope.chunk(end - 1);
+                cursor.provide_context(context, context_start);
+            }
+            Err(_) => return rope.clip_offset(offset - 1, Bias::Left),
+        }
+    }
+}
+
+/// The end of the grapheme cluster at `offset`, or of the cluster `offset` is inside.
+pub(crate) fn next_grapheme_boundary(rope: &Rope, offset: usize) -> usize {
+    let offset = rope.clip_offset(offset, Bias::Left);
+    if offset >= rope.len() {
+        return rope.len();
+    }
+    let mut cursor = GraphemeCursor::new(offset, rope.len(), true);
+    let (mut chunk, mut chunk_start) = rope.chunk(offset);
+    loop {
+        match cursor.next_boundary(chunk, chunk_start) {
+            Ok(boundary) => return boundary.unwrap_or(rope.len()),
+            Err(GraphemeIncomplete::NextChunk) => {
+                (chunk, chunk_start) = rope.chunk(chunk_start + chunk.len());
+            }
+            Err(GraphemeIncomplete::PreContext(end)) => {
+                let (context, context_start) = rope.chunk(end - 1);
+                cursor.provide_context(context, context_start);
+            }
+            Err(_) => return rope.clip_offset(offset + 1, Bias::Right),
+        }
     }
 }

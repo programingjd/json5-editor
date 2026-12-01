@@ -1,5 +1,5 @@
 use crate::input::InputModeKind;
-use gpui::{Context, Pixels, Point, Window};
+use gpui::{App, Context, Pixels, Point, Window};
 use sum_tree::Bias;
 
 use crate::input::{
@@ -15,10 +15,13 @@ pub(crate) enum MoveDirection {
 }
 
 impl<M: InputModeKind> InputBaseState<M> {
+    /// Compute the column anchor for the given `offset`. Wrap/fold-aware.
     pub(super) fn preferred_column_for(&self, offset: usize) -> Option<(Pixels, usize)> {
         self.preferred_column_for_with_affinity(offset, false)
     }
 
+    /// Like [`Self::preferred_column_for`], but resolves an offset on a soft wrap
+    /// boundary to the row the caret is drawn on.
     pub(super) fn preferred_column_for_with_affinity(
         &self,
         offset: usize,
@@ -31,20 +34,31 @@ impl<M: InputModeKind> InputBaseState<M> {
         Some((pos.x, point.column))
     }
 
+    /// The line-end affinity that applies to `sel`. Only the active cursor
+    /// carries one; every other cursor sits at the start of its row.
     pub(super) fn line_end_affinity_for(&self, sel: &CursorSelection) -> bool {
         sel.id == self.active_selection().id && self.cursor_line_end_affinity
     }
 
+    /// The line-end affinity for a cursor known only by its offset. Cursors never share an
+    /// offset, so this is the active cursor's affinity when `offset` is where it sits.
     pub(super) fn line_end_affinity_at(&self, offset: usize) -> bool {
         offset == self.cursor() && self.cursor_line_end_affinity
     }
 
+    /// Called after moving the cursor. Updates the active selection's
+    /// `column_anchor` if we know where the cursor now is.
     pub(super) fn update_preferred_column(&mut self) {
         let anchor =
             self.preferred_column_for_with_affinity(self.cursor(), self.cursor_line_end_affinity);
         self.active_selection_mut().column_anchor = anchor;
     }
 
+    /// Move the cursor to the given offset.
+    ///
+    /// The offset is the UTF-8 offset.
+    ///
+    /// Ensure the offset use self.next_boundary or self.previous_boundary to get the correct offset.
     pub(crate) fn move_to(
         &mut self,
         offset: usize,
@@ -54,6 +68,13 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.move_to_with_affinity(offset, direction, false, cx);
     }
 
+    /// Like [`Self::move_to`], but also carries the caret's line-end affinity.
+    ///
+    /// A soft wrap boundary is one offset shared by the end of one visual line and the start of
+    /// the next, so the offset alone cannot say where to draw the caret. Callers that resolved
+    /// the offset from a visual position -- a click, a drag, a vertical move -- already know
+    /// which of the two rows the user meant, and pass it here. Taking it in the same call as the
+    /// move is what keeps the two from drifting apart.
     pub(crate) fn move_to_with_affinity(
         &mut self,
         offset: usize,
@@ -74,6 +95,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify()
     }
 
+    /// Compute the target offset when moving a cursor at `offset` vertically by
+    /// `move_lines`, honoring the remembered `column_anchor`. Wrap/fold-aware.
+    ///
+    /// Returns the new offset together with the line-end affinity the caret
+    /// should carry there.
     pub(super) fn vertical_target(
         &self,
         offset: usize,
@@ -100,9 +126,13 @@ impl<M: InputModeKind> InputBaseState<M> {
                     .nearest_visible_display_row(display_point.row)
             });
         let max_display_row = self.display_map.display_row_count().saturating_sub(1);
-        let target_display_row = current_display_row
-            .saturating_add_signed(move_lines)
-            .min(max_display_row);
+        // A spacer row holds no text: the caret steps past it.
+        let target_display_row = self.display_map.text_display_row(
+            current_display_row
+                .saturating_add_signed(move_lines)
+                .min(max_display_row),
+            move_lines > 0,
+        );
         let target_wrap_row = self
             .display_map
             .display_row_to_wrap_row(target_display_row)
@@ -148,6 +178,9 @@ impl<M: InputModeKind> InputBaseState<M> {
         (new_offset, new_affinity)
     }
 
+    /// Extend to the document edge when there is no further visual row. Plain
+    /// movement retains its column there, but selection must still reach the
+    /// remaining text on the first or last row.
     pub(super) fn vertical_selection_target(
         &self,
         offset: usize,
@@ -169,6 +202,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         target
     }
 
+    /// Move every cursor through `f`, which maps each selection to a
+    /// `(new_offset, column_anchor, line_end_affinity)`, collapsing each to a
+    /// cursor. Overlapping cursors are merged, then the standard post-move
+    /// sequence runs. Only the active cursor's affinity is kept, see
+    /// [`Self::move_to_with_affinity`].
     pub(super) fn move_all_cursors(
         &mut self,
         f: impl Fn(&Self, &CursorSelection) -> (usize, Option<(Pixels, usize)>, bool),
@@ -202,6 +240,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
+    /// Move every cursor vertically by `move_lines`.
+    ///
+    /// When `collapse` is set, a non-empty selection first collapses to just
+    /// outside its start (up) or end (down) before moving, otherwise the cursor
+    /// offset is used.
     fn move_vertical(
         &mut self,
         move_lines: isize,
@@ -251,7 +294,31 @@ impl<M: InputModeKind> InputBaseState<M> {
         );
     }
 
+    /// Whether Left and Right arrows are mirrored: a right-to-left paragraph
+    /// reads from the right, so Right moves back toward its start. Source code
+    /// stays left to right in any layout direction.
+    pub(super) fn arrows_mirrored(&self, cx: &App) -> bool {
+        crate::LayoutDirection::global(cx).is_rtl() && !self.is_code_editor()
+    }
+
     pub(super) fn left(&mut self, _: &MoveLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.arrows_mirrored(cx) {
+            self.move_forward(window, cx);
+        } else {
+            self.move_backward(window, cx);
+        }
+    }
+
+    pub(super) fn right(&mut self, _: &MoveRight, window: &mut Window, cx: &mut Context<Self>) {
+        if self.arrows_mirrored(cx) {
+            self.move_backward(window, cx);
+        } else {
+            self.move_forward(window, cx);
+        }
+    }
+
+    /// Moves every caret one character toward the start of the text.
+    fn move_backward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // With a lone cursor at the very start there is nowhere to move.
         // Propagate the keystroke so an ancestor (e.g. a navigable command
         // palette) can act on it. This is harmless when nothing is bound there.
@@ -277,8 +344,9 @@ impl<M: InputModeKind> InputBaseState<M> {
         );
     }
 
-    pub(super) fn right(&mut self, _: &MoveRight, window: &mut Window, cx: &mut Context<Self>) {
-        // Mirror `left`: a lone cursor at the end of the text has nowhere to
+    /// Moves every caret one character toward the end of the text.
+    fn move_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Mirror `move_backward`: a lone cursor at the end of the text has nowhere to
         // move, so let the keystroke bubble to an ancestor.
         if self.selections.is_single()
             && self.active_selection().is_empty()
@@ -394,9 +462,14 @@ impl<M: InputModeKind> InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mirrored = self.arrows_mirrored(cx);
         self.move_all_cursors(
-            |s, sel| {
-                let offset = s.previous_start_of_word_at(sel.cursor_offset());
+            move |s, sel| {
+                let offset = if mirrored {
+                    s.next_end_of_word_at(sel.cursor_offset())
+                } else {
+                    s.previous_start_of_word_at(sel.cursor_offset())
+                };
                 (offset, s.preferred_column_for(offset), false)
             },
             None,
@@ -411,9 +484,14 @@ impl<M: InputModeKind> InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mirrored = self.arrows_mirrored(cx);
         self.move_all_cursors(
-            |s, sel| {
-                let offset = s.next_end_of_word_at(sel.cursor_offset());
+            move |s, sel| {
+                let offset = if mirrored {
+                    s.previous_start_of_word_at(sel.cursor_offset())
+                } else {
+                    s.next_end_of_word_at(sel.cursor_offset())
+                };
                 (offset, s.preferred_column_for(offset), false)
             },
             None,

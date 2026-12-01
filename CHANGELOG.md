@@ -1,5 +1,27 @@
 # Changelog
 
+### Version 0.1.4
+
+### Fixes
+
+Fixed Convert to JSON error reporting
+
+Removed error indicator when the document is empty
+
+Fixed expand current scope when the cursor is inside the scope
+
+Add missing spinner when an action is repeated with Redo
+
+### Features
+
+Auto indent pasted content
+
+Indent action (without JSON conversion)
+
+Repair action
+
+Merged upstream GPUI Kit fixes and improvements from 0.9.1 to 0.12.0
+
 ## Version 0.1.3
 
 ### Fixes
@@ -33,4 +55,5 @@ Right-padding on the search bar close button was missing.
 Current line highlight didn't extend all the way to the right edge.
 
 ## Version 0.1.0
+
 Initial version

@@ -2,6 +2,7 @@ use futures::Stream as _;
 use std::{
     ops::{Range, RangeInclusive},
     pin::Pin,
+    rc::Rc,
     sync::{Arc, Mutex, OnceLock},
     task::Poll,
     time::Duration,
@@ -9,18 +10,19 @@ use std::{
 use web_time::Instant;
 
 use gpui::{
-    App, AppContext as _, Bounds, Context, EntityId, FocusHandle, IntoElement, KeyBinding,
-    ListState, ParentElement as _, Pixels, Point, Render, SharedString, Styled as _, Task, Window,
-    prelude::FluentBuilder as _, px,
+    App, AppContext as _, Bounds, Context, CursorStyle, EntityId, FocusHandle, IntoElement,
+    KeyBinding, ListState, ParentElement as _, Pixels, Point, Render, SharedString, Styled as _,
+    Task, Window, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     AutoScroll, ElementExt, TextSelection,
     async_util::{Receiver, Sender, unbounded},
-    input::{self, SelectAll},
+    input::{self, SelectAll, a11y_text::A11yTextRuns},
     text::{
-        CodeBlockActionsFn, CodeBlockHighlighterFn, LinkClickHandlerFn, MarkdownExtensions,
-        RangeHighlight, RangeHighlightError, RenderedText, TableActionsFn, TextViewStyle,
+        CodeBlockActionsFn, CodeBlockHighlighterFn, LinkClickHandlerFn, LinkFn, MarkdownExtensions,
+        RangeHighlight, RangeHighlightError, RenderedText, TableActionsFn, TaskToggleHandlerFn,
+        TextViewStyle,
         document::ParsedDocument,
         format,
         node::{self, NodeContext},
@@ -30,6 +32,7 @@ use crate::{
         selection_adapter::TextViewSelectionAdapter,
         stream_fade::{StreamFadeTracker, TextViewMotion},
     },
+    touch_selection::caret_line_box,
     v_flex,
 };
 
@@ -49,21 +52,47 @@ pub(crate) fn init(cx: &mut App) {
     ]);
 }
 
+/// The content format of the text view.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TextViewFormat {
+    /// Markdown view
     Markdown,
-
+    /// HTML view
     Html,
 }
 
+/// The format of the text returned by
+/// [`TextViewState::selected_text`], which is also what copy writes to the
+/// clipboard.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SelectionFormat {
+    /// The rendered text, without any markup.
     #[default]
     Plain,
-
+    /// The source of the selection.
+    ///
+    /// Select-all returns the original source verbatim, a partial selection is
+    /// reconstructed as Markdown from the parsed nodes (e.g. selecting inside
+    /// a `**bold**` run yields `**bold**`).
     Source,
+    /// The rendered text while the selection stays within one style, the
+    /// source as soon as it takes in several.
+    ///
+    /// A style is everything the source would spell out around the selected
+    /// text: the marks of an inline run (emphasis, code, a link's URL) and the
+    /// block it sits in (a heading's `#`, a list marker, a code fence). So
+    /// selecting inside a `**bold**` run, a link or a code block yields the
+    /// text alone, also when the selection reaches exactly up to the run's
+    /// boundaries, while a selection across that boundary, into a second
+    /// block, or over an inline object copies like [`Self::Source`]. Two blocks
+    /// count as two styles even when their marks match, since the source of
+    /// either spells out where one ends. Select-all copies the source verbatim.
+    SourceAcrossStyles,
 }
 
+/// One text element's laid-out vertical extent, reported by `Inline` during
+/// prepaint so `TextView` can snap its `max_lines` clip to a whole-line
+/// boundary.
 #[derive(Clone, Copy)]
 pub(super) struct LineSpan {
     pub(super) top: Pixels,
@@ -71,20 +100,26 @@ pub(super) struct LineSpan {
     pub(super) line_height: Pixels,
 }
 
+/// The state of a TextView.
 pub struct TextViewState {
     entity_id: EntityId,
     pub(super) focus_handle: FocusHandle,
     pub(super) list_state: ListState,
 
+    /// The bounds of the text view
     bounds: Bounds<Pixels>,
 
     pub(super) selectable: bool,
+    /// The cursor set on the [`super::TextView`] itself; when set, it replaces
+    /// the I-beam over selectable text except mid-drag.
+    pub(super) hover_cursor: Option<CursorStyle>,
     pub(super) selection_format: SelectionFormat,
     pub(super) scrollable: bool,
     pub(super) max_lines: Option<usize>,
-
+    /// Line spans reported by `Inline` during prepaint (collected only while
+    /// [`Self::max_lines`] is set); cleared by `TextView` at each frame start.
     pub(super) line_spans: Arc<Mutex<Vec<LineSpan>>>,
-
+    /// Whether the last painted frame clipped content due to `max_lines`.
     pub(super) clamped: bool,
     pub(super) text_view_style: Arc<TextViewStyle>,
     pub(super) code_block_actions: Option<std::sync::Arc<CodeBlockActionsFn>>,
@@ -92,31 +127,45 @@ pub struct TextViewState {
     pub(super) table_actions: Option<std::sync::Arc<TableActionsFn>>,
     pub(super) image_source: Option<std::sync::Arc<super::text_view::ImageSourceFn>>,
     pub(super) link_click_handler: Option<std::sync::Arc<LinkClickHandlerFn>>,
+    pub(super) link_hook: Option<std::sync::Arc<LinkFn>>,
+    pub(super) link_tooltip: Option<std::sync::Arc<super::text_view::LinkTooltipFn>>,
+    pub(super) hovered_link_tooltip: Option<(SharedString, gpui::AnyView)>,
+    /// The link under the pointer and the rendering it is in. Two renderings
+    /// of one document share a paragraph's state, so its key alone does not
+    /// tell them apart; their bounds do.
+    pub(super) link_tooltip_target: Option<((usize, Bounds<gpui::Pixels>), SharedString)>,
+    pub(super) task_toggle_handler: Option<std::sync::Arc<TaskToggleHandlerFn>>,
     pub(super) markdown_extensions: Arc<MarkdownExtensions>,
 
     pub(super) is_selecting: bool,
-
+    /// Logical ranges retained across compatible resource or presentation reflow.
     pub(super) preserve_inline_selection: bool,
     multi_click_selection: Option<TextViewMultiClickSelection>,
     selected_text_override: Option<String>,
     select_all: bool,
+    /// The last text runs built for the accessibility tree, with the
+    /// (revision, select-all, scale) they were built for.
+    a11y_text_runs: Option<((usize, bool, f32), Rc<A11yTextRuns>)>,
     pub(super) auto_scroll: AutoScroll,
     pub(super) selection_adapter: TextViewSelectionAdapter,
 
     pub(super) parsed_content: ParsedContent,
     pub(super) stream_fade: StreamFadeTracker,
     fade_tick: Option<Task<()>>,
-
+    /// Content format (markdown / html), used for bounded synchronous parsing
+    /// of small full-replace updates.
     format: TextViewFormat,
     text: String,
-
+    /// The text a `TextView` element last handed over, to recognize the same
+    /// string next frame without comparing its bytes.
     element_text: Option<SharedString>,
     revision: usize,
-
+    /// The revision of the update `parsed_content` was committed from.
     committed_revision: usize,
-
+    /// The revision of the last update that replaced the text rather than
+    /// appending to it.
     full_update_revision: usize,
-
+    /// The rendered text of `parsed_content`, built when first read.
     rendered_index: Arc<OnceLock<RenderedIndex>>,
     range_highlights: Option<Arc<RangeHighlightFrame>>,
     pub(super) pending_reveal: Option<PendingReveal>,
@@ -130,14 +179,17 @@ pub struct TextViewState {
 }
 
 impl TextViewState {
+    /// Create a Markdown TextViewState.
     pub fn markdown(text: &str, cx: &mut Context<Self>) -> Self {
         Self::new(TextViewFormat::Markdown, text, cx)
     }
 
+    /// Create a HTML TextViewState.
     pub fn html(text: &str, cx: &mut Context<Self>) -> Self {
         Self::new(TextViewFormat::Html, text, cx)
     }
 
+    /// Create a new TextViewState.
     fn new(format: TextViewFormat, text: &str, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let selection_adapter = TextViewSelectionAdapter::new(cx.entity().downgrade(), cx);
@@ -175,7 +227,9 @@ impl TextViewState {
             multi_click_selection: None,
             selected_text_override: None,
             select_all: false,
+            a11y_text_runs: None,
             selectable: false,
+            hover_cursor: None,
             selection_format: SelectionFormat::default(),
             scrollable: false,
             max_lines: None,
@@ -191,6 +245,11 @@ impl TextViewState {
             code_block_highlighter: None,
             table_actions: None,
             link_click_handler: None,
+            link_hook: None,
+            link_tooltip: None,
+            hovered_link_tooltip: None,
+            link_tooltip_target: None,
+            task_toggle_handler: None,
             image_source: None,
             markdown_extensions: Arc::default(),
             is_selecting: false,
@@ -221,25 +280,30 @@ impl TextViewState {
         this
     }
 
+    /// Get the text content.
     pub(crate) fn source(&self) -> SharedString {
         self.parsed_content.document.source.clone()
     }
 
+    /// Set whether the text is selectable, default false.
     pub fn selectable(mut self, selectable: bool) -> Self {
         self.selectable = selectable;
         self
     }
 
+    /// Set whether the text is selectable, default false.
     pub fn set_selectable(&mut self, selectable: bool, cx: &mut Context<Self>) {
         self.selectable = selectable;
         cx.notify();
     }
 
+    /// Set the [`SelectionFormat`], default is [`SelectionFormat::Plain`].
     pub fn selection_format(mut self, selection_format: SelectionFormat) -> Self {
         self.selection_format = selection_format;
         self
     }
 
+    /// Set the [`SelectionFormat`], default is [`SelectionFormat::Plain`].
     pub fn set_selection_format(
         &mut self,
         selection_format: SelectionFormat,
@@ -249,11 +313,13 @@ impl TextViewState {
         cx.notify();
     }
 
+    /// Set whether the text view scrolls internally, default false.
     pub fn scrollable(mut self, scrollable: bool) -> Self {
         self.scrollable = scrollable;
         self
     }
 
+    /// Set whether the text view scrolls internally, default false.
     pub fn set_scrollable(&mut self, scrollable: bool, cx: &mut Context<Self>) {
         if !scrollable {
             self.reset_selection_and_adapter(cx);
@@ -262,10 +328,18 @@ impl TextViewState {
         cx.notify();
     }
 
+    /// Whether the last painted frame clipped content because of
+    /// [`TextView::max_lines`](crate::text::TextView::max_lines).
     pub fn is_clamped(&self) -> bool {
         self.clamped
     }
 
+    /// Set the text content.
+    ///
+    /// Markdown that extends the current non-empty text is appended like
+    /// [`Self::push_str`], keeping the selection; any other text replaces it.
+    /// With a streamed fade-in enabled, extended text fades in; a replacement
+    /// shows at once.
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if self.text.as_str() == text {
             return;
@@ -289,6 +363,10 @@ impl TextViewState {
         self.increment_update(text, false, cx);
     }
 
+    /// [`Self::set_text`] for the text a `TextView` element hands over every
+    /// frame: the string it handed over last time (the same allocation, not
+    /// merely equal bytes) is recognized without a comparison, as long as the
+    /// state still holds a text of its length.
     pub(super) fn set_element_text(&mut self, text: &SharedString, cx: &mut Context<Self>) {
         let same_string = self.element_text.as_ref().is_some_and(|current| {
             current.as_ptr() == text.as_ptr() && current.len() == text.len()
@@ -300,6 +378,7 @@ impl TextViewState {
         self.set_text(text, cx);
     }
 
+    /// Append partial text content to the existing text.
     pub fn push_str(&mut self, new_text: &str, cx: &mut Context<Self>) {
         if new_text.is_empty() {
             return;
@@ -309,11 +388,13 @@ impl TextViewState {
         self.increment_update(new_text, true, cx);
     }
 
+    /// Set the motion policy; see [`TextViewMotion`].
     pub fn motion(mut self, motion: TextViewMotion) -> Self {
         self.set_motion(motion);
         self
     }
 
+    /// Set the motion policy; see [`TextViewMotion`].
     pub fn set_motion(&mut self, motion: TextViewMotion) {
         self.stream_fade.set_motion(motion);
     }
@@ -337,10 +418,21 @@ impl TextViewState {
         }
     }
 
+    /// Return the selected text, in the view's [`SelectionFormat`].
     pub fn selected_text(&self) -> String {
         self.selected_text_in(None)
     }
 
+    /// Return the original Markdown source byte range corresponding to the
+    /// rendered selection.
+    ///
+    /// The range addresses the source passed to this Markdown TextView. It is
+    /// derived from parser positions retained by the rendered inline nodes, so
+    /// identical rendered text maps to the occurrence that was actually
+    /// selected. The result is one contiguous source range, so it includes any
+    /// Markdown delimiters between the selected rendered endpoints. HTML views
+    /// and selections without an exact source mapping return `None`. Select-all
+    /// in a Markdown view returns the full source range.
     pub fn selected_source_range(&self) -> Option<Range<usize>> {
         if self.format != TextViewFormat::Markdown {
             return None;
@@ -351,6 +443,15 @@ impl TextViewState {
         self.parsed_content.document.selected_source_range()
     }
 
+    /// The format to copy in, which is [`SelectionFormat::Plain`] whenever the
+    /// requested one cannot be produced.
+    ///
+    /// Only a Markdown view can return source. Reconstructing HTML would mean
+    /// spelling every attribute back out — a mark's color, an image's
+    /// dimensions, a cell's alignment — with a new way to lose one at each
+    /// step, and html5ever records no source offsets to fall back on (it
+    /// reports only line numbers), so there is no original text to copy from
+    /// either.
     fn effective_format(&self) -> SelectionFormat {
         match self.format {
             TextViewFormat::Markdown => self.selection_format,
@@ -358,11 +459,23 @@ impl TextViewState {
         }
     }
 
+    /// A pending full replacement leaves the previous document on screen, but
+    /// that document must no longer supply clipboard content.
+    pub(super) fn has_current_copy_document(&self) -> bool {
+        self.committed_revision >= self.full_update_revision
+    }
+
+    /// Return the selected text, with `blocks` bounding which top-level blocks
+    /// the selection covers.
+    ///
+    /// The range comes from the selection endpoints, which know their block
+    /// even after it scrolls out of view; see
+    /// [`ParsedDocument::selected_text`](crate::text::document::ParsedDocument).
     pub(super) fn selected_text_in(&self, blocks: Option<RangeInclusive<usize>>) -> String {
         let format = self.effective_format();
 
         if self.select_all {
-            if format == SelectionFormat::Source {
+            if format != SelectionFormat::Plain {
                 return self.source().to_string();
             }
 
@@ -373,7 +486,7 @@ impl TextViewState {
         // past the block walk. Source mode cannot take it: the word it stored
         // has lost its markup. The click also set the inline selection it came
         // from, so the walk reconstructs the same range with the markup intact.
-        if format != SelectionFormat::Source
+        if format == SelectionFormat::Plain
             && let Some(text) = &self.selected_text_override
         {
             return text.clone();
@@ -382,6 +495,21 @@ impl TextViewState {
         self.parsed_content.document.selected_text(format, blocks)
     }
 
+    /// Force a full re-measure of the block list after the document has been
+    /// replaced.
+    ///
+    /// `Document::render_root` only calls `ListState::reset` when the block
+    /// *count* changes, and the full-measure pass enabled by `measure_all` is
+    /// a one-shot latch that only `reset`, `remeasure_items`, or a width
+    /// change re-arms. Replacing a document with one that happens to have the
+    /// same number of blocks therefore leaves every cached height belonging to
+    /// the *previous* document. The list summary height stays wrong, and since
+    /// the wheel clamps against that summary, the blocks past the false bottom
+    /// can never scroll into view to be re-measured -- the clamp seals itself.
+    ///
+    /// `remeasure_items` re-arms the latch and marks the items unmeasured
+    /// while keeping their old sizes as hints, so the scrollbar does not
+    /// collapse in the frame before the next layout measures the real heights.
     fn invalidate_measured_heights(&self) {
         let count = self.list_state.item_count();
         if count > 0 {
@@ -389,6 +517,11 @@ impl TextViewState {
         }
     }
 
+    /// Remeasure inline resources after their prepared content or metrics change.
+    ///
+    /// Call from the resource owner's completion handler, through a weak entity
+    /// when the task can outlive this view. This does not reparse the document.
+    /// Existing logical selection is retained until the next selection gesture.
     pub fn invalidate_inline_layout(&mut self, cx: &mut Context<Self>) {
         self.preserve_selection_for_reflow();
         cx.notify();
@@ -405,6 +538,10 @@ impl TextViewState {
         if !append {
             self.full_update_revision = self.revision;
             self.selection_revision = self.selection_revision.wrapping_add(1);
+            // Old native layouts must not project a still-active gesture back
+            // into replaced content, including while a large parse is pending.
+            self.selection_adapter.clear_copy_projections(cx);
+            self.parsed_content.document.clear_selection();
         }
         let parse_synchronously = !append && text.len() <= MAX_SYNC_FULL_REPLACE_BYTES;
         let update_options = UpdateOptions {
@@ -456,6 +593,9 @@ impl TextViewState {
         _ = self.tx.try_send(update_options);
     }
 
+    /// Whether [`Self::commit_parsed_update`] commits `parsed_update`: it is
+    /// not older than what is committed or than the last replacement, nor
+    /// the background parser acknowledging a synchronous parse.
     fn commits(&self, parsed_update: &ParsedUpdate) -> bool {
         if parsed_update.revision < self.full_update_revision
             || parsed_update.revision <= self.committed_revision
@@ -466,6 +606,14 @@ impl TextViewState {
         !parsed_update.baseline_ack
     }
 
+    /// Commit a result of the background parser.
+    ///
+    /// A stream that appends faster than a parse completes has always moved
+    /// past the revision the result was parsed from, so only discarding
+    /// results of an older revision would show nothing until the stream
+    /// stops. A result parsed since the text was last replaced is a prefix of
+    /// the current text and is committed; one from before that replacement,
+    /// or older than what is already committed, is discarded.
     fn commit_parsed_update(&mut self, parsed_update: ParsedUpdate, cx: &mut Context<Self>) {
         if !self.commits(&parsed_update) {
             return;
@@ -510,6 +658,10 @@ impl TextViewState {
         cx.notify();
     }
 
+    /// The text this view renders, which [`RangeHighlight`] ranges index.
+    ///
+    /// This is the string plain copy produces, as of the last parse that
+    /// landed; text set since then is not in it until its parse lands.
     pub fn rendered_text(&self) -> RenderedText {
         RenderedText::new(
             self.entity_id,
@@ -519,6 +671,45 @@ impl TextViewState {
         )
     }
 
+    /// The rendered text as AccessKit text runs, so a screen reader can read the body.
+    ///
+    /// The runs follow [`Self::rendered_text`], which tracks the document as its parses land,
+    /// so text set or streamed in reaches the tree with the frame that shows it. A select-all
+    /// is reported as the selection; any other selection is not mapped yet, so the view
+    /// reports none rather than a wrong one.
+    ///
+    /// The runs are kept until the text, the select-all or the scale changes, so a long
+    /// document is not split into characters again on every frame.
+    pub(super) fn accessibility_text_runs(&mut self, scale: f32) -> Option<Rc<A11yTextRuns>> {
+        let key = (self.committed_revision, self.select_all, scale);
+        if let Some((cached, runs)) = &self.a11y_text_runs
+            && *cached == key
+        {
+            return Some(runs.clone());
+        }
+        let text = self.rendered_text();
+        let text = text.as_str();
+        let selection = self.select_all.then_some((0, text.len()));
+        let runs = Rc::new(A11yTextRuns::capture(text, selection, scale, |_| None)?);
+        self.a11y_text_runs = Some((key, runs.clone()));
+        Some(runs)
+    }
+
+    /// Replace the range highlights, whose ranges index the current rendered text.
+    ///
+    /// Compute ranges from the current [`Self::rendered_text`] and set them in
+    /// the same update. Search the new text again after its content changes.
+    /// Ranges of the Markdown source, such as [`Self::selected_source_range`]
+    /// returns, convert with [`RenderedText::range_for_source`].
+    /// A range crossing blocks paints in both, skipping their separator.
+    /// Text outside every block (separators, custom blocks, HTML blocks, and
+    /// inline objects) is left unpainted. Any invalid range rejects the set.
+    ///
+    /// Highlights follow unchanged text through updates. Text appended while
+    /// streaming keeps earlier highlights; after a table edit, cells in and
+    /// after the edited row lose theirs because cells are known by position.
+    /// Text backgrounds such as `<mark>` paint over a highlight; inline code
+    /// backgrounds paint under it.
     pub fn set_range_highlights(
         &mut self,
         highlights: impl IntoIterator<Item = RangeHighlight>,
@@ -533,6 +724,28 @@ impl TextViewState {
         Ok(())
     }
 
+    /// Scroll the line `range` starts on into view, `range` indexing the
+    /// current rendered text, as with [`Self::set_range_highlights`].
+    ///
+    /// A [`Self::scrollable`] view scrolls itself. Otherwise the nearest
+    /// enclosing `gpui::list` scrolls, as long as the row holding the view is
+    /// laid out, so scroll to that row first when it may be off screen. Any
+    /// other scroll container scrolls through
+    /// [`TextView::on_reveal`](crate::text::TextView::on_reveal). An empty
+    /// range reveals the line of its position; a range in text that belongs
+    /// to no block's text, such as a custom block's, scrolls its whole block
+    /// into a scrollable view.
+    ///
+    /// Only the latest reveal is carried out. It follows the content as
+    /// [range highlights](Self::set_range_highlights) do, and it is dropped
+    /// when its text changes, when the view clamps its lines, or when it
+    /// cannot be shown within a second, so it never scrolls long after it
+    /// was asked for. A whole block taller than the view, scrolled to from
+    /// below, shows its end.
+    ///
+    /// Revealing is best effort: `Ok(())` means the range is valid for the
+    /// current text and the request was taken, not that the view has
+    /// scrolled. A dropped request is not reported.
     pub fn reveal_range(
         &mut self,
         range: Range<usize>,
@@ -555,12 +768,20 @@ impl TextViewState {
         Ok(())
     }
 
+    /// Remove all range highlights.
     pub fn clear_range_highlights(&mut self, cx: &mut Context<Self>) {
         if self.range_highlights.take().is_some() {
             cx.notify();
         }
     }
 
+    /// Carry the range highlights over to `new`, the document the update of
+    /// `revision` parsed, before it replaces the current one.
+    ///
+    /// `append` is whether that update parsed only appended text onto the
+    /// document before it. Only when no update has replaced the text since
+    /// the current document was committed was that document the current one,
+    /// so only then do the blocks before its last stay unchanged.
     fn reconcile_range_highlights(&mut self, new: &ParsedDocument, revision: usize, append: bool) {
         let tail_only = append && self.full_update_revision <= self.committed_revision;
         self.committed_revision = revision;
@@ -579,6 +800,15 @@ impl TextViewState {
         }
     }
 
+    /// Tell the scrollable list which blocks an append replaced, before `new`,
+    /// the appended document, replaces the current one.
+    ///
+    /// An append parses only the current document's last block again, so the
+    /// blocks before it keep their spans and their measured heights. Without
+    /// this, `render_root` resets the list whenever the block count changes,
+    /// which scrolled a streaming view back to the top and measured every
+    /// block again on each new block. Only a grown block count is handled
+    /// here; anything else is left to that reset.
     fn splice_appended_blocks(&self, new: &ParsedDocument) {
         let old = &self.parsed_content.document.blocks;
         let (old_count, new_count) = (old.len(), new.blocks.len());
@@ -606,10 +836,18 @@ impl TextViewState {
             .splice(old_count..old_count, new_count - old_count);
     }
 
+    /// Save bounds and unselect if bounds changed.
     pub(super) fn update_bounds(&mut self, bounds: Bounds<Pixels>, _cx: &mut App) {
         self.bounds = bounds;
     }
 
+    /// The index of the top-level block at `content_y`, in this view's content
+    /// coordinates (the same space the base selection endpoint stores its point in).
+    ///
+    /// Only laid-out blocks can be located, which is enough for a selection
+    /// endpoint: the user can only put one where they can see it. Returns
+    /// `None` for a view that is not virtualized, where every block paints and
+    /// the range is not needed.
     pub(super) fn block_ix_at(&self, content_y: Pixels) -> Option<usize> {
         if !self.scrollable {
             return None;
@@ -649,6 +887,8 @@ impl TextViewState {
         &self.focus_handle
     }
 
+    /// Whether this view has a view-local selection (select-all, multi-click, or override),
+    /// independent of the window-level selection.
     pub(super) fn has_view_selection(&self) -> bool {
         self.select_all
             || self.multi_click_selection.is_some()
@@ -677,6 +917,7 @@ impl TextViewState {
         self.selection_adapter.set_local_selection(false, cx);
     }
 
+    /// Clear the current text selection.
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.reset_selection_and_adapter(cx);
         cx.notify();
@@ -690,6 +931,7 @@ impl TextViewState {
         }
     }
 
+    /// Select all rendered text in this view.
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.multi_click_selection = None;
         self.selected_text_override = None;
@@ -700,11 +942,15 @@ impl TextViewState {
         cx.notify();
     }
 
+    /// Selects what a multi-click at `pos` selected, from the caret `start`
+    /// to the caret `end` in window coordinates. A drag from the click
+    /// extends it by the same unit.
     pub(crate) fn set_multi_click_selection(
         &mut self,
         pos: Point<Pixels>,
         kind: TextViewMultiClickKind,
         selected_text: String,
+        (start, end): (Bounds<Pixels>, Bounds<Pixels>),
         cx: &mut App,
     ) {
         self.preserve_inline_selection = false;
@@ -720,13 +966,39 @@ impl TextViewState {
         self.is_selecting = false;
         self.auto_scroll.stop();
         self.selection_adapter.set_local_selection(true, cx);
+        let click_count = match kind {
+            TextViewMultiClickKind::Word => 2,
+            TextViewMultiClickKind::Paragraph | TextViewMultiClickKind::Line => 3,
+        };
+        self.selection_adapter
+            .hold_multi_click(start, end, click_count, cx);
     }
 
-    pub(crate) fn set_multi_click_line(&mut self, bounds: Bounds<Pixels>, cx: &mut App) {
+    /// Hands a multi-click selection over to the window selection, which a
+    /// drag from the click has taken beyond what the click selected.
+    pub(super) fn end_multi_click_selection(&mut self, cx: &mut App) {
+        if self.multi_click_selection.take().is_some() {
+            self.selected_text_override = None;
+            self.selection_adapter.set_local_selection(false, cx);
+        }
+    }
+
+    /// Selects every inline in `rows.bounds`, as a triple click on a
+    /// paragraph laid out as an inline flow does: from the start of its first
+    /// row to the end of its last row.
+    pub(crate) fn set_multi_click_line(&mut self, rows: ParagraphRows, cx: &mut App) {
+        let bounds = rows.bounds;
         self.set_multi_click_selection(
             bounds.center(),
             TextViewMultiClickKind::Line,
             String::new(),
+            (
+                caret_line_box(bounds.origin, rows.first_row_height),
+                caret_line_box(
+                    gpui::point(bounds.right(), bounds.bottom() - rows.last_row_height),
+                    rows.last_row_height,
+                ),
+            ),
             cx,
         );
         self.selected_text_override = None;
@@ -743,11 +1015,30 @@ impl TextViewState {
         });
     }
 
+    /// Return the window selection (anchor, cursor) in window coordinates if
+    /// this view participates in it.
+    ///
+    /// Single-view fast path: when both endpoints are anchored inside one
+    /// TextView, only that view participates (identical to the previous
+    /// per-view behavior).
     pub(crate) fn selection_points(&self, cx: &App) -> Option<(Point<Pixels>, Point<Pixels>)> {
         if !self.selectable {
             return None;
         }
         self.selection_adapter.selection_points(cx)
+    }
+
+    /// [`Self::selection_points`] for the text that paints now: a drag that
+    /// started in a table cell selects only in that cell. Call it only while
+    /// painting, so the cell the text is in is known.
+    pub(crate) fn painted_selection_points(
+        &self,
+        cx: &App,
+    ) -> Option<(Point<Pixels>, Point<Pixels>)> {
+        if !self.selectable {
+            return None;
+        }
+        self.selection_adapter.painted_selection_points(cx)
     }
 
     pub(crate) fn has_selection(&self, cx: &App) -> bool {
@@ -770,6 +1061,12 @@ impl TextViewState {
 
     pub(crate) fn is_selectable(&self) -> bool {
         self.selectable
+    }
+
+    /// Whether selectable text should show the I-beam now: always, unless the
+    /// [`super::TextView`] sets its own cursor, then only mid-drag.
+    pub(crate) fn shows_text_cursor(&self) -> bool {
+        self.hover_cursor.is_none() || self.is_selecting
     }
 
     pub(crate) fn is_all_selected(&self) -> bool {
@@ -795,6 +1092,26 @@ impl TextViewState {
     }
 }
 
+/// The rows a triple click selects as one paragraph: their union, and the
+/// heights of the first and last rows for the selection's carets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ParagraphRows {
+    pub(crate) bounds: Bounds<Pixels>,
+    pub(crate) first_row_height: Pixels,
+    pub(crate) last_row_height: Pixels,
+}
+
+impl ParagraphRows {
+    /// One row on its own.
+    pub(crate) fn single(bounds: Bounds<Pixels>) -> Self {
+        Self {
+            bounds,
+            first_row_height: bounds.size.height,
+            last_row_height: bounds.size.height,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TextViewMultiClickSelection {
     pub(crate) pos: Point<Pixels>,
@@ -810,6 +1127,9 @@ pub(crate) enum TextViewMultiClickKind {
 }
 
 impl TextViewState {
+    /// Starts a frame of the pending reveal: the line to hand to rendering,
+    /// and the block a scrollable view has to scroll to first, because it is
+    /// off screen or the reveal is of a whole block.
     fn reveal_frame(
         &mut self,
         now: Instant,
@@ -886,10 +1206,13 @@ impl Render for TextViewState {
             code_block_highlighter: self.code_block_highlighter.clone(),
             table_actions: self.table_actions.clone(),
             link_click_handler: self.link_click_handler.clone(),
+            link_hook: self.link_hook.clone(),
+            task_toggle_handler: self.task_toggle_handler.clone(),
             image_source: self.image_source.clone(),
             markdown_extensions: self.markdown_extensions.clone(),
             stream_fade,
             range_highlights: self.range_highlights.clone(),
+            foregrounds: Default::default(),
             reveal,
             body_font_size,
         };

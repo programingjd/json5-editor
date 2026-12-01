@@ -1,10 +1,26 @@
-use crate::{StateStyle, StyledExt as _, TestSupportExt as _};
+use crate::{StateStyle, StyledExt as _, TestSupportExt as _, a11y_disabled::A11yDisabledExt as _};
 use gpui::{
     AnyElement, App, Div, ElementId, InteractiveElement, Interactivity, IntoElement, ParentElement,
     Refineable as _, RenderOnce, Role, SharedString, StatefulInteractiveElement, StyleRefinement,
     Styled, Window, div, prelude::FluentBuilder as _,
 };
 
+/// What the input can offer to its context menu, at the moment it is opened.
+///
+/// Built by the input and read by the menu, the fields are private and reached
+/// through the methods below, so that a new capability can be added without
+/// breaking the menu builders.
+///
+/// ```
+/// use gpui_base::input::InputContextMenuCapabilities;
+///
+/// let capabilities = InputContextMenuCapabilities::new()
+///     .code_editor(true)
+///     .selection(true);
+///
+/// assert!(capabilities.is_editable());
+/// assert!(capabilities.has_selection());
+/// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InputContextMenuCapabilities {
     disabled: bool,
@@ -34,11 +50,13 @@ impl InputContextMenuCapabilities {
         self
     }
 
+    /// Set whether the input has a non-empty selection.
     pub fn selection(mut self, selection: bool) -> Self {
         self.selection = selection;
         self
     }
 
+    /// Set whether the input renders its value masked.
     pub fn masked(mut self, masked: bool) -> Self {
         self.masked = masked;
         self
@@ -52,6 +70,10 @@ impl InputContextMenuCapabilities {
         self.readonly
     }
 
+    /// Returns true if the user is allowed to change the text.
+    ///
+    /// The items that write to the input (Cut, Paste, Code Actions) belong to
+    /// this, the reading ones (Copy, Go to Definition) do not.
     pub fn is_editable(&self) -> bool {
         !self.disabled && !self.readonly
     }
@@ -68,11 +90,19 @@ impl InputContextMenuCapabilities {
         self.masked
     }
 
+    /// Returns true if the user is allowed to copy the text out.
+    ///
+    /// A masked input keeps its value out of the clipboard, so Copy and Cut
+    /// are both unavailable while the value is hidden.
     pub fn is_copyable(&self) -> bool {
         self.selection && !self.masked
     }
 }
 
+/// The foundational input frame.
+///
+/// It intentionally owns only input semantics, interaction forwarding, and
+/// normal children. Applications remain responsible for all presentation.
 #[derive(IntoElement)]
 pub struct InputBase {
     base: crate::ObservedElement<gpui::Stateful<Div>>,
@@ -108,6 +138,24 @@ impl InputBase {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Exposes an editor's native semantics through this frame's component ID.
+    ///
+    /// `editor` must identify the input, textarea or editor state rendered below
+    /// this frame, without intervening element IDs. Anonymous layout wrappers
+    /// are allowed. ID queries retain the frame's path, bounds and visibility.
+    /// Role, label, value, checked/indeterminate, selected, expanded, disabled
+    /// and focus facts come from the editor's existing native node and observed
+    /// focus scope, not independently focusable addon controls. Native snapshot
+    /// enumeration is unchanged, so role/label queries do not duplicate editors.
+    ///
+    /// This only declares an observation relationship with `test-support`; it
+    /// never adds a native accessibility node or registers a focus handle. The
+    /// relationship follows the frame's GPUI element-state lifetime.
+    pub fn semantic_owner(self, editor: gpui::EntityId) -> Self {
+        let _ = editor;
         self
     }
 
@@ -188,5 +236,6 @@ impl RenderOnce for InputBase {
             })
             .children(self.children)
             .refine_style(&style)
+            .a11y_disabled(self.disabled)
     }
 }

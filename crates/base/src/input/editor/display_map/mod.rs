@@ -3,12 +3,13 @@ mod inline_line;
 pub(crate) use inline_line::{InlineFragment, InputLine};
 mod fold_map;
 mod folding;
+mod spacer_map;
 mod text_wrapper;
 mod wrap_map;
 
 // Re-export public API
 pub use self::display_map::{DisplayMap, WrappingIndent};
-pub(crate) use self::text_wrapper::{LineLayout, RewrapJob};
+pub(crate) use self::text_wrapper::{FontSpan, LineLayout, RewrapJob};
 
 // Re-export FoldRange and extract_fold_ranges
 pub use folding::FoldRange;

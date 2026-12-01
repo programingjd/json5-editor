@@ -1,17 +1,60 @@
 use gpui::{
-    Anchor, AnyElement, App, Bounds, Context, ElementId, FocusHandle, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement, PathBuilder, Pixels, Point, RenderOnce,
-    StyleRefinement, Styled, Window, canvas, point, prelude::FluentBuilder as _, px,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, Bounds, Context, ElementId,
+    FocusHandle, InteractiveElement as _, IntoElement, MouseButton, ParentElement, PathBuilder,
+    Pixels, Point, RenderOnce, StyleRefinement, Styled, Window, canvas, point,
+    prelude::FluentBuilder as _, px,
 };
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use crate::{ActiveTheme as _, ThemeStyled as _};
-use crate::{Selectable, StyledExt as _, styled::popover_ring, v_flex};
+use crate::{
+    Selectable, StyledExt as _,
+    animation::ease_out_cubic,
+    styled::{popover_ring, popover_shadow},
+    v_flex,
+};
 use gpui_base::Placement;
 use gpui_base::Popover as BasePopover;
 pub use gpui_base::PopoverState;
 
 pub(crate) fn init(_: &mut App) {}
+
+/// How long a dropdown takes to settle into place after it opens.
+const DROPDOWN_ENTER_DURATION: Duration = Duration::from_millis(150);
+
+/// Where a dropdown starts out, relative to where it comes to rest.
+const DROPDOWN_ENTER_OFFSET: Pixels = px(-8.);
+
+fn dropdown_positioner(bounds: Bounds<Pixels>) -> gpui_base::Positioner {
+    gpui_base::Positioner::side(bounds)
+        .placement(gpui_base::Placement::Bottom)
+        .align(gpui_base::Align::Start)
+        .offset(px(6.))
+        .margin(px(8.))
+}
+
+/// Positions a dropdown surface under its trigger and animates it in.
+pub(crate) fn dropdown_popup(
+    id: impl Into<ElementId>,
+    bounds: Bounds<Pixels>,
+    surface: impl IntoElement + Styled + 'static,
+    cx: &App,
+) -> gpui_base::Positioner {
+    let travel: f32 = DROPDOWN_ENTER_OFFSET.into();
+    // Read out here: the animation runs long after `cx` is gone.
+    let ring = popover_ring(cx);
+
+    dropdown_positioner(bounds).child(surface.with_animation(
+        id,
+        Animation::new(DROPDOWN_ENTER_DURATION).with_easing(ease_out_cubic),
+        move |surface, delta| {
+            surface
+                .top(px(travel * (1. - delta)))
+                .opacity(delta)
+                .shadow(popover_shadow(ring, delta * delta * delta))
+        },
+    ))
+}
 
 #[derive(IntoElement)]
 pub struct Popover {
@@ -19,6 +62,7 @@ pub struct Popover {
     style: StyleRefinement,
     anchor: Anchor,
     offset: Option<Pixels>,
+    boundary: Option<Bounds<Pixels>>,
     arrow: bool,
     default_open: bool,
     open: Option<bool>,
@@ -46,6 +90,7 @@ impl Popover {
             style: StyleRefinement::default(),
             anchor: Anchor::TopLeft,
             offset: None,
+            boundary: None,
             arrow: false,
             trigger: None,
             trigger_style: None,
@@ -68,6 +113,15 @@ impl Popover {
 
     pub fn offset(mut self, offset: impl Into<Pixels>) -> Self {
         self.offset = Some(offset.into());
+        self
+    }
+
+    /// Keep the popover inside `boundary`, in window coordinates, instead of
+    /// the whole window, such as the pane of a split view its trigger sits in.
+    /// It is clamped against the boundary's edges like it is against the
+    /// window's; the window's margin still applies where the two meet.
+    pub fn boundary(mut self, boundary: Bounds<Pixels>) -> Self {
+        self.boundary = Some(boundary);
         self
     }
 
@@ -158,7 +212,8 @@ impl Popover {}
 
 impl RenderOnce for Popover {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let anchor = self.anchor;
+        // The arrow points at the physical corner the popup resolved to.
+        let anchor = gpui_base::logical_anchor(self.anchor, gpui_base::LayoutDirection::global(cx));
         let arrow_size = if self.arrow {
             window.rem_size() * 0.375
         } else {
@@ -182,9 +237,12 @@ impl RenderOnce for Popover {
         let content = self.content;
         let trigger_style = self.trigger_style;
 
+        let boundary = self.boundary;
+
         BasePopover::new(self.id)
             .anchor(self.anchor)
             .offset(offset)
+            .when_some(boundary, |this, boundary| this.boundary(boundary))
             .on_position(move |position, trigger| resolved.set(Some((position, trigger))))
             .mouse_button(self.mouse_button)
             .default_open(self.default_open)

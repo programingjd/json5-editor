@@ -2,6 +2,7 @@
 
 The editor uses [JetBrains Icons](https://intellij-icons.jetbrains.design/),
 from the [IntelliJ Community icon sources](https://github.com/JetBrains/intellij-community/tree/master/platform/icons).
+The `add-clause.svg` icon comes from the [IntelliJ Scala plugin](https://github.com/JetBrains/intellij-scala).
 The JetBrains icon set is distributed under [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0).
 [icons.json](../icons.json) records each bundled icon's source URL, provider and
 SHA-256 hash. Paths are relative to the manifest in `assets/`.

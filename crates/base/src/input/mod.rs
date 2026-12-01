@@ -7,6 +7,7 @@
 
 use gpui::App;
 
+/// Character used by masked editor modes.
 pub(crate) const MASK_CHAR: char = '•';
 
 #[path = "editor/auto_close.rs"]
@@ -29,6 +30,8 @@ mod editor;
 mod element;
 #[path = "editor/highlighting.rs"]
 mod highlighting;
+#[path = "base/history.rs"]
+mod history;
 #[path = "editor/indent.rs"]
 mod indent;
 #[path = "base/inline_tokens.rs"]
@@ -42,6 +45,8 @@ pub use token_presentation::{
     InlineTokenClickEvent, InlineTokenClickListener, InlineTokenContext, InlineTokenHoverEvent,
     InlineTokenHoverListener, InlineTokenRenderer,
 };
+#[path = "base/a11y_text.rs"]
+pub(crate) mod a11y_text;
 #[path = "base/kind.rs"]
 mod kind;
 #[path = "editor/language.rs"]
@@ -50,6 +55,8 @@ mod language;
 pub mod language_config;
 #[path = "base/layout.rs"]
 mod layout;
+#[path = "editor/line_decorations.rs"]
+mod line_decorations;
 #[path = "editor/lsp/mod.rs"]
 mod lsp;
 #[path = "base/mask_pattern.rs"]
@@ -58,22 +65,32 @@ mod mask_pattern;
 mod mode;
 #[path = "base/movement.rs"]
 mod movement;
+#[path = "base/paste.rs"]
+mod paste;
 #[path = "base/preparation.rs"]
 mod preparation;
 #[path = "base/rewrap.rs"]
 mod rewrap;
 #[path = "base/rope_ext.rs"]
 mod rope_ext;
-#[path = "base/scrollbar_presentation.rs"]
 mod scrollbar_presentation;
 #[path = "editor/search.rs"]
 mod search;
 #[path = "base/selection.rs"]
 mod selection;
+pub use paste::{PasteTransform, PasteTransformStep, PasteTransformer};
+pub use history::HistoryReplay;
+#[path = "editor/spacers.rs"]
+mod spacers;
+#[path = "base/spelling.rs"]
+mod spelling;
 #[path = "base/state.rs"]
 mod state;
+#[path = "base/tab_stops.rs"]
+mod tab_stops;
 pub use preparation::InputPreparation;
 mod textarea;
+pub use scrollbar_presentation::{EditorScrollbarContext, EditorScrollbarRenderer};
 #[path = "base/touch.rs"]
 mod touch;
 #[path = "base/undo_manager.rs"]
@@ -85,39 +102,47 @@ pub(crate) fn init(cx: &mut App) {
 
 pub use crate::number_input::{NumberInputEvent, NumberStep};
 pub use base::{InputBase, InputContextMenuCapabilities, InputStyles};
+pub use blink_cursor::CursorBlink;
 pub use cursor::Selection;
 pub use decorations::{
-    RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, TextDecoration,
-    TextDecorationCollection,
+    GutterDecoration, GutterDecorationCollection, OverviewRulerDecoration,
+    OverviewRulerDecorationCollection, OverviewRulerLane, RangeDecoration,
+    RangeDecorationCollection, RangeDecorationStyle, TextDecoration, TextDecorationCollection,
 };
 pub use diagnostics::{
     Diagnostic, DiagnosticEntry, DiagnosticRelatedInformation, DiagnosticSet, DiagnosticSeverity,
     DiagnosticSummary, DiagnosticTag, RelatedInformation,
 };
 pub use display_map::{BufferPoint, DisplayMap, DisplayPoint, FoldRange, WrappingIndent};
-pub use editor::{Editor, EditorState};
+pub use editor::{Editor, EditorLineNumberRenderer, EditorState};
 pub use highlighting::{
-    DiagnosticColors, FoldIconRenderer, HighlightStyleResolver, InputEditorStyle, InputHighlighter,
-    InputHighlighterFactory, SharedHighlightStyleResolver, SyntaxContext, SyntaxContextProvider,
+    DiagnosticColors, FoldIconRenderer, FoldPlaceholderRenderer, HighlightStyleResolver,
+    InputEditorStyle, InputHighlighter, InputHighlighterFactory, SharedHighlightStyleResolver,
+    SyntaxContext, SyntaxContextProvider,
 };
 pub use indent::TabSize;
 pub use input::{Input, InputState};
 pub use kind::{
-    EditorExtras, EditorMode, InputExtras, InputMode, InputModeKind, MultiLineMode, TextareaMode,
+    EditorExtras, EditorMode, InputExtras, InputMode, InputModeKind, MultiLineMode, TextareaExtras,
+    TextareaMode,
 };
 pub(crate) use language::EditorLanguage;
 pub use language::{LanguageProvider, set_language_config, set_language_provider};
 pub(crate) use language_config::LanguageConfig;
 pub use language_config::{AutoClosingPair, BracketPair, IndentationRules};
+pub use layout::{GutterColumn, InputHit, InputHitArea};
+pub use line_decorations::{LineDecoration, LineDecorationCollection, LineDecorationProvider};
 pub use lsp::{
-    CompletionMenuOptions, CompletionMenuState, CompletionProvider, DocumentColorProvider,
-    DocumentRangeSemanticTokensProvider, HoverPopoverState, HoverProvider, Lsp,
+    CompletionHighlighter, CompletionMenuOptions, CompletionMenuState, CompletionProvider,
+    DocumentColorProvider, DocumentRangeSemanticTokensProvider, HoverPopoverState, HoverProvider,
+    Lsp, highlight_characters, highlight_contains, highlight_prefix,
 };
 pub use lsp_types::Position;
 pub use mask_pattern::MaskPattern;
 pub use rope_ext::{InputEdit, Point, RopeExt, RopeLines};
 pub use ropey::Rope;
-pub use scrollbar_presentation::{InputScrollbarContext, InputScrollbarRenderer};
 pub use search::{SearchMatcher, SearchSession};
+pub use spacers::{Spacer, SpacerProvider};
+pub use spelling::{CorrectSpelling, LearnSpelling, Misspelling, SpellChecker};
 pub use state::*;
 pub use textarea::{Textarea, TextareaState};

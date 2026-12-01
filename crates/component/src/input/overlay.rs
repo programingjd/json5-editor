@@ -357,3 +357,17 @@ pub(super) fn render_overlays<M: OverlayMode>(
         .insert(id, (state.downgrade(), host));
     overlays
 }
+
+/// The search panel of this input, while it is open in replace mode.
+pub(super) fn replace_panel<M: OverlayMode>(
+    state: &Entity<InputBaseState<M>>,
+    cx: &App,
+) -> Option<Entity<SearchPanel<M>>> {
+    let session = state.read(cx).search_session();
+    if !session.open || !session.replace_mode {
+        return None;
+    }
+    let registry = cx.try_global::<InputOverlayRegistry<M>>()?;
+    let (_, host) = registry.hosts.get(&state.entity_id())?;
+    Some(host.search.clone())
+}

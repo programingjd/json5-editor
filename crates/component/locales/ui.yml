@@ -101,6 +101,8 @@ List:
   search_placeholder:
     en: Search...
 Input:
+  Clear:
+    en: Clear
   Decrement:
     en: Decrement
   Increment:
@@ -117,6 +119,10 @@ Input:
     en: Paste
   Select All:
     en: Select All
+  No Guesses Found:
+    en: No Guesses Found
+  Learn Spelling:
+    en: Learn Spelling
 Settings:
   search_placeholder:
     en: Search...

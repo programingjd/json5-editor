@@ -1,15 +1,19 @@
-use std::{ops::Range, rc::Rc};
+use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use gpui::{
     AnyElement, App, AppContext as _, AvailableSpace, Bounds, Element, ElementId, Entity,
     FontWeight, InteractiveElement, IntoElement, MouseDownEvent, MouseMoveEvent,
-    ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, StyleRefinement, Styled,
-    Window, deferred, div, point, px,
+    ParentElement as _, Pixels, Position, Render, SharedString, Style, StyleRefinement, Styled,
+    Window, deferred, div, point, prelude::FluentBuilder as _, px, size,
 };
+
+use gpui_base::TestSupportExt as _;
 
 use crate::{
     ActiveTheme as _, StyledExt, ThemeStyled as _,
-    input::{EditorState, popovers::render_markdown},
+    input::{EditorState, popovers::render_markdown_state},
+    scroll::ScrollableElement as _,
+    text::TextViewState,
 };
 
 pub struct HoverPopover {
@@ -58,7 +62,7 @@ impl Render for HoverPopover {
             "hover-popover",
             self.editor.clone(),
             self.symbol_range.clone(),
-            move |window, cx| render_markdown("message", contents.clone(), window, cx),
+            contents,
         )
         .into_any_element()
     }
@@ -69,8 +73,7 @@ pub(crate) struct Popover {
     style: StyleRefinement,
     editor: Entity<EditorState>,
     range: Range<usize>,
-    width_limit: Range<Pixels>,
-    content_builder: Box<dyn Fn(&mut Window, &mut App) -> AnyElement>,
+    markdown: SharedString,
 }
 
 impl Styled for Popover {
@@ -80,23 +83,18 @@ impl Styled for Popover {
 }
 
 impl Popover {
-    pub fn new<F, E>(
+    pub fn new(
         id: impl Into<ElementId>,
         editor: Entity<EditorState>,
         range: Range<usize>,
-        f: F,
-    ) -> Self
-    where
-        F: Fn(&mut Window, &mut App) -> E + 'static,
-        E: IntoElement,
-    {
+        markdown: impl Into<SharedString>,
+    ) -> Self {
         Self {
             id: id.into(),
             editor,
             range,
             style: StyleRefinement::default(),
-            width_limit: px(200.)..px(500.),
-            content_builder: Box::new(move |window, cx| (f)(window, cx).into_any_element()),
+            markdown: markdown.into(),
         }
     }
 
@@ -112,6 +110,29 @@ impl IntoElement for Popover {
     fn into_element(self) -> Self::Element {
         self
     }
+}
+
+/// Requests an out-of-flow placeholder layout so floating popovers do not
+/// participate in parent flex sizing or gaps.
+fn placeholder_layout(window: &mut Window, cx: &mut App) -> gpui::LayoutId {
+    window.request_layout(
+        Style {
+            position: Position::Absolute,
+            ..Style::default()
+        },
+        [],
+        cx,
+    )
+}
+
+/// Cached Markdown entity state for a [`Popover`] so unchanged frames avoid
+/// re-parsing, while clamped cards re-measure cleanly if the viewport widens.
+struct PopoverMarkdownCache {
+    text: SharedString,
+    text_view: Entity<TextViewState>,
+    last_max_width: Pixels,
+    last_rem_size: Pixels,
+    clamped: bool,
 }
 
 pub(crate) struct PopoverLayoutState {
@@ -133,7 +154,7 @@ impl Element for Popover {
 
     fn request_layout(
         &mut self,
-        _: Option<&gpui::GlobalElementId>,
+        global_id: Option<&gpui::GlobalElementId>,
         _: Option<&gpui::InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
@@ -142,7 +163,7 @@ impl Element for Popover {
             Some(bounds) => bounds,
             None => {
                 return (
-                    div().into_any_element().request_layout(window, cx),
+                    placeholder_layout(window, cx),
                     PopoverLayoutState {
                         bounds: Bounds::default(),
                         element: None,
@@ -151,20 +172,62 @@ impl Element for Popover {
             }
         };
 
-        let max_width = self
-            .width_limit
-            .end
-            .min(window.bounds().size.width - SNAP_TO_EDGE * 2)
-            .max(px(200.));
-        let max_height = (window.bounds().size.height - SNAP_TO_EDGE * 2).min(px(320.));
+        // Resolve both constraints against the window before measuring Markdown.
+        // Fit short content to its text up to a readable maximum width so prose
+        // wraps, while the single scroll owner bounds long signatures and
+        // documentation without shrinking their rows.
+        let rem_size = window.rem_size();
+        let inset = rem_size * 0.5;
+        let viewport = window.bounds().size;
+        let max_width = (rem_size * 32.)
+            .min((viewport.width - inset * 2).max(px(0.)))
+            .floor();
+        let top_space = (trigger_bounds.top() - inset).max(px(0.));
+        let bottom_space = (viewport.height - trigger_bounds.bottom() - inset).max(px(0.));
+        let max_height = (rem_size * 20.).min(top_space.max(bottom_space));
+        let inner_max_height = (max_height - px(2.)).max(px(0.));
+
+        let markdown = self.markdown.clone();
+        let (cache, text_view, pin_max_width) =
+            window.with_optional_element_state(global_id, |state, _| {
+                let cache = state.flatten().unwrap_or_else(|| {
+                    let text_view = cx.new(|cx| TextViewState::markdown(markdown.as_str(), cx));
+                    Rc::new(RefCell::new(PopoverMarkdownCache {
+                        text: markdown.clone(),
+                        text_view,
+                        last_max_width: max_width,
+                        last_rem_size: rem_size,
+                        clamped: false,
+                    }))
+                });
+                let (text_view, pin_max_width) = {
+                    let mut entry = cache.borrow_mut();
+                    let needs_reset = entry.text != markdown
+                        || (entry.clamped
+                            && (max_width > entry.last_max_width
+                                || rem_size != entry.last_rem_size));
+                    if needs_reset {
+                        entry.text = markdown.clone();
+                        entry.text_view =
+                            cx.new(|cx| TextViewState::markdown(markdown.as_str(), cx));
+                        entry.clamped = false;
+                    }
+                    let pin_max_width = entry.clamped && max_width <= entry.last_max_width;
+                    entry.last_max_width = max_width;
+                    entry.last_rem_size = rem_size;
+                    (entry.text_view.clone(), pin_max_width)
+                };
+                ((cache.clone(), text_view, pin_max_width), Some(cache))
+            });
 
         let mut popover = deferred(
             div()
                 .id("hover-popover-content")
+                .test_support()
                 .flex_none()
                 .occlude()
-                .px_2()
-                .py_1()
+                .overflow_hidden()
+                .font_family(cx.theme().font_family.clone())
                 .text_xs()
                 .font_weight(FontWeight::NORMAL)
                 .popover_style(cx)
@@ -172,32 +235,50 @@ impl Element for Popover {
                 .rounded(px(4.))
                 .border_1()
                 .border_color(cx.theme().popover_foreground.opacity(0.5))
+                .when(pin_max_width, |this| this.w(max_width))
                 .max_w(max_width)
                 .max_h(max_height)
-                .overflow_y_scroll()
                 .refine_style(&self.style)
-                .child((self.content_builder)(window, cx)),
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .max_h(inner_max_height)
+                        .child(
+                            div()
+                                .id("hover-popover-body")
+                                .test_support()
+                                .px_2()
+                                .py_1()
+                                .child(render_markdown_state(&text_view, cx)),
+                        )
+                        .overflow_y_scrollbar(),
+                ),
         )
+        .with_priority(gpui_base::POPUP_PRIORITY)
         .into_any_element();
 
-        let popover_size = popover.layout_as_root(AvailableSpace::min_size(), window, cx);
-        const SNAP_TO_EDGE: Pixels = px(8.);
-        let top_space = trigger_bounds.top() - SNAP_TO_EDGE;
-        let right_space = window.bounds().size.width - trigger_bounds.left() - SNAP_TO_EDGE;
-
-        let mut pos = point(
-            trigger_bounds.left(),
-            trigger_bounds.top() - popover_size.height,
+        let popover_size = popover.layout_as_root(
+            size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+            window,
+            cx,
         );
-        if popover_size.height > top_space {
-            pos.y = trigger_bounds.bottom();
-        }
-        if popover_size.width > right_space {
-            pos.x = trigger_bounds.right() - popover_size.width;
-        }
+        let snap_slack = px(1. / window.scale_factor().max(1.));
+        cache.borrow_mut().clamped = popover_size.width + snap_slack >= max_width;
+        let y = if popover_size.height <= top_space {
+            trigger_bounds.top() - popover_size.height
+        } else {
+            trigger_bounds.bottom()
+        };
+        let max_x = (viewport.width - inset - popover_size.width).max(px(0.));
+        let min_x = inset.min(max_x);
+        let max_y = (viewport.height - inset - popover_size.height).max(px(0.));
+        let min_y = inset.min(max_y);
+        let pos = point(
+            trigger_bounds.left().clamp(min_x, max_x),
+            y.clamp(min_y, max_y),
+        );
 
-        let mut empty = div().into_any_element();
-        let layout_id = empty.request_layout(window, cx);
+        let layout_id = placeholder_layout(window, cx);
         (
             layout_id,
             PopoverLayoutState {
