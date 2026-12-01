@@ -46,8 +46,8 @@ pub use global_state::GlobalState;
 pub use gpui_base::Root;
 pub use gpui_base::animation;
 pub use gpui_base::{
-    AxisExt, Edges, FocusTrapElement, InteractiveElementExt, LengthExt, Measure, Placement, Side,
-    measure, measure_if,
+    AxisExt, Edges, FocusTrapElement, InteractiveElementExt, LengthExt, Measure, OngoingScrollExt,
+    Placement, Side, measure, measure_if,
 };
 pub use icon::*;
 pub use index_path::IndexPath;

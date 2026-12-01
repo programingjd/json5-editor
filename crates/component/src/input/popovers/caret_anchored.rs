@@ -7,22 +7,52 @@
 //! the previous frame's.
 
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, Pixels, Point, Size, Style, WeakEntity, Window, px,
+    IntoElement, AnyElement, App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId,
+    InspectorElementId, LayoutId, Pixels, Point, Position, Size, Style, WeakEntity, Window, px,
 };
 
 use crate::input::{EditorState, PrepaintCaretGeometry};
 
+const CARET_GAP: Pixels = px(4.);
+
+/// Computes the caret-anchored popup origin from fresh prepaint geometry.
+///
+/// Shared by the completion and code-action menus so both anchor to the
+/// same point: just below the caret, nudged left. The result is in window
+/// coordinates, matching where the caret itself is painted.
 pub(crate) fn caret_popup_anchor(geometry: PrepaintCaretGeometry) -> Point<Pixels> {
     Point::new(
-        geometry.cursor_bounds().origin.x - px(4.),
-        geometry.cursor_bounds().origin.y
-            + geometry.scroll_offset().y
-            + geometry.line_height()
-            + px(4.),
+        geometry.cursor_bounds().origin.x - CARET_GAP,
+        caret_top(geometry) + geometry.line_height() + CARET_GAP,
     )
 }
 
+fn caret_top(geometry: PrepaintCaretGeometry) -> Pixels {
+    geometry.cursor_bounds().origin.y + geometry.scroll_offset().y
+}
+
+/// Moves a popup that does not fit below the caret above it, when there is
+/// more room there.
+fn fit_popup_origin(
+    anchor: Point<Pixels>,
+    popup_height: Pixels,
+    geometry: PrepaintCaretGeometry,
+    viewport_height: Pixels,
+) -> Point<Pixels> {
+    let space_below = viewport_height - anchor.y;
+    let space_above = caret_top(geometry) - CARET_GAP;
+    if popup_height <= space_below || space_above <= space_below {
+        return anchor;
+    }
+    Point::new(anchor.x, (space_above - popup_height).max(px(0.)))
+}
+
+/// A popup positioned at the caret from the input's current-frame prepaint.
+///
+/// The content is built in prepaint (not render) from the resolved anchor,
+/// so position, hitboxes, accessibility bounds, and width/layout decisions
+/// are all consistent with the current frame's caret. Always use inside
+/// `deferred()` so the prepaint runs after the input's prepaint.
 pub(crate) struct CaretAnchoredPopup {
     editor: WeakEntity<EditorState>,
     build: Box<dyn Fn(Point<Pixels>, &mut Window, &mut App) -> AnyElement>,
@@ -39,6 +69,14 @@ impl CaretAnchoredPopup {
             build: Box::new(build),
             content: None,
         }
+    }
+}
+
+impl IntoElement for CaretAnchoredPopup {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
     }
 }
 
@@ -62,7 +100,14 @@ impl Element for CaretAnchoredPopup {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         // The real layout happens in prepaint, once the anchor is resolved.
-        let layout_id = window.request_layout(Style::default(), [], cx);
+        let layout_id = window.request_layout(
+            Style {
+                position: Position::Absolute,
+                ..Style::default()
+            },
+            [],
+            cx,
+        );
         (layout_id, ())
     }
 
@@ -84,7 +129,7 @@ impl Element for CaretAnchoredPopup {
         let anchor = caret_popup_anchor(geometry);
         let mut content = (self.build)(anchor, window, cx);
         let viewport = window.viewport_size();
-        content.layout_as_root(
+        let size = content.layout_as_root(
             Size {
                 width: AvailableSpace::Definite(viewport.width),
                 height: AvailableSpace::Definite(viewport.height),
@@ -92,7 +137,8 @@ impl Element for CaretAnchoredPopup {
             window,
             cx,
         );
-        content.prepaint_at(anchor, window, cx);
+        let origin = fit_popup_origin(anchor, size.height, geometry, viewport.height);
+        content.prepaint_at(origin, window, cx);
         self.content = Some(content);
     }
 
@@ -109,13 +155,5 @@ impl Element for CaretAnchoredPopup {
         if let Some(content) = self.content.as_mut() {
             content.paint(window, cx);
         }
-    }
-}
-
-impl IntoElement for CaretAnchoredPopup {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }

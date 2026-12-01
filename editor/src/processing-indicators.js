@@ -16,13 +16,27 @@ export function createProcessingIndicators(abort) {
   const abortButton = document.getElementById('abort-loading');
   const actions = abortButton.closest('.loading-actions');
   const parsing = document.getElementById('parser-busy');
+  const parsingLabel = parsing.querySelector('.visually-hidden');
   let previousFocus = null;
   let parsingBusy = false;
+  let indentingBusy = false;
+  let replayActivity = '';
   let layoutBusy = false;
   let conversionBusy = false;
   let loadingState = null;
   const updateParsing = () => {
-    parsing.hidden = !parsingBusy || !overlay.hidden;
+    const busy = parsingBusy || indentingBusy || Boolean(replayActivity);
+    parsing.hidden = !busy || !overlay.hidden;
+    parsing.setAttribute('aria-live', (indentingBusy || Boolean(replayActivity)) && overlay.hidden ? 'polite' : 'off');
+    if (parsingLabel) {
+      parsingLabel.textContent = indentingBusy
+        ? 'Indenting pasted content'
+        : replayActivity === 'undo'
+          ? 'Undoing changes'
+          : replayActivity === 'redo'
+            ? 'Redoing changes'
+            : 'Parsing document';
+    }
   };
   const canvasStates = new Map();
   const scrollKeys = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End', ' ']);
@@ -143,6 +157,14 @@ export function createProcessingIndicators(abort) {
     },
     parsing(busy) {
       parsingBusy = busy;
+      updateParsing();
+    },
+    indenting(busy) {
+      indentingBusy = Boolean(busy);
+      updateParsing();
+    },
+    replaying(activity) {
+      replayActivity = activity === 'undo' || activity === 'redo' ? activity : '';
       updateParsing();
     },
   };

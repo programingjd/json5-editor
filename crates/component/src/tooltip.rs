@@ -6,9 +6,10 @@ use std::{
 };
 
 use gpui::{
-    Action, AnyElement, AnyView, App, AppContext, Bounds, Context, ElementId, FontWeight,
-    GlobalElementId, IntoElement, MouseButton, ParentElement, Pixels, Render, SharedString,
-    StatefulInteractiveElement, StyleRefinement, Styled, Window, div, prelude::FluentBuilder, px,
+    Action, AnyElement, AnyView, App, AppContext, AvailableSpace, Bounds, Context, ElementId,
+    FontWeight, GlobalElementId, IntoElement, MouseButton, ParentElement, Pixels, Render,
+    SharedString, Size, StatefulInteractiveElement, StyleRefinement, Styled, Window, div,
+    prelude::FluentBuilder, px, size,
 };
 pub use gpui_base::TooltipDefaults;
 use gpui_base::{
@@ -17,7 +18,7 @@ use gpui_base::{
 };
 
 use crate::{
-    ActiveTheme, Placement, StyledExt,
+    ActiveTheme, ElementExt as _, Placement, StyledExt,
     animation::{EffectTransition, ease_in_out_cubic, ease_out_cubic},
     kbd::Kbd,
     text::Text,
@@ -129,10 +130,17 @@ impl Render for Tooltip {
                 .gap_2()
                 .refine_style(&self.style)
                 .map(|this| {
-                    this.child(div().map(|this| match self.content {
-                        TooltipContext::Text(ref text) => this.child(text.clone()),
-                        TooltipContext::Element(ref builder) => this.child(builder(window, cx)),
-                    }))
+                    this.child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .map(|this| match self.content {
+                                TooltipContext::Text(ref text) => this.child(text.clone()),
+                                TooltipContext::Element(ref builder) => {
+                                    this.child(builder(window, cx))
+                                }
+                            }),
+                    )
                 })
                 .when_some(key_binding, |this, keys| {
                     this.child(
@@ -153,13 +161,48 @@ impl Render for Tooltip {
 const ENTER_DURATION: Duration = Duration::from_millis(150);
 
 const SLIDE_DURATION: Duration = Duration::from_millis(200);
-pub(crate) fn render_tooltip(
+
+#[derive(Default)]
+struct TooltipMotion {
+    drawn_size: Option<Size<Pixels>>,
+    switch_from: Option<(usize, Size<Pixels>)>,
+}
+
+impl TooltipMotion {
+    fn switch_from(&mut self, epoch: usize) -> Option<Size<Pixels>> {
+        match self.switch_from {
+            Some((switch_epoch, size)) if switch_epoch == epoch => Some(size),
+            _ => {
+                self.switch_from = self.drawn_size.map(|size| (epoch, size));
+                self.drawn_size
+            }
+        }
+    }
+}
+
+pub(crate) fn tooltip_renderer()
+-> impl Fn(AnyView, BaseTooltipTransition, &mut Window, &mut App) -> AnyElement + 'static {
+    let motion = Rc::new(RefCell::new(TooltipMotion::default()));
+    move |content_view, transition, window, cx| {
+        render_tooltip(content_view, transition, &motion, window, cx)
+    }
+}
+
+fn render_tooltip(
     content_view: AnyView,
     transition: BaseTooltipTransition,
-    _: &mut Window,
-    _: &mut App,
+    motion: &Rc<RefCell<TooltipMotion>>,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
-    div().child(content_view).map(|element| match transition {
+    let record_size = {
+        let motion = motion.clone();
+        move |bounds: Bounds<Pixels>, _: &mut Window, _: &mut App| {
+            motion.borrow_mut().drawn_size = Some(bounds.size);
+        }
+    };
+
+    match transition {
         BaseTooltipTransition::Switch {
             epoch,
             previous,
@@ -167,14 +210,33 @@ pub(crate) fn render_tooltip(
         } => {
             let same_row = (current.origin.y - previous.origin.y).abs() < px(10.);
             if !same_row {
-                return element.into_any_element();
+                return div()
+                    .child(content_view)
+                    .on_prepaint(record_size)
+                    .into_any_element();
             }
+            let resize = motion
+                .borrow_mut()
+                .switch_from(epoch)
+                .map(|from| (from, natural_size(&content_view, window, cx)))
+                .filter(|(from, to)| from != to);
             let dx = current.center().x - previous.center().x;
             EffectTransition::new(SLIDE_DURATION)
                 .ease(ease_in_out_cubic)
                 .slide_x(-dx, px(0.))
+                .when_some(resize, |transition, (from, to)| {
+                    transition
+                        .width(from.width, to.width)
+                        .height(from.height, to.height)
+                })
                 .apply(
-                    element,
+                    div()
+                        .child(content_view)
+                        .when_some(resize, |this, (from, to)| {
+                            this.overflow_hidden()
+                                .when(from.height == to.height, |this| this.whitespace_nowrap())
+                        })
+                        .on_prepaint(record_size),
                     ElementId::NamedInteger("tooltip-slide".into(), epoch as u64),
                 )
                 .into_any_element()
@@ -184,11 +246,22 @@ pub(crate) fn render_tooltip(
             .slide_y(px(4.), px(0.))
             .fade(0.0, 1.0)
             .apply(
-                element,
+                div().child(content_view).on_prepaint(record_size),
                 ElementId::NamedInteger("tooltip-enter".into(), epoch as u64),
             )
             .into_any_element(),
-    })
+    }
+}
+
+fn natural_size(content_view: &AnyView, window: &mut Window, cx: &mut App) -> Size<Pixels> {
+    div()
+        .child(content_view.clone())
+        .into_any_element()
+        .layout_as_root(
+            size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+            window,
+            cx,
+        )
 }
 
 // ── Extension trait for managed tooltips ─────────────────────────────────────

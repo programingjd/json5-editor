@@ -35,6 +35,7 @@ JetBrains Icons
 Copyright 2000-2023 JetBrains s.r.o. and contributors.
 Individual SVG files retain their original copyright notices where supplied.
 Source: https://github.com/JetBrains/intellij-community/tree/master/platform/icons
+Add Clause icon source: https://github.com/JetBrains/intellij-scala
 Catalogue: https://intellij-icons.jetbrains.design/
 License: Apache License, Version 2.0.
 License URL: https://www.apache.org/licenses/LICENSE-2.0
@@ -55,7 +56,7 @@ GPUI Kit (forked and modified)
 Copyright 2024-2026 Longbridge <https://longbridge.com>.
 Source: https://github.com/longbridge/gpui-kit
 License: Apache License, Version 2.0.
-Bundled copyright notice and license: assets/DEPENDENCY-LICENSES.zip (gpui-kit-0.9.1/LICENSE-APACHE)
+Bundled copyright notice and license: assets/DEPENDENCY-LICENSES.zip (gpui-kit-0.12.0/LICENSE-APACHE)
 This notice is retained with the GPUI Kit-derived asset support code.
 
 License texts and original copyright notices remain with the relevant assets.

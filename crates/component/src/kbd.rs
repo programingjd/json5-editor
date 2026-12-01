@@ -81,19 +81,14 @@ pub struct Kbd {
     style: StyleRefinement,
     stroke: Keystroke,
     alternatives: Vec<Keystroke>,
+    label: Option<SharedString>,
     appearance: bool,
     outline: bool,
 }
 
 impl From<Keystroke> for Kbd {
     fn from(stroke: Keystroke) -> Self {
-        Self {
-            style: StyleRefinement::default(),
-            stroke,
-            alternatives: Vec::new(),
-            appearance: true,
-            outline: false,
-        }
+        Self::new(stroke)
     }
 }
 
@@ -103,8 +98,18 @@ impl Kbd {
             style: StyleRefinement::default(),
             stroke,
             alternatives: Vec::new(),
+            label: None,
             appearance: true,
             outline: false,
+        }
+    }
+
+    /// Create a new Kbd element that shows `label` as it is, for a hint that
+    /// is not one keystroke: `Esc`, `⌘1–9`, `↑↓`, `Enter / Tab`.
+    pub fn label(label: impl Into<SharedString>) -> Self {
+        Self {
+            label: Some(label.into()),
+            ..Self::new(Keystroke::default())
         }
     }
 
@@ -254,22 +259,33 @@ impl Styled for Kbd {
 impl RenderOnce for Kbd {
     fn render(self, _: &mut gpui::Window, cx: &mut gpui::App) -> impl gpui::IntoElement {
         if !self.appearance {
-            return std::iter::once(&self.stroke)
-                .chain(&self.alternatives)
-                .map(Self::format)
-                .collect::<Vec<_>>()
-                .join(" or ")
-                .into_any_element();
+            return match self.label {
+                Some(label) => label.into_any_element(),
+                None => std::iter::once(&self.stroke)
+                    .chain(&self.alternatives)
+                    .map(Self::format)
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+                    .into_any_element(),
+            };
         }
 
-        let hint = self.alternatives.iter().fold(
-            ShortcutHint::new(Self::key_labels(&self.stroke)),
-            |hint, key| hint.with_alternative(Self::key_labels(key)),
-        );
+        let hint = match &self.label {
+            Some(label) => ShortcutHint::new([label.clone()]),
+            None => self.alternatives.iter().fold(
+                ShortcutHint::new(Self::key_labels(&self.stroke)),
+                |hint, key| hint.with_alternative(Self::key_labels(key)),
+            ),
+        };
+        let debug_label = self.label;
+        let debug_stroke = self.stroke;
         div()
             // Lets a test ask whether a given shortcut hint was painted this
             // frame; a no-op outside test-support builds.
-            .debug_selector(|| format!("kbd:{}", self.stroke.unparse()))
+            .debug_selector(move || match &debug_label {
+                Some(label) => format!("kbd:{label}"),
+                None => format!("kbd:{}", debug_stroke.unparse()),
+            })
             .text_color(cx.theme().muted_foreground)
             .when(self.outline, |this| this.bg(cx.theme().tokens.background))
             .text_size(rems(0.6875))

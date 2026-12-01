@@ -16,10 +16,72 @@ use crate::text::{
     },
 };
 
+/// Run the `markdown` parser, catching a panic inside it.
+///
+/// `markdown` 1.0.0 panics on some inputs (wooorm/markdown-rs#275), and the
+/// text being parsed often comes from outside the app, so the panic must not
+/// take the app down. Nothing the parser holds outlives the call. Returns
+/// `None` when the parser panicked.
+fn to_mdast(source: &str, options: &ParseOptions) -> Option<Result<Node, SharedString>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        markdown::to_mdast(source, options)
+    }))
+    .ok()
+    .map(|result| result.map_err(|e| SharedString::from(e.to_string())))
+}
+
+/// A tree that shows `source` as plain text, one paragraph keeping its line
+/// breaks, for a source the parser can't handle.
+fn plain_text_root(source: &str) -> Node {
+    let mut children = Vec::new();
+    let mut offset = 0;
+    for (index, line) in source.split('\n').enumerate() {
+        let row = index + 1;
+        if index > 0 {
+            children.push(Node::Break(mdast::Break {
+                position: Some(markdown::unist::Position::new(
+                    row - 1,
+                    0,
+                    offset - 1,
+                    row,
+                    1,
+                    offset,
+                )),
+            }));
+        }
+        let end = offset + line.len();
+        if !line.is_empty() {
+            children.push(Node::Text(mdast::Text {
+                value: line.to_string(),
+                position: Some(markdown::unist::Position::new(
+                    row,
+                    1,
+                    offset,
+                    row,
+                    line.chars().count() + 1,
+                    end,
+                )),
+            }));
+        }
+        offset = end + 1;
+    }
+    let position = markdown::unist::Position::new(1, 1, 0, 1, 1, source.len());
+    Node::Root(mdast::Root {
+        children: vec![Node::Paragraph(mdast::Paragraph {
+            children,
+            position: Some(position.clone()),
+        })],
+        position: Some(position),
+    })
+}
+
+/// Parse Markdown into a tree of nodes.
 pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument, SharedString> {
     let options = cx.markdown_extensions.parse_options();
-    let mut root =
-        markdown::to_mdast(source, &options).map_err(|e| SharedString::from(e.to_string()))?;
+    let mut root = match to_mdast(source, &options) {
+        Some(result) => result?,
+        None => return Ok(ast_to_document(source, plain_text_root(source), cx)),
+    };
     let mut prose = options;
     prose.constructs.math_text = false;
     prose.constructs.math_flow = false;
@@ -27,6 +89,15 @@ pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument
     Ok(ast_to_document(source, root, cx))
 }
 
+/// Math parsing is on by default, so prose that merely contains two dollar
+/// signs ("$5 and $10") parses as an inline math node. When no plugin claims
+/// such a node, the text between the dollars must stay ordinary Markdown:
+/// emphasis, inline HTML and links inside it render as they would anywhere
+/// else, and inline HTML tags may pair with tags outside the span. Re-parse
+/// the node's source without the math constructs and, when it holds any
+/// markup, splice the result into its parent with positions shifted back into
+/// the document. Plain prose keeps the literal node, whose atomic source
+/// mapping the selection tests rely on.
 fn flatten_unclaimed_math(node: &mut Node, source: &str, options: &ParseOptions, cx: &NodeContext) {
     let Some(children) = node.children_mut() else {
         return;
@@ -65,7 +136,7 @@ fn reparse_as_prose(node: &Node, source: &str, options: &ParseOptions) -> Option
     if !may_hold_inline_markup(literal) {
         return None;
     }
-    let Ok(Node::Root(mut root)) = markdown::to_mdast(literal, options) else {
+    let Some(Ok(Node::Root(mut root))) = to_mdast(literal, options) else {
         return None;
     };
     let [Node::Paragraph(paragraph)] = root.children.as_mut_slice() else {
@@ -85,6 +156,9 @@ fn reparse_as_prose(node: &Node, source: &str, options: &ParseOptions) -> Option
     Some(children)
 }
 
+/// A cheap gate before re-parsing: every inline construct starts with one of
+/// these bytes (tags, emphasis, code, links, images, escapes, entities,
+/// strikethrough) or is a GFM autolink literal.
 fn may_hold_inline_markup(literal: &str) -> bool {
     literal.bytes().any(|byte| {
         matches!(
@@ -118,6 +192,11 @@ enum InlineGroup<'a> {
     Marked(TextMark, &'a [Node]),
 }
 
+/// CommonMark hands each raw inline tag over as its own `Html` node, so
+/// `<strong>x</strong>` arrives as three siblings and the tags alone carry no
+/// text. Pair the formatting tags this renderer knows with their closing tag
+/// among the siblings and treat what lies between as a marked run, the same
+/// way `**x**` is handled.
 fn inline_groups(children: &[Node]) -> Vec<InlineGroup<'_>> {
     let mut groups = Vec::with_capacity(children.len());
     let mut ix = 0;
@@ -236,20 +315,194 @@ fn parse_inline_children(
     children: &[Node],
     cx: &mut NodeContext,
 ) -> String {
-    let mut text = String::new();
     for group in inline_groups(children) {
         match group {
             InlineGroup::Node(child) => {
-                text.push_str(&parse_paragraph(source, paragraph, child, cx));
+                parse_paragraph(source, paragraph, child, cx);
             }
             InlineGroup::Marked(mark, nodes) => {
-                text.push_str(&merge_children_with_mark(
-                    source, paragraph, nodes, mark, cx,
-                ));
+                merge_children_with_mark(source, paragraph, nodes, mark, cx);
             }
         }
     }
+    normalize_inline_boundaries(paragraph)
+}
+
+/// Drops a text node's leading white space when the previous rendered
+/// character is white space or a line break, so a run folded inside its node
+/// stays one space across a dropped HTML comment, and nothing follows a
+/// `<br>` or a hard break indented by the space the line ending became
+/// (#3710). Returns the paragraph's rendered text.
+///
+/// The source mapping shifts with the trim: the removed white space's
+/// segments and marks drop or shrink with it, so selection and copy still
+/// land on the source the surviving characters were drawn from.
+fn normalize_inline_boundaries(paragraph: &mut Paragraph) -> String {
+    let mut at_line_start = true;
+    let mut previous_white_space = false;
+    let mut text = String::new();
+
+    for node in &mut paragraph.children {
+        if node.custom.is_some() || node.image.is_some() {
+            // Unknown rendered width: keep the white space around it.
+            at_line_start = false;
+            previous_white_space = false;
+            continue;
+        }
+        if node.text == "\n" && node.marks.is_empty() {
+            // A rendered line break, from `<br>` or a hard break. White
+            // space held before it is trailing and goes with the line.
+            at_line_start = true;
+            previous_white_space = false;
+            text.push('\n');
+            continue;
+        }
+        let leading = node.text.len() - node.text.trim_start_matches([' ', '\t']).len();
+        // Inline code keeps its white space, so the fold stops where a code
+        // mark begins: `` x `  y` `` keeps the span's leading spaces even
+        // though the run before it ends with one (#3710 review).
+        let code_start = node
+            .marks
+            .iter()
+            .filter(|(range, mark)| mark.code && range.end > 0)
+            .map(|(range, _)| range.start)
+            .min();
+        let leading = leading.min(code_start.unwrap_or(leading));
+        if leading > 0 && (at_line_start || previous_white_space) {
+            trim_leading_white_space(node, leading);
+        }
+        if node.text.is_empty() {
+            continue;
+        }
+        at_line_start = false;
+        previous_white_space = node.text.ends_with([' ', '\t']);
+        text.push_str(&node.text);
+    }
+
+    paragraph
+        .children
+        .retain(|node| node.custom.is_some() || node.image.is_some() || !node.text.is_empty());
     text
+}
+
+/// Removes the first `count` bytes of white space from the node's text,
+/// shifting its marks and source segments over the removed range.
+fn trim_leading_white_space(node: &mut InlineNode, count: usize) {
+    let old_text = std::mem::take(&mut node.text);
+    node.text = old_text[count..].into();
+
+    for (range, _) in &mut node.marks {
+        let start = range.start.saturating_sub(count).min(node.text.len());
+        let end = range.end.saturating_sub(count).min(node.text.len());
+        *range = start..end.max(start);
+    }
+    node.marks.retain(|(range, _)| range.start < range.end);
+
+    for segment in &mut node.source_segments {
+        if segment.rendered.end <= count {
+            // Wholly inside the dropped white space.
+            segment.rendered = 0..0;
+            continue;
+        }
+        let rendered_end = segment.rendered.end - count;
+        if segment.rendered.start >= count {
+            // Wholly after it: the source stays, the bytes shift.
+            segment.rendered = (segment.rendered.start - count)..rendered_end;
+        } else if segment.linear {
+            // Straddling the cut. Linear segments map byte for byte, so the
+            // dropped bytes also drop from the source; a merged run keeps
+            // drawing the survivors from the bytes they came from.
+            segment.source.start += count;
+            segment.rendered = 0..rendered_end;
+        } else {
+            // A non-linear segment straddling the cut has no exact mapping
+            // for its survivors; drop it rather than guess.
+            segment.rendered = 0..0;
+        }
+    }
+    node.source_segments.retain(|segment| {
+        segment.rendered.start < segment.rendered.end && segment.source.start < segment.source.end
+    });
+}
+
+/// Joins the lines of a text run at its soft breaks: each line ending
+/// becomes a space, or, with the spaces and tabs around it, nothing when the
+/// characters on both sides are East Asian wide (see
+/// [`is_east_asian_wide`]). Chinese and Japanese put no spaces between
+/// words, so a paragraph wrapped in the source must not gain one where it was
+/// wrapped. This is CSS Text 3's segment break transformation, which drops
+/// the break between two such characters; CommonMark leaves the choice to
+/// the renderer.
+fn join_soft_breaks(text: &str) -> String {
+    let mut joined = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(line_end) = rest.find(['\r', '\n']) {
+        let break_len = if rest[line_end..].starts_with("\r\n") {
+            2
+        } else {
+            1
+        };
+        joined.push_str(&rest[..line_end]);
+        rest = &rest[line_end + break_len..];
+
+        let line = joined.trim_end_matches([' ', '\t']);
+        let next = rest.trim_start_matches([' ', '\t']);
+        if line.chars().next_back().is_some_and(is_east_asian_wide)
+            && next.chars().next().is_some_and(is_east_asian_wide)
+        {
+            joined.truncate(line.len());
+            rest = next;
+        } else {
+            joined.push(' ');
+        }
+    }
+    joined.push_str(rest);
+    joined
+}
+
+/// Whether `c` belongs to a script written without spaces between words, as
+/// CSS Text 3 decides it for segment breaks: East Asian Width F, W or H in the
+/// Han, kana, Bopomofo and Yi blocks and in fullwidth and CJK punctuation.
+/// Hangul is excluded, because Korean puts spaces between words.
+fn is_east_asian_wide(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x2E80..=0x2FFF // CJK and Kangxi radicals, ideographic description
+            | 0x3000..=0x303E // CJK symbols and punctuation
+            | 0x3041..=0x312F // Hiragana, Katakana, Bopomofo
+            | 0x3190..=0x33FF // Kanbun to CJK compatibility
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0xA4CF // CJK Unified Ideographs, Yi
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFE30..=0xFE4F // CJK compatibility forms
+            | 0xFF01..=0xFF60 // Fullwidth forms
+            | 0xFF61..=0xFF9F // Halfwidth CJK punctuation and Katakana
+            | 0xFFE0..=0xFFE6 // Fullwidth signs
+            | 0x1AFF0..=0x1B2FF // Kana supplements and extensions
+            | 0x20000..=0x3FFFD // CJK Unified Ideographs Extensions B and later
+    )
+}
+
+/// Folds each run of spaces and tabs in drawn text to a single space, the
+/// way `white-space: normal` renders it (#3710). Line endings have already
+/// been joined here; white space inside inline code never reaches this
+/// path, and runs at a line break are dropped by
+/// `normalize_inline_boundaries`.
+fn collapse_white_space(text: &str) -> String {
+    let mut collapsed = String::with_capacity(text.len());
+    let mut in_white_space = false;
+    for ch in text.chars() {
+        if matches!(ch, ' ' | '\t') {
+            if !in_white_space {
+                collapsed.push(' ');
+                in_white_space = true;
+            }
+        } else {
+            collapsed.push(ch);
+            in_white_space = false;
+        }
+    }
+    collapsed
 }
 
 fn parse_table_row(source: &str, table: &mut Table, node: &mdast::TableRow, cx: &mut NodeContext) {
@@ -262,10 +515,9 @@ fn parse_table_row(source: &str, table: &mut Table, node: &mdast::TableRow, cx: 
             _ => {}
         };
     });
-    // GFM fixes the column count with the header/delimiter, not each body row.
-    // Padding/truncation keeps every row on the same measured column grid.
-    row.children
-        .resize_with(table.column_aligns.len(), Default::default);
+    // GFM fixes the column count with the header/delimiter. Leave missing
+    // cells implicit; the renderer places them on the shared column grid.
+    row.children.truncate(table.column_aligns.len());
     table.children.push(row);
 }
 
@@ -284,6 +536,11 @@ fn parse_table_cell(
     row.children.push(table_cell);
 }
 
+/// Push a text run with its existing `marks` plus `new_mark` across the full
+/// run.
+///
+/// If the last mark already covers the full run, merge into it. Otherwise add a
+/// new full-run mark. Empty runs are skipped so callers can flush freely.
 fn push_merged(
     paragraph: &mut Paragraph,
     text: String,
@@ -310,6 +567,13 @@ fn push_merged(
     paragraph.push(node);
 }
 
+/// Parse `children` and apply `mark` across each emitted text run.
+///
+/// Nested child marks are kept and shifted to match the combined text for the
+/// current run, which lets nested emphasis like `**_x_**` render as both bold
+/// and italic. Inline images split the run and are emitted as sibling image
+/// nodes. The return value is the plain text from all children, for callers that
+/// need to pass text back to their parent node.
 fn merge_children_with_mark(
     source: &str,
     paragraph: &mut Paragraph,
@@ -580,6 +844,9 @@ fn source_char_offset(
     None
 }
 
+/// Pushes `segment`, merging it into the previous one when both are linear and
+/// adjacent, so that a merged run still maps byte for byte. Any other segment
+/// is kept whole on its own.
 fn push_source_segment(segments: &mut Vec<SourceSegment>, segment: SourceSegment) {
     if let Some(previous) = segments.last_mut()
         && previous.linear
@@ -747,14 +1014,22 @@ fn parse_paragraph(
             // line ending. The renderer treats a newline in a text run as a
             // line break, so a paragraph hard-wrapped in the source would
             // render one visual line per source line instead of reflowing to
-            // the available width. Collapse soft breaks to spaces; *hard*
-            // breaks never reach here, they arrive as their own Node::Break.
+            // the available width. Join the lines at soft breaks, with a space
+            // or, between CJK characters, without one (`join_soft_breaks`);
+            // *hard* breaks never reach here, they arrive as their own
+            // Node::Break.
             //
             // mdast hands the line ending over exactly as the source wrote it,
             // so a CRLF document still carries its carriage return here. Take
             // the CR with the newline: dropping only the newline would strand
             // the CR in the middle of the reflowed line.
-            text = val.value.replace("\r\n", " ").replace(['\n', '\r'], " ");
+            //
+            // Runs of spaces and tabs then fold to one space, the way
+            // `white-space: normal` draws them (#3710); the source mapping
+            // re-aligns over the folded bytes on its own. Leading runs at a
+            // line break — after `<br>` or a hard break — are dropped by
+            // `normalize_inline_boundaries`, which sees the nodes whole.
+            text = collapse_white_space(&join_soft_breaks(&val.value));
             paragraph.push(mapped_inline(source, text.clone(), node, cx))
         }
         Node::Emphasis(val) => {
@@ -825,6 +1100,17 @@ fn parse_paragraph(
                 }),
                 ..Default::default()
             });
+        }
+        Node::ImageReference(raw) => {
+            if let Some(definition) = cx.link_refs.get(raw.identifier.as_str()) {
+                paragraph.push_image(ImageNode {
+                    url: definition.url.clone().into(),
+                    title: definition.title.clone(),
+                    alt: Some(raw.alt.clone().into()),
+                    span,
+                    ..Default::default()
+                });
+            }
         }
         Node::Break(_) => {
             // Hard line break (trailing two spaces / backslash). Mirror the
@@ -916,21 +1202,147 @@ fn parse_paragraph(
     text
 }
 
+/// Definitions may follow their references or live inside a container. The
+/// parser normalizes identifiers; CommonMark uses the first definition.
+fn collect_definitions(node: &Node, definitions: &mut BTreeMap<String, LinkMark>) {
+    if let Node::Definition(def) = node {
+        definitions
+            .entry(def.identifier.clone())
+            .or_insert_with(|| LinkMark {
+                url: def.url.clone().into(),
+                identifier: Some(def.identifier.clone().into()),
+                title: def.title.clone().map(Into::into),
+            });
+    }
+    if let Some(children) = node.children() {
+        for child in children {
+            collect_definitions(child, definitions);
+        }
+    }
+}
+
 fn ast_to_document(source: &str, root: mdast::Node, cx: &mut NodeContext) -> ParsedDocument {
+    let mut definitions = BTreeMap::new();
+    collect_definitions(&root, &mut definitions);
+    for (identifier, definition) in definitions {
+        cx.add_ref(identifier.into(), definition);
+    }
+
     let root = match root {
         Node::Root(r) => r,
         _ => panic!("expected root node"),
     };
 
+    let has_surfaces = cx.markdown_extensions.has_block_surfaces();
     let blocks = root
         .children
         .into_iter()
-        .map(|c| ast_to_node(source, c, cx))
+        .map(|node| match node {
+            Node::Blockquote(quote) if has_surfaces => blockquote_to_node(source, quote, cx),
+            node => ast_to_node(source, node, cx),
+        })
         .collect();
     ParsedDocument {
         source: source.to_string().into(),
         blocks: Arc::new(blocks),
     }
+}
+
+/// A top-level blockquote, which is a block surface when it opens with the
+/// marker of a registered one.
+fn blockquote_to_node(
+    source: &str,
+    mut quote: mdast::Blockquote,
+    cx: &mut NodeContext,
+) -> BlockNode {
+    let Some(name) = take_surface_marker(source, &mut quote, cx) else {
+        return ast_to_node(source, Node::Blockquote(quote), cx);
+    };
+    let children = quote
+        .children
+        .into_iter()
+        .map(|child| ast_to_node(source, child, cx))
+        .collect();
+    BlockNode::Surface {
+        name,
+        children,
+        span: new_span(quote.position, cx),
+    }
+}
+
+/// Removes the marker line that names a registered block surface from the
+/// start of `quote`, and returns that name.
+///
+/// As in a GitHub alert, the marker `[!name]` is alone on the first line of
+/// the first paragraph, and the lines after it are that paragraph's text. The
+/// name matches ASCII-case-insensitively.
+fn take_surface_marker(
+    source: &str,
+    quote: &mut mdast::Blockquote,
+    cx: &NodeContext,
+) -> Option<SharedString> {
+    let Some(Node::Paragraph(paragraph)) = quote.children.first_mut() else {
+        return None;
+    };
+    let Some(Node::Text(text)) = paragraph.children.first_mut() else {
+        return None;
+    };
+    let (line, rest) = match text.value.split_once('\n') {
+        Some((line, rest)) => (line.strip_suffix('\r').unwrap_or(line), Some(rest)),
+        None => (text.value.as_str(), None),
+    };
+    // An escaped `\[` or a character reference reads as the same text, but
+    // writes a literal, so the marker must appear as is in the source. The
+    // text of an escape starts after its backslash.
+    let start = text.position.as_ref()?.start.offset;
+    if source.get(..start)?.ends_with('\\') || !source.get(start..)?.starts_with(line) {
+        return None;
+    }
+    let name = line.strip_prefix("[!")?.strip_suffix(']')?;
+    let name = cx.markdown_extensions.block_surface_name(name)?;
+    match rest {
+        // The next line goes on in this text, which starts after the line's
+        // blockquote marker in the source.
+        Some(rest) => {
+            let rest = rest.to_string();
+            let position = text.position.as_mut()?;
+            let line_start =
+                source[position.start.offset..].find('\n')? + position.start.offset + 1;
+            let content = source[line_start..].trim_start_matches([' ', '\t']);
+            let content = content.strip_prefix('>').unwrap_or(content);
+            let content = content.trim_start_matches([' ', '\t']);
+            let offset = source.len() - content.len();
+            position.start = Point::new(position.start.line + 1, offset - line_start + 1, offset);
+            text.value = rest;
+            if text.value.is_empty() {
+                paragraph.children.remove(0);
+            }
+        }
+        // The marker ends the paragraph or a hard break ends its line.
+        None => match paragraph.children.get(1) {
+            None => {
+                paragraph.children.clear();
+            }
+            Some(Node::Break(_)) => {
+                paragraph.children.drain(..2);
+            }
+            Some(_) => return None,
+        },
+    }
+    // The paragraph starts where its first remaining child does.
+    match paragraph.children.first() {
+        Some(first) => {
+            if let Some(start) = first.position().map(|first| first.start.clone())
+                && let Some(position) = paragraph.position.as_mut()
+            {
+                position.start = start;
+            }
+        }
+        None => {
+            quote.children.remove(0);
+        }
+    }
+    Some(name)
 }
 
 fn new_span(pos: Option<markdown::unist::Position>, cx: &NodeContext) -> Option<Span> {
@@ -939,6 +1351,30 @@ fn new_span(pos: Option<markdown::unist::Position>, cx: &NodeContext) -> Option<
     Some(Span {
         start: cx.offset + pos.start.offset,
         end: cx.offset + pos.end.offset,
+    })
+}
+
+/// The `[ ]` / `[x]` marker of a task list item, which mdast does not keep.
+///
+/// The marker opens the item's first paragraph. Before it in the item come
+/// only the list marker, whitespace, line prefixes and link reference
+/// definitions, so it is the first `[` after the definitions.
+fn task_marker_span(source: &str, item: &mdast::ListItem, cx: &NodeContext) -> Option<Span> {
+    item.checked?;
+    let mut from = item.position.as_ref()?.start.offset;
+    for definition in item
+        .children
+        .iter()
+        .take_while(|child| !matches!(child, Node::Paragraph(_)))
+    {
+        from = definition.position()?.end.offset;
+    }
+    let bytes = source.as_bytes();
+    let open = from + bytes.get(from..)?.iter().position(|&byte| byte == b'[')?;
+    let close = open + bytes[open..].iter().position(|&byte| byte == b']')?;
+    Some(Span {
+        start: cx.offset + open,
+        end: cx.offset + close + 1,
     })
 }
 
@@ -986,6 +1422,7 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
             }
         }
         Node::ListItem(val) => {
+            let task_marker = task_marker_span(source, &val, cx);
             let children = val
                 .children
                 .into_iter()
@@ -995,6 +1432,7 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
                 children,
                 spread: val.spread,
                 checked: val.checked,
+                task_marker,
                 span: new_span(val.position, cx),
             }
         }
@@ -1007,6 +1445,7 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
             let segments = code_source_segments(source, &raw.value, span, cx.offset);
             BlockNode::CodeBlock(
                 CodeBlock::new(raw.value.into(), raw.lang.map(Into::into), span)
+                    .with_meta(raw.meta.map(Into::into))
                     .source_segments(segments),
             )
         }
@@ -1105,23 +1544,12 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
             paragraph.span = new_span(def.position, cx);
             BlockNode::Paragraph(paragraph)
         }
-        Node::Definition(def) => {
-            cx.add_ref(
-                def.identifier.clone().into(),
-                LinkMark {
-                    url: def.url.clone().into(),
-                    identifier: Some(def.identifier.clone().into()),
-                    title: def.title.clone().map(Into::into),
-                },
-            );
-
-            BlockNode::Definition {
-                identifier: def.identifier.clone().into(),
-                url: def.url.clone().into(),
-                title: def.title.clone().map(|s| s.into()),
-                span: new_span(def.position, cx),
-            }
-        }
+        Node::Definition(def) => BlockNode::Definition {
+            identifier: def.identifier.clone().into(),
+            url: def.url.clone().into(),
+            title: def.title.clone().map(|s| s.into()),
+            span: new_span(def.position, cx),
+        },
         _ => {
             if cfg!(debug_assertions) {
                 tracing::warn!("unsupported node: {:#?}", value);

@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
+    fmt::Write as _,
     fs,
     path::Path,
     process::Command,
@@ -10,6 +11,15 @@ use cyclonedx_bom::prelude::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 mod license_inputs;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
 
 fn read_json(path: impl AsRef<Path>) -> Result<Value, Box<dyn Error>> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
@@ -171,7 +181,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .to_string_lossy();
         let reference = format!("asset:{name}");
         let mut component = json!({ "type": "file", "bom-ref": reference, "name": name,
-            "hashes": [{ "alg": "SHA-256", "content": format!("{:x}", Sha256::digest(bytes)) }] });
+            "hashes": [{ "alg": "SHA-256", "content": sha256_hex(&bytes) }] });
         if let Some(license) = license {
             component["licenses"] = json!([{ "expression": license }]);
         }

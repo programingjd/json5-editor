@@ -4,6 +4,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, RenderOnce, SharedString, Stateful,
     StatefulInteractiveElement, StyleRefinement, Styled, Window, div, prelude::FluentBuilder as _,
 };
+use gpui_base::LogicalStyledExt as _;
 use gpui_base::TestSupportExt as _;
 use smallvec::SmallVec;
 use std::collections::HashMap;
@@ -62,26 +63,34 @@ impl ListItem {
         }
     }
 
+    /// Set this list item to as a separator, it not able to be selected.
     pub fn separator(mut self) -> Self {
         self.mode = ListItemMode::Separator;
         self
     }
 
+    /// Set to show check icon, default is None.
     pub fn check_icon(mut self, icon: impl Into<Icon>) -> Self {
         self.check_icon = Some(icon.into());
         self
     }
 
+    /// Set ListItem as the selected item style.
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
         self
     }
 
+    /// Set ListItem as the confirmed item style, it will show a check icon.
     pub fn confirmed(mut self, confirmed: bool) -> Self {
         self.confirmed = confirmed;
         self
     }
 
+    /// Set the accessibility label of the list item.
+    ///
+    /// Without this, list rows are exposed to assistive technology without a
+    /// name — the visible children do not become the item's accessible name.
     pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
         self.accessibility_label = Some(label.into());
         self
@@ -92,6 +101,7 @@ impl ListItem {
         self
     }
 
+    /// Set the suffix element of the input field, for example a clear button.
     pub fn suffix<F, E>(mut self, builder: F) -> Self
     where
         F: Fn(&mut Window, &mut App) -> E + 'static,
@@ -164,6 +174,9 @@ impl ParentElement for ListItem {
     }
 }
 
+/// Note: Listeners registered via these traits are not gated by
+/// `disabled`/`separator`. The hover style is managed internally, use
+/// `on_hover` instead of `.hover()`.
 impl InteractiveElement for ListItem {
     fn interactivity(&mut self) -> &mut Interactivity {
         self.base.interactivity()
@@ -184,6 +197,7 @@ impl RenderOnce for ListItem {
         outline_style.corner_radii = self.style.corner_radii.clone();
 
         self.base
+            .flex_row_dir(cx)
             .test_support()
             .relative()
             .gap_x_1()
@@ -225,6 +239,7 @@ impl RenderOnce for ListItem {
             })
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .w_full()
                     .items_center()
                     .justify_between()
@@ -243,13 +258,12 @@ impl RenderOnce for ListItem {
             )
             .when_some(self.suffix, |this, suffix| this.child(suffix(window, cx)))
             .when(is_selectable && self.selected, |this| {
-                let bg = if cx.theme().list.active_highlight {
-                    cx.theme().list_active
+                if cx.theme().list.active_highlight {
+                    this.bg(cx.theme().list_active)
                 } else {
-                    cx.theme().accent
-                };
-
-                this.bg(bg)
+                    this.bg(cx.theme().accent)
+                        .text_color(cx.theme().accent_foreground)
+                }
             })
             .when(is_selectable && self.secondary_selected, |this| {
                 this.child(

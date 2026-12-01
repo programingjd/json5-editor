@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 
-test('large-file processing runs in the worker while the caller remains responsive', { timeout: 20000 }, async () => {
+async function withWorker(run) {
   const worker = new Worker(new URL('./document-worker.node.js', import.meta.url));
   const response = (request) => new Promise((resolve, reject) => {
     const onMessage = data => {
@@ -17,22 +17,52 @@ test('large-file processing runs in the worker while the caller remains responsi
     worker.once('error', onError);
     worker.postMessage(request);
   });
-  const source = JSON.stringify({ entries: Array.from({ length: 20000 }, (_, index) => ({
-    id: index, name: `entry-${index}`, enabled: true, value: [index, index + 1, index + 2],
-  })) });
-  let ticks = 0;
-  const timer = setInterval(() => { ticks += 1; }, 1);
   try {
-    const opened = await response({ type: 'open', id: 1, name: 'large.json', file: new File([source], 'large.json') });
-    assert.equal(opened.type, 'opened');
-    assert.ok(opened.highlights instanceof Uint32Array);
-    assert.ok(opened.highlights.length > 100000);
-    assert.ok(opened.folds.length > 40000);
-    assert.ok(ticks > 5);
-    const saved = await response({ type: 'save', id: 1, revision: 0, name: 'large.json', formatting: 'keep' });
-    assert.equal(saved.content, source);
+    return await run(response);
   } finally {
-    clearInterval(timer);
     await worker.terminate();
   }
+}
+
+test('large-file processing runs in the worker while the caller remains responsive', { timeout: 20000 }, async () => {
+  await withWorker(async (response) => {
+    const source = JSON.stringify({ entries: Array.from({ length: 20000 }, (_, index) => ({
+      id: index, name: `entry-${index}`, enabled: true, value: [index, index + 1, index + 2],
+    })) });
+    let ticks = 0;
+    const timer = setInterval(() => { ticks += 1; }, 1);
+    try {
+      const opened = await response({ type: 'open', id: 1, name: 'large.json', file: new File([source], 'large.json') });
+      assert.equal(opened.type, 'opened');
+      assert.ok(opened.highlights instanceof Uint32Array);
+      assert.ok(opened.highlights.length > 100000);
+      assert.ok(opened.folds.length > 40000);
+      assert.ok(ticks > 5);
+      const saved = await response({ type: 'save', id: 1, revision: 0, name: 'large.json', formatting: 'keep' });
+      assert.equal(saved.content, source);
+    } finally {
+      clearInterval(timer);
+    }
+  });
+});
+
+test('empty and blank documents open cleanly and save/convert as empty in the worker', async () => {
+  await withWorker(async (response) => {
+    for (const [index, contents] of ['', '   '].entries()) {
+      const id = index + 1;
+      const opened = await response({ type: 'open', id, name: 'empty.json5', contents });
+      assert.equal(opened.type, 'opened');
+      assert.equal(opened.diagnostics, '[]');
+
+      for (const formatting of ['keep', 'minimize', 'indent']) {
+        const saved = await response({ type: 'save', id, revision: 0, name: 'empty.json5', formatting, convert_to_json: true });
+        assert.equal(saved.type, 'saved');
+        assert.equal(saved.content, '');
+      }
+
+      const converted = await response({ type: 'convert', id, revision: 0 });
+      assert.equal(converted.type, 'converted');
+      assert.equal(converted.content, '');
+    }
+  });
 });

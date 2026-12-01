@@ -38,6 +38,9 @@ impl DocumentParser {
         view: &str,
         compact: bool,
     ) -> Result<String, String> {
+        if is_blank(source) {
+            return Ok(String::new());
+        }
         if source == view
             && let Some(tree) = &self.tree
         {
@@ -60,6 +63,14 @@ impl DocumentParser {
 
     pub(super) fn analyze(&mut self, source: &str) -> SyntaxResult {
         self.tree = self.parser.parse(source, self.tree.as_ref());
+        if is_blank(source) {
+            return SyntaxResult {
+                highlights: Vec::new(),
+                folds: Vec::new(),
+                brackets: Vec::new(),
+                diagnostics: "[]".into(),
+            };
+        }
         let (folds, pairs, strings) = json5_structure(source);
         let mut captures = Vec::new();
         let mut escapes = Vec::new();
@@ -165,6 +176,13 @@ impl DocumentParser {
             diagnostics: serde_json::to_string(&diagnostics).expect("serializable diagnostics"),
         }
     }
+}
+
+/// Returns whether `source` contains only JSON5 whitespace (including optional BOM).
+pub(super) fn is_blank(source: &str) -> bool {
+    source
+        .chars()
+        .all(|ch| (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{FEFF}')
 }
 
 fn semantic_id(capture: &str) -> u32 {

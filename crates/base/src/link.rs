@@ -8,11 +8,18 @@ use gpui::{
 };
 use smallvec::SmallVec;
 
-use crate::{StateStyle, StyledExt as _};
+use crate::{StateStyle, StyledExt as _, a11y_disabled::A11yDisabledExt as _};
 
 type ActivationHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 type OpenHandler = Rc<dyn Fn(&str, &ClickEvent, &mut Window, &mut App)>;
 
+/// An unstyled link that owns focus, activation, and accessibility semantics.
+///
+/// `href` is target data, not an instruction to launch a browser. Applications
+/// inject navigation through [`Link::open_with`], allowing internal routes,
+/// embedded web views, and external browsers to share the same behavior module.
+/// `href` is also not rendered as text; applications provide visible content
+/// through the element's child slot.
 #[derive(IntoElement)]
 pub struct Link {
     id: ElementId,
@@ -29,6 +36,7 @@ pub struct Link {
     tab_stop: bool,
 }
 
+/// Semantic root styles supported by [`Link`].
 #[derive(Default)]
 pub struct LinkStyles {
     disabled: StyleRefinement,
@@ -61,11 +69,15 @@ impl Link {
         }
     }
 
+    /// Sets the application-defined navigation target.
     pub fn href(mut self, href: impl Into<SharedString>) -> Self {
         self.href = Some(href.into());
         self
     }
 
+    /// Injects the strategy used to open `href` on activation.
+    ///
+    /// Base never calls [`App::open_url`] on its own.
     pub fn open_with(
         mut self,
         open: impl Fn(&str, &ClickEvent, &mut Window, &mut App) + 'static,
@@ -74,6 +86,7 @@ impl Link {
         self
     }
 
+    /// Observes pointer or keyboard activation after the open strategy runs.
     pub fn on_activate(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -82,11 +95,13 @@ impl Link {
         self
     }
 
+    /// Sets whether pointer and keyboard activation are ignored.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
     }
 
+    /// Configures application-owned styles for the link's semantic states.
     pub fn styles(mut self, build: impl FnOnce(LinkStyles) -> LinkStyles) -> Self {
         self.semantic_styles = build(self.semantic_styles);
         self
@@ -99,16 +114,19 @@ impl Link {
         )
     }
 
+    /// Sets the name exposed to accessibility clients.
     pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
         self.accessibility_label = Some(label.into());
         self
     }
 
+    /// Sets the focus traversal index. Use this within a GPUI tab group.
     pub fn tab_index(mut self, tab_index: isize) -> Self {
         self.tab_index = tab_index;
         self
     }
 
+    /// Sets whether the link participates in keyboard focus traversal.
     pub fn tab_stop(mut self, tab_stop: bool) -> Self {
         self.tab_stop = tab_stop;
         self
@@ -181,5 +199,6 @@ impl RenderOnce for Link {
             })
             .children(self.children)
             .refine_style(&style)
+            .a11y_disabled(disabled)
     }
 }

@@ -1,0 +1,878 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use gpui_kit::base::{FocusTrapElement as _, StyledExt as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size,
+    button::{Button, ButtonVariants as _},
+    input::{Textarea, TextareaState},
+    scroll::ScrollableElement as _,
+};
+use gpui_kit::{
+    App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TextStyleRefinement, WeakEntity,
+    Window, accesskit::Role, div, prelude::FluentBuilder as _, rems,
+};
+use serde::{Deserialize, Serialize};
+use wasm_bindgen::JsValue;
+
+use crate::{
+    buttons::{action_button, disclosure_icon, modal_overlay},
+    client::Workspace,
+    palette,
+    request_search::RequestSearch,
+};
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub(super) struct RequestDates {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at: Option<RequestTimestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_run_at: Option<RequestTimestamp>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+enum RequestTimestamp {
+    Zoned {
+        epoch_ms: u64,
+        utc_offset_minutes: i16,
+    },
+    Legacy(u64),
+}
+
+impl RequestTimestamp {
+    fn now() -> Self {
+        let date = js_sys::Date::new_0();
+        Self::Zoned {
+            epoch_ms: date.get_time() as u64,
+            utc_offset_minutes: -date.get_timezone_offset() as i16,
+        }
+    }
+
+    fn display(self) -> Option<String> {
+        const MAX_DATE_MS: f64 = 8_640_000_000_000_000.0;
+        let (epoch_ms, offset) = match self {
+            Self::Zoned {
+                epoch_ms,
+                utc_offset_minutes,
+            } => (epoch_ms, Some(utc_offset_minutes)),
+            Self::Legacy(epoch_ms) => (epoch_ms, None),
+        };
+        let epoch_ms = epoch_ms as f64;
+        if epoch_ms > MAX_DATE_MS {
+            return None;
+        }
+        let offset = offset.map(f64::from).unwrap_or_else(|| {
+            -js_sys::Date::new(&JsValue::from_f64(epoch_ms)).get_timezone_offset()
+        });
+        // Shift by the recorded offset, then read UTC fields to avoid applying the current zone.
+        let local_ms = epoch_ms + offset * 60_000.0;
+        if local_ms.abs() > MAX_DATE_MS {
+            return None;
+        }
+        let date = js_sys::Date::new(&JsValue::from_f64(local_ms));
+        Some(format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            date.get_utc_full_year(),
+            date.get_utc_month() + 1,
+            date.get_utc_date(),
+            date.get_utc_hours(),
+            date.get_utc_minutes(),
+        ))
+    }
+}
+
+impl RequestDates {
+    pub(super) fn new_request() -> Self {
+        Self {
+            created_at: Some(RequestTimestamp::now()),
+            last_run_at: None,
+        }
+    }
+
+    pub(super) fn mark_run(&mut self) {
+        self.last_run_at = Some(RequestTimestamp::now());
+    }
+
+    fn label(self) -> String {
+        format!(
+            "Created {} · Last run {}",
+            self.created_at
+                .and_then(RequestTimestamp::display)
+                .as_deref()
+                .unwrap_or("—"),
+            self.last_run_at
+                .and_then(RequestTimestamp::display)
+                .as_deref()
+                .unwrap_or("—")
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn request_timestamps_keep_offsets_and_accept_legacy_values() {
+    let raw = r#"{"created_at":1760000000000,"last_run_at":{"epoch_ms":1760000001000,"utc_offset_minutes":330}}"#;
+    let dates: RequestDates = serde_json::from_str(raw).unwrap();
+    assert_eq!(
+        dates.created_at,
+        Some(RequestTimestamp::Legacy(1760000000000))
+    );
+    assert_eq!(
+        dates.last_run_at,
+        Some(RequestTimestamp::Zoned {
+            epoch_ms: 1760000001000,
+            utc_offset_minutes: 330
+        }),
+    );
+    assert_eq!(serde_json::to_string(&dates).unwrap(), raw);
+}
+
+#[derive(Deserialize)]
+pub(super) struct SavedRequestEntry {
+    id: SharedString,
+    method: SharedString,
+    url: SharedString,
+    #[serde(default)]
+    name: Option<SharedString>,
+    #[serde(flatten)]
+    dates: RequestDates,
+    #[serde(skip)]
+    open_tab: Option<(u32, Hsla)>,
+}
+
+impl SavedRequestEntry {
+    pub(super) fn open(
+        id: u32,
+        method: &str,
+        url: String,
+        color: Hsla,
+        dates: RequestDates,
+    ) -> Self {
+        Self {
+            id: id.to_string().into(),
+            method: method.to_owned().into(),
+            url: url.into(),
+            name: None,
+            dates,
+            open_tab: Some((id, color)),
+        }
+    }
+
+    pub(super) fn set_open_tab(&mut self, tab: impl FnOnce(&str) -> Option<(u32, Hsla)>) {
+        self.open_tab = tab(&self.id);
+    }
+
+    pub(super) fn source(&self) -> (RequestList, &str) {
+        RequestList::Search.source(&self.id)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RequestList {
+    Archive,
+    History,
+    Search,
+}
+
+impl RequestList {
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Self::Archive => "archive",
+            Self::History => "history",
+            Self::Search => "search",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Archive => "Archived requests",
+            Self::History => "Request history",
+            Self::Search => "Search requests",
+        }
+    }
+
+    fn empty_message(self) -> &'static str {
+        match self {
+            Self::Archive => "No archived requests yet.",
+            Self::History => "No requests in history yet.",
+            Self::Search => "No matching requests.",
+        }
+    }
+
+    pub(super) fn source(self, id: &str) -> (Self, &str) {
+        if self != Self::Search {
+            return (self, id);
+        }
+        if let Some(id) = id.strip_prefix("archive:") {
+            (Self::Archive, id)
+        } else {
+            (Self::History, id.strip_prefix("history:").unwrap_or(id))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct SavedRequestPreview {
+    headers: SharedString,
+    body: SavedRequestBody,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum SavedRequestBody {
+    Empty,
+    Text {
+        text: SharedString,
+    },
+    Attachment {
+        name: SharedString,
+        media_type: SharedString,
+    },
+}
+
+struct PreviewText {
+    state: Entity<TextareaState>,
+    height_rems: f32,
+}
+
+impl PreviewText {
+    fn new(
+        text: SharedString,
+        max_lines: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Self> {
+        if text.is_empty() {
+            return None;
+        }
+        let lines = text.split('\n').take(max_lines).count();
+        let style = TextStyleRefinement {
+            font_family: Some(cx.theme().mono_font_family.clone()),
+            ..Default::default()
+        };
+        let state = cx.new(|cx| {
+            window.with_text_style(Some(style), |window| {
+                TextareaState::new(window, cx).default_value(text)
+            })
+        });
+        Some(Self {
+            state,
+            height_rems: 0.75 + lines as f32 * 1.25,
+        })
+    }
+
+    fn render(&self, label: &'static str, cx: &App) -> Textarea {
+        Textarea::new(&self.state)
+            .readonly(true)
+            .with_size(Size::Small)
+            .aria_label(label)
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_color(palette::get(cx).foreground.opacity(0.67))
+            .h(rems(self.height_rems))
+            .w_full()
+    }
+}
+
+struct ExpandedRequest {
+    headers: Option<PreviewText>,
+    body: Option<PreviewText>,
+    attachment: Option<(SharedString, SharedString)>,
+}
+
+impl ExpandedRequest {
+    fn new(preview: SavedRequestPreview, window: &mut Window, cx: &mut App) -> Self {
+        let (body, attachment) = match preview.body {
+            SavedRequestBody::Text { text } => (PreviewText::new(text, 8, window, cx), None),
+            SavedRequestBody::Attachment { name, media_type } => (None, Some((name, media_type))),
+            SavedRequestBody::Empty => (None, None),
+        };
+        Self {
+            headers: PreviewText::new(preview.headers, 4, window, cx),
+            body,
+            attachment,
+        }
+    }
+
+    fn render(&self, cx: &App) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        div()
+            .pl_7()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .min_w_0()
+            .child(div().font_bold().child("Headers"))
+            .when_some(self.headers.as_ref(), |view, headers| {
+                view.child(headers.render("Saved request headers", cx))
+            })
+            .when(self.headers.is_none(), |view| {
+                view.child(div().text_color(muted).child("No headers"))
+            })
+            .child(div().font_bold().child("Body"))
+            .when_some(self.body.as_ref(), |view, body| {
+                view.child(body.render("Saved request body", cx))
+            })
+            .when_some(self.attachment.as_ref(), |view, (name, media_type)| {
+                view.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .min_w_0()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_color(palette::get(cx).foreground.opacity(0.67))
+                        .child(div().truncate().child(name.clone()))
+                        .when(!media_type.is_empty(), |line| {
+                            line.child(div().text_color(muted).child(media_type.clone()))
+                        }),
+                )
+            })
+            .when(self.body.is_none() && self.attachment.is_none(), |view| {
+                view.child(div().text_color(muted).child("No body"))
+            })
+    }
+}
+
+pub(super) struct SavedRequestsPane {
+    workspace: WeakEntity<Workspace>,
+    list: RequestList,
+    search: Option<RequestSearch>,
+    searched: bool,
+    results_expanded: bool,
+    pending_search: Option<u32>,
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    entries: Vec<SavedRequestEntry>,
+    expanded: HashMap<SharedString, Result<ExpandedRequest, SharedString>>,
+    restoring: bool,
+    confirm_delete: Option<SharedString>,
+    error: Option<SharedString>,
+}
+
+impl SavedRequestsPane {
+    pub(super) fn new(
+        workspace: WeakEntity<Workspace>,
+        list: RequestList,
+        entries: Result<Vec<SavedRequestEntry>, String>,
+        restoring: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (entries, error) = match entries {
+            Ok(entries) => (entries, None),
+            Err(error) => (Vec::new(), Some(error.into())),
+        };
+        Self {
+            workspace,
+            list,
+            search: (list == RequestList::Search).then(|| RequestSearch::new(window, cx)),
+            searched: false,
+            results_expanded: true,
+            pending_search: None,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            entries,
+            expanded: HashMap::new(),
+            restoring,
+            confirm_delete: None,
+            error,
+        }
+    }
+
+    pub(super) fn search_mut(&mut self) -> Option<&mut RequestSearch> {
+        self.search.as_mut()
+    }
+
+    fn run_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        if !search.validate_dates(window, cx) {
+            cx.notify();
+            return;
+        }
+        let query = search.query(cx);
+        let include_open_tabs = search.includes_open_tabs();
+        search.collapse();
+        self.focus.focus(window, cx);
+        self.searched = true;
+        self.results_expanded = true;
+        self.entries.clear();
+        self.expanded.clear();
+        self.error = None;
+        static NEXT_SEARCH: AtomicU32 = AtomicU32::new(0);
+        let id = NEXT_SEARCH.fetch_add(1, Ordering::Relaxed);
+        self.pending_search = Some(id);
+        let result = self
+            .workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.start_request_search(id, &query, include_open_tabs, cx)
+            })
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+        if let Err(error) = result {
+            self.finish_search(Err(error), cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn is_waiting_for_search(&self, id: u32) -> bool {
+        self.pending_search == Some(id)
+    }
+
+    pub(super) fn finish_search(
+        &mut self,
+        result: Result<Vec<SavedRequestEntry>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_search = None;
+        self.reload(result, cx);
+    }
+
+    pub(super) fn list(&self) -> RequestList {
+        self.list
+    }
+
+    pub(super) fn set_restore_status(
+        &mut self,
+        restoring: bool,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.restoring = restoring;
+        self.error = error.map(Into::into);
+        cx.notify();
+    }
+
+    pub(super) fn reload(
+        &mut self,
+        entries: Result<Vec<SavedRequestEntry>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match entries {
+            Ok(entries) => {
+                self.expanded
+                    .retain(|id, _| entries.iter().any(|entry| entry.id == *id));
+                self.entries = entries;
+            }
+            Err(error) => self.error = Some(error.into()),
+        }
+        cx.notify();
+    }
+
+    fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.workspace.update(cx, |workspace, cx| {
+            workspace.close_saved_requests(window, cx)
+        });
+    }
+
+    fn result_summary(&self, cx: &mut Context<Self>) -> Div {
+        let count = self.entries.len();
+        let label = if count == 1 {
+            "1 result".to_owned()
+        } else {
+            format!("{count} results")
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .when(count == 0, |line| {
+                line.child(div().px_2().child(label.clone()))
+            })
+            .when(count > 0, |line| {
+                let action = if self.results_expanded {
+                    "Collapse"
+                } else {
+                    "Expand"
+                };
+                line.child(
+                    action_button("toggle-request-search-results", cx)
+                        .with_size(Size::Small)
+                        .icon(disclosure_icon(self.results_expanded))
+                        .accessibility_label(format!("{action} results, {label}"))
+                        .label(label.clone())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.results_expanded = !this.results_expanded;
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
+    fn restore(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (list, id) = self.list.source(id);
+        match self.workspace.update(cx, |workspace, cx| {
+            workspace.restore_saved_request(list, id, window, cx)
+        }) {
+            Ok(Ok(started)) => self.set_restore_status(started, None, cx),
+            Ok(Err(error)) => self.set_restore_status(false, Some(error), cx),
+            Err(error) => self.set_restore_status(false, Some(error.to_string()), cx),
+        }
+    }
+
+    fn delete(&mut self, id: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        let (list, source_id) = self.list.source(id);
+        self.error = match self.workspace.update(cx, |workspace, _| {
+            workspace.delete_saved_request(list, source_id)
+        }) {
+            Ok(Ok(())) => {
+                self.entries.retain(|entry| entry.id != *id);
+                self.expanded.remove(id);
+                self.confirm_delete = None;
+                self.focus.focus(window, cx);
+                None
+            }
+            Ok(Err(error)) => Some(error.into()),
+            Err(error) => Some(error.to_string().into()),
+        };
+        cx.notify();
+    }
+
+    fn toggle_preview(&mut self, id: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        if self.expanded.remove(id).is_none() {
+            let (list, source_id) = self.list.source(id);
+            let preview = self
+                .workspace
+                .read_with(cx, |workspace, cx| {
+                    workspace.preview_saved_request(list, source_id, cx)
+                })
+                .map_err(|error| error.to_string())
+                .and_then(|result| result)
+                .map(|preview| ExpandedRequest::new(preview, window, cx))
+                .map_err(SharedString::from);
+            self.expanded.insert(id.clone(), preview);
+        }
+        cx.notify();
+    }
+
+    fn row(&self, entry: &SavedRequestEntry, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let id = entry.id.clone();
+        let restore_id = id.clone();
+        let delete_id = id.clone();
+        let preview_id = id.clone();
+        let preview = self.expanded.get(&id);
+        let expanded = preview.is_some();
+        let disclosure_icon = if expanded {
+            include_bytes!("../../../assets/icons/chevron-down.svg").as_slice()
+        } else {
+            include_bytes!("../../../assets/icons/chevron-right.svg").as_slice()
+        };
+        let confirming = self.confirm_delete.as_ref() == Some(&id);
+        let busy = self.restoring || self.confirm_delete.is_some();
+        let open_history_tab =
+            self.list.source(&id).0 == RequestList::History && entry.open_tab.is_some();
+        let restore_label = if open_history_tab {
+            "Switch to open tab"
+        } else {
+            "Import request"
+        };
+        let mono_font = cx.theme().mono_font_family.clone();
+        div()
+            .id(id)
+            .role(Role::ListItem)
+            .aria_expanded(expanded)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .py_2()
+            .border_t_1()
+            .border_color(palette::get(cx).border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        action_button("toggle-archive-preview", cx)
+                            .with_size(Size::Small)
+                            .accessibility_label(if expanded {
+                                "Collapse request"
+                            } else {
+                                "Expand request"
+                            })
+                            .flex_1()
+                            .min_w_0()
+                            .px_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .w_full()
+                                    .min_w_0()
+                                    .child(
+                                        Icon::default()
+                                            .data(disclosure_icon)
+                                            .with_size(Size::XSmall),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .font_family(mono_font.clone())
+                                            .child(entry.method.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(mono_font)
+                                            .child(if entry.url.is_empty() {
+                                                "Untitled request".into()
+                                            } else {
+                                                entry.url.clone()
+                                            }),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_preview(&preview_id, window, cx)
+                            })),
+                    )
+                    .child(div().flex_none().size_6().when_some(
+                        entry.open_tab,
+                        |status, (tab, color)| {
+                            status.child(
+                                action_button("currently-open", cx)
+                                    .with_size(Size::Small)
+                                    .size_6()
+                                    .p_0()
+                                    .accessibility_label("Switch to open tab")
+                                    .tooltip("Switch to open tab")
+                                    .child(
+                                        Icon::default()
+                                            .data(include_bytes!(
+                                                "../../../assets/icons/local-changes.svg"
+                                            ))
+                                            .with_size(Size::Large)
+                                            .text_color(color),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let _ = this.workspace.update(cx, |workspace, cx| {
+                                            workspace.focus_saved_request_tab(tab, window, cx);
+                                        });
+                                    })),
+                            )
+                        },
+                    ))
+                    .child(
+                        action_button("restore-request", cx)
+                            .with_size(Size::Small)
+                            .accessibility_label(restore_label)
+                            .tooltip(restore_label)
+                            .icon(
+                                Icon::default()
+                                    .data(include_bytes!("../../../assets/icons/import.svg")),
+                            )
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.restore(&restore_id, window, cx)
+                            })),
+                    )
+                    .when(self.list != RequestList::Search, |actions| {
+                        actions.child(
+                            action_button("delete-request", cx)
+                                .with_size(Size::Small)
+                                .accessibility_label("Delete saved request")
+                                .tooltip(if open_history_tab {
+                                    "Close the tab before deleting it from history"
+                                } else {
+                                    "Delete saved request"
+                                })
+                                .disabled(busy || open_history_tab)
+                                .icon(
+                                    Icon::default()
+                                        .data(include_bytes!("../../../assets/icons/delete.svg")),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.confirm_delete = Some(delete_id.clone());
+                                    this.error = None;
+                                    this.focus.focus(window, cx);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .pl_6()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .when_some(entry.name.clone(), |label, name| {
+                        label.child(format!("{name} · "))
+                    })
+                    .child(entry.dates.label()),
+            )
+            .when_some(preview, |row, preview| match preview {
+                Ok(view) => row.child(view.render(cx)),
+                Err(error) => row.child(
+                    div()
+                        .pl_7()
+                        .text_color(cx.theme().danger)
+                        .child(error.clone()),
+                ),
+            })
+            .when(confirming, |row| {
+                let id = entry.id.clone();
+                row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(div().flex_1().child("Permanently delete this request?"))
+                        .child(
+                            action_button("cancel-delete", cx)
+                                .with_size(Size::Small)
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.confirm_delete = None;
+                                    this.error = None;
+                                    this.focus.focus(window, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("confirm-delete")
+                                .danger()
+                                .cursor_pointer()
+                                .with_size(Size::Small)
+                                .label("Delete")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.delete(&id, window, cx)
+                                })),
+                        ),
+                )
+            })
+    }
+}
+
+impl Focusable for SavedRequestsPane {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for SavedRequestsPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let palette = palette::get(cx);
+        let muted = cx.theme().muted_foreground;
+        let pane = div()
+            .id(self.list.key())
+            .role(Role::Dialog)
+            .aria_label(self.list.title())
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.close(window, cx);
+                }
+            }))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w(rems(42.))
+            .max_w(viewport.width * 0.9)
+            .max_h(viewport.height * 0.85)
+            .min_h_0()
+            .p_4()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(palette.background)
+            .text_color(palette.foreground)
+            .text_sm()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .child(div().font_semibold().child(self.list.title()))
+                    .child(
+                        action_button("close-archive", cx)
+                            .with_size(Size::Small)
+                            .accessibility_label("Close saved requests")
+                            .icon(
+                                Icon::default()
+                                    .data(include_bytes!("../../../assets/icons/close.svg")),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                    ),
+            )
+            .when_some(self.search.as_ref(), |pane, search| {
+                pane.child(search.render(window, cx)).child(
+                    div().flex().flex_none().justify_end().child(
+                        action_button("run-request-search", cx)
+                            .with_size(Size::Small)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .label("Search")
+                            .icon(
+                                Icon::default()
+                                    .data(include_bytes!("../../../assets/icons/search.svg")),
+                            )
+                            .disabled(self.restoring || self.confirm_delete.is_some())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.run_search(window, cx)),
+                            ),
+                    ),
+                )
+            })
+            .when_some(self.error.clone(), |pane, error| {
+                pane.child(div().text_color(cx.theme().danger).child(error))
+            })
+            .when(self.pending_search.is_some(), |pane| {
+                pane.child(div().text_color(muted).child("Searching…"))
+            })
+            .when(
+                self.entries.is_empty() && self.error.is_none() && self.search.is_none(),
+                |pane| pane.child(div().text_color(muted).child(self.list.empty_message())),
+            )
+            .when(
+                self.searched
+                    && self.pending_search.is_none()
+                    && (self.error.is_none() || !self.entries.is_empty()),
+                |pane| pane.child(self.result_summary(cx)),
+            )
+            .when(self.restoring, |pane| {
+                pane.child(div().text_color(muted).child("Restoring request…"))
+            })
+            .when(!self.entries.is_empty() && self.results_expanded, |pane| {
+                pane.child(
+                    div()
+                        .relative()
+                        .min_h_0()
+                        .child(
+                            div()
+                                .id("saved-request-list")
+                                .role(Role::List)
+                                .min_h_0()
+                                .max_h(
+                                    viewport.height
+                                        * if self
+                                            .search
+                                            .as_ref()
+                                            .is_some_and(RequestSearch::is_expanded)
+                                        {
+                                            0.28
+                                        } else {
+                                            0.62
+                                        },
+                                )
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll)
+                                .pr_3()
+                                .children(self.entries.iter().map(|entry| self.row(entry, cx))),
+                        )
+                        .vertical_scrollbar(&self.scroll),
+                )
+            })
+            .focus_trap("saved-requests-focus-trap", &self.focus);
+        modal_overlay("saved-requests-backdrop", pane, window, cx)
+    }
+}

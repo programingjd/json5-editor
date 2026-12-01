@@ -5,7 +5,7 @@ use gpui::{
     ParentElement as _, Pixels, RenderOnce, SharedString, Styled as _, Window, canvas, deferred,
     div, prelude::FluentBuilder as _, px,
 };
-use gpui_base::{Placement, Positioner};
+use gpui_base::{LogicalStyledExt as _, Placement, Positioner};
 
 use super::handle::SurfaceHandler;
 use crate::{
@@ -16,8 +16,10 @@ use crate::{
 };
 use gpui_base::TestSupportExt as _;
 
+/// The height of a menu row.
 const ROW_HEIGHT: Pixels = px(32.);
 
+/// One command in the edit menu.
 pub(crate) struct EditMenuItem {
     label: SharedString,
     on_click: Rc<dyn Fn(&mut Window, &mut App)>,
@@ -35,10 +37,17 @@ impl EditMenuItem {
     }
 }
 
+/// The row of commands a touch selection offers: Cut, Copy, Paste, Select All
+/// — whichever apply. It floats above the selection, or below it when there
+/// is no room above, and stays out of the way of the handles' knobs.
+///
+/// Every item is a [`Button`] sized for a finger, so the row keeps the button
+/// family's press feedback. It carries no arrow: it belongs to the selection
+/// it sits on, not to a trigger.
 #[derive(IntoElement)]
 pub(crate) struct EditMenu {
     id: ElementId,
-
+    /// The selection, including the room its handles take.
     anchor: Bounds<Pixels>,
     items: Vec<EditMenuItem>,
     on_paint: Option<SurfaceHandler>,
@@ -123,6 +132,7 @@ impl RenderOnce for EditMenu {
                 .occlude()
                 .child(
                     h_flex()
+                        .flex_row_dir(cx)
                         .id(id)
                         .relative()
                         .items_stretch()

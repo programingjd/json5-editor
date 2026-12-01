@@ -6,6 +6,8 @@ use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::{InputBaseState, InputModeKind, undo_manager::EditIntent};
 
+/// An application-defined reference rendered as one inline editing unit. The
+/// ID names the referenced resource; the same ID may occur more than once.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InlineToken {
     id: SharedString,
@@ -50,6 +52,7 @@ impl InlineToken {
     }
 }
 
+/// A token and its current half-open UTF-8 byte range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineTokenSpan {
     range: Range<usize>,
@@ -79,6 +82,10 @@ impl InlineTokenSpan {
     }
 }
 
+/// An owned, coherent text-and-token snapshot: what `content()` returns and
+/// what `set_value` accepts. Plain text converts into content without tokens,
+/// and every token is validated against the text as it is attached, so a
+/// content value is always consistent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputContent {
     text: SharedString,
@@ -91,7 +98,9 @@ impl InputContent {
             tokens: vec![],
         }
     }
-
+    /// Attach a token to a half-open UTF-8 byte range of the text. The range
+    /// must be nonempty, sit on grapheme boundaries, contain exactly the
+    /// token's text and not overlap another token.
     pub fn with_token(
         mut self,
         range: Range<usize>,
@@ -150,6 +159,7 @@ content_from_text!(
     SharedString,
 );
 
+/// A rejected token operation never partially changes the document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InlineTokenError {
@@ -161,6 +171,7 @@ pub enum InlineTokenError {
     UnsupportedMode,
     ValidationRejected,
     CompositionActive,
+    SplitsSelection,
 }
 
 impl std::error::Error for InlineTokenError {}
@@ -177,6 +188,7 @@ impl std::fmt::Display for InlineTokenError {
             Self::UnsupportedMode => "tokens are not supported by this input mode",
             Self::ValidationRejected => "input validation rejected the content",
             Self::CompositionActive => "finish the active IME composition before editing tokens",
+            Self::SplitsSelection => "token range splits a selection",
         })
     }
 }
@@ -198,6 +210,7 @@ pub(super) struct InlineTokenStore {
     spans: Vec<InlineTokenSpan>,
 }
 
+/// Only affected records are retained in history. Ranges are relative to the edit start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TokenDelta {
     removed: Vec<InlineTokenSpan>,
@@ -215,7 +228,10 @@ impl InlineTokenStore {
         let shift = new_len as isize - range.len() as isize;
         self.spans.retain_mut(|span| {
             if span.range.start < range.end && range.start < span.range.end {
-                removed.push(span.shifted(-(range.start as isize)));
+                // Replaying history can cut through a token set after the edit.
+                if range.start <= span.range.start && span.range.end <= range.end {
+                    removed.push(span.shifted(-(range.start as isize)));
+                }
                 false
             } else {
                 if span.range.start >= range.end {
@@ -361,7 +377,10 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.pending_token = None;
         Ok(())
     }
-
+    /// Adopt the tokens of content whose text was just installed by
+    /// `set_value`. Tokens are dropped when this mode cannot show them or when
+    /// normalization changed the text, since their ranges would no longer
+    /// describe it.
     pub(super) fn install_tokens(&mut self, content: InputContent) {
         let supported = !M::CODE_EDITOR && self.mask_pattern.is_none();
         let text_kept = self.text == content.text.as_ref();
@@ -376,6 +395,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 macro_rules! token_api {
     ($mode:ty) => {
         impl InputBaseState<$mode> {
+            /// Replace the selection with an atomic token; no delimiter is added.
             pub fn replace_with_token(
                 &mut self,
                 token: InlineToken,
@@ -384,7 +404,7 @@ macro_rules! token_api {
             ) -> Result<(), InlineTokenError> {
                 self.replace_token(self.selected_range(), token, window, cx)
             }
-
+            /// Replace a UTF-8 byte range, expanding overlaps to whole tokens.
             pub fn replace_range_with_token(
                 &mut self,
                 range: Range<usize>,
@@ -397,7 +417,53 @@ macro_rules! token_api {
             pub fn tokens(&self) -> &[InlineTokenSpan] {
                 self.token_spans()
             }
-
+            /// Replace the tokens and keep the text, the selections and the undo
+            /// history.
+            ///
+            /// Returns [`InlineTokenError::TextMismatch`] if `content` holds
+            /// different text, [`InlineTokenError::SplitsSelection`] if a token
+            /// cuts through any selection, [`InlineTokenError::CompositionActive`]
+            /// during IME composition and [`InlineTokenError::UnsupportedMode`]
+            /// for masked or password inputs.
+            ///
+            /// Undo and redo replay the text and the tokens recorded with it; a
+            /// token set here that an undone edit cuts through is dropped. Call
+            /// this again after every change to keep derived tokens current.
+            pub fn set_tokens(
+                &mut self,
+                content: InputContent,
+                cx: &mut Context<Self>,
+            ) -> Result<(), InlineTokenError> {
+                self.check_token_mode()?;
+                if self.text != content.text.as_ref() {
+                    return Err(InlineTokenError::TextMismatch);
+                }
+                let cuts = |at: usize| {
+                    content
+                        .tokens
+                        .iter()
+                        .any(|span| span.range.start < at && at < span.range.end)
+                };
+                if self
+                    .selections
+                    .iter()
+                    .any(|selection| cuts(selection.start) || cuts(selection.end))
+                {
+                    return Err(InlineTokenError::SplitsSelection);
+                }
+                if self.token_spans() == content.tokens.as_slice() {
+                    return Ok(());
+                }
+                self.document_revision = self.document_revision.wrapping_add(1);
+                self.inline_tokens = (!content.tokens.is_empty()).then(|| {
+                    Box::new(InlineTokenStore {
+                        spans: content.tokens,
+                    })
+                });
+                cx.notify();
+                Ok(())
+            }
+            /// The text with its tokens, as `set_value` accepts it.
             pub fn content(&self) -> InputContent {
                 InputContent {
                     text: self.value(),

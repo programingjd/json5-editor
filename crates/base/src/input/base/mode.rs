@@ -11,39 +11,47 @@ use crate::input::{
     LanguageConfig, RopeExt as _, TabSize,
 };
 
+/// What changed, handed to the syntax highlighter.
 pub(crate) struct HighlighterUpdate<'a> {
     pub(super) selected_range: &'a Range<usize>,
     pub(super) old_text: &'a Rope,
     pub(super) new_text: &'a Rope,
     pub(super) change_text: &'a str,
+    /// An edit already computed for this replacement. When absent, the
+    /// highlighter derives one from the fields above.
+    pub(super) input_edit: Option<InputEdit>,
     pub(super) force: bool,
 }
 
+/// How the input lays its text out: rows, growth, and the code-editor extras.
+///
+/// This does not say what *kind* of input this is — that is fixed at the type
+/// level by [`crate::input::InputModeKind`], and asking it here is what used to
+/// let the two disagree.
 #[derive(Clone)]
 pub(crate) enum LayoutMode {
-    PlainText {
-        tab: TabSize,
-        rows: usize,
-    },
-
+    /// A plain text input mode.
+    PlainText { tab: TabSize, rows: usize },
+    /// An auto grow input mode.
     AutoGrow {
         rows: usize,
         min_rows: usize,
         max_rows: usize,
     },
-
+    /// A code editor input mode.
     CodeEditor {
         tab: TabSize,
         rows: usize,
-
+        /// Show line number
         line_number: bool,
         language: Box<EditorLanguage>,
         indent_guides: bool,
         folding: bool,
+        active_line_only_when_focused: bool,
         highlighter: Rc<RefCell<Option<Box<dyn InputHighlighter>>>>,
         highlighter_factory: Option<InputHighlighterFactory>,
         diagnostics: DiagnosticSet,
-
+        /// Automatic delimiter ranges, adjusted with document edits.
         auto_closed_pairs: super::auto_close::AutoClosedPairs,
         auto_close: bool,
         smart_indent: bool,
@@ -58,6 +66,7 @@ impl Default for LayoutMode {
 
 #[allow(unused)]
 impl LayoutMode {
+    /// Create a plain input mode with default settings.
     pub(super) fn plain_text() -> Self {
         LayoutMode::PlainText {
             tab: TabSize::default(),
@@ -65,6 +74,9 @@ impl LayoutMode {
         }
     }
 
+    /// Create a code editor input mode with default settings.
+    ///
+    /// Starts with no language; the state sets one through its own builder.
     pub(super) fn code_editor(language: EditorLanguage) -> Self {
         LayoutMode::CodeEditor {
             rows: 2,
@@ -75,6 +87,7 @@ impl LayoutMode {
             line_number: true,
             indent_guides: true,
             folding: true,
+            active_line_only_when_focused: false,
             diagnostics: DiagnosticSet::new(&Rope::new()),
             auto_closed_pairs: Default::default(),
             auto_close: true,
@@ -82,6 +95,7 @@ impl LayoutMode {
         }
     }
 
+    /// Create an auto grow input mode with given min and max rows.
     pub(super) fn auto_grow(min_rows: usize, max_rows: usize) -> Self {
         LayoutMode::AutoGrow {
             rows: min_rows,
@@ -90,6 +104,7 @@ impl LayoutMode {
         }
     }
 
+    /// Return true if this layout is a code editor with folding enabled.
     #[inline]
     pub(crate) fn is_folding(&self) -> bool {
         match self {
@@ -133,6 +148,16 @@ impl LayoutMode {
             self,
             Self::CodeEditor {
                 smart_indent: true,
+                ..
+            }
+        )
+    }
+
+    pub(super) fn is_active_line_only_when_focused(&self) -> bool {
+        matches!(
+            self,
+            Self::CodeEditor {
+                active_line_only_when_focused: true,
                 ..
             }
         )
@@ -210,6 +235,11 @@ impl LayoutMode {
         }
     }
 
+    /// Grow the row count to fit the content.
+    ///
+    /// Callers gate this on the input being multi-line; a single-line field
+    /// keeps its one row. Only auto grow follows the content: in the other
+    /// modes `rows` is the configured height.
     pub(super) fn update_auto_grow(&mut self, display_map: &DisplayMap) {
         if !self.is_auto_grow() {
             return;
@@ -218,6 +248,7 @@ impl LayoutMode {
         self.set_rows(wrapped_lines);
     }
 
+    /// At least 1 row be return.
     pub(super) fn rows(&self) -> usize {
         match self {
             LayoutMode::PlainText { rows, .. } => *rows,
@@ -227,6 +258,7 @@ impl LayoutMode {
         .max(1)
     }
 
+    /// At least 1 row be return.
     #[allow(unused)]
     pub(super) fn min_rows(&self) -> usize {
         match self {
@@ -244,6 +276,7 @@ impl LayoutMode {
         }
     }
 
+    /// Return false if the mode is not [`LayoutMode::CodeEditor`].
     #[inline]
     pub(super) fn line_number(&self) -> bool {
         match self {
@@ -252,13 +285,15 @@ impl LayoutMode {
         }
     }
 
+    /// Update the syntax highlighter with new text.
+    ///
     pub(crate) fn update_highlighter<M: InputModeKind>(
         &mut self,
         update: HighlighterUpdate<'_>,
         window: &mut Window,
         cx: &mut Context<crate::input::InputBaseState<M>>,
     ) {
-        match self {
+        match &self {
             LayoutMode::CodeEditor {
                 language,
                 highlighter,
@@ -273,18 +308,22 @@ impl LayoutMode {
                     return;
                 }
 
-                let edit = replacement_input_edit(
-                    update.old_text,
-                    update.new_text,
-                    update.selected_range,
-                    update.change_text,
-                );
+                let edit = update.input_edit.unwrap_or_else(|| {
+                    replacement_input_edit(
+                        update.old_text,
+                        update.new_text,
+                        update.selected_range,
+                        update.change_text,
+                    )
+                });
                 M::drive_highlighter(highlighter, edit, update.new_text, *folding, window, cx);
             }
             _ => {}
         }
     }
 
+    /// Drive the highlighter once for several edits applied as one change,
+    /// each paired with the text right after it, in application order.
     pub(crate) fn update_highlighter_batch<M: InputModeKind>(
         &mut self,
         edits: &[(InputEdit, Rope)],
@@ -297,7 +336,7 @@ impl LayoutMode {
             highlighter_factory,
             folding,
             ..
-        } = self
+        } = &self
         else {
             return;
         };
@@ -322,6 +361,7 @@ impl LayoutMode {
         }
     }
 
+    /// Get a reference to the highlighter (if available)
     pub(super) fn highlighter(&self) -> Option<&Rc<RefCell<Option<Box<dyn InputHighlighter>>>>> {
         match self {
             LayoutMode::CodeEditor { highlighter, .. } => Some(highlighter),
@@ -354,6 +394,8 @@ impl LayoutMode {
     }
 }
 
+/// Create the highlighter from the factory if there is none yet. Returns
+/// whether one is installed.
 fn ensure_highlighter(
     highlighter: &RefCell<Option<Box<dyn InputHighlighter>>>,
     highlighter_factory: Option<&InputHighlighterFactory>,
@@ -368,6 +410,10 @@ fn ensure_highlighter(
     highlighter.is_some()
 }
 
+/// Builds the tree-sitter edit for a text replacement.
+///
+/// Byte offsets and positions for `start`/`old_end` come from `old_text`;
+/// `new_end` byte/position come from the post-edit `text`.
 pub(super) fn replacement_input_edit(
     old_text: &Rope,
     new_text: &Rope,

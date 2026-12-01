@@ -9,13 +9,13 @@ pub(crate) use diagnostic_popover::*;
 pub(crate) use hover_popover::*;
 
 use gpui::{
-    App, Div, ElementId, InteractiveElement as _, SharedString, Stateful, StyleRefinement,
-    Styled as _, Window, div, px, rems,
+    App, Div, ElementId, Entity, InteractiveElement as _, SharedString, Stateful, StyleRefinement,
+    Styled as _, Window, div, rems,
 };
 
 use crate::{
     ActiveTheme, ThemeStyled as _,
-    text::{TextView, TextViewStyle},
+    text::{TextView, TextViewState, TextViewStyle},
 };
 
 pub(super) fn render_markdown(
@@ -24,7 +24,15 @@ pub(super) fn render_markdown(
     _: &mut Window,
     cx: &mut App,
 ) -> TextView {
-    TextView::markdown(id, markdown)
+    configure_markdown(TextView::markdown(id, markdown), cx)
+}
+
+pub(super) fn render_markdown_state(state: &Entity<TextViewState>, cx: &App) -> TextView {
+    configure_markdown(TextView::new(state), cx)
+}
+
+fn configure_markdown(view: TextView, cx: &App) -> TextView {
+    view
         .style(
             TextViewStyle::default()
                 .paragraph_gap(rems(0.5))
@@ -37,9 +45,31 @@ pub(super) fn render_markdown(
                     StyleRefinement::default()
                         .bg(cx.theme().transparent)
                         .p_0()
-                        .text_size(px(11.)),
+                        .border_0()
+                        .rounded_none()
+                        .text_size(rems(0.75)),
                 ),
         )
+        // A hover is already one contextual card. Keep fenced signatures
+        // highlighted, but omit the repeated per-block language/action header.
+        .code_block_actions(|_, _, _| gpui::Empty)
+        .on_link_click(|destination, event, _, cx| {
+            // Empty/unresolved Markdown references are not URLs. In particular,
+            // NSURL accepts an empty relative URL which Launch Services rejects.
+            let activate = match event {
+                gpui::ClickEvent::Mouse(click) => matches!(
+                    click.up.button,
+                    gpui::MouseButton::Left | gpui::MouseButton::Middle
+                ),
+                gpui::ClickEvent::Keyboard(_) => true,
+                gpui::ClickEvent::Touch(click) => !click.long_press,
+            };
+            if activate
+                && (destination.starts_with("https://") || destination.starts_with("http://"))
+            {
+                cx.open_url(destination);
+            }
+        })
         .selectable(true)
 }
 

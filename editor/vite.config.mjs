@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -10,9 +10,15 @@ import { browserInputFocus } from './build/browser-input-focus.js';
 const editorRoot = fileURLToPath(new URL('.', import.meta.url));
 const projectRoot = path.resolve(editorRoot, '..');
 // Both entry points use the existing, locked npm build toolchain.
-const require = createRequire(new URL('../www/package.json', import.meta.url));
+const require = createRequire(import.meta.url);
 
-export async function createEditorConfig(rootUrl, { outDir = 'dist' } = {}) {
+export default function editorConfig() {
+  return createEditorConfig(new URL('.', import.meta.url));
+}
+
+export async function createEditorConfig(rootUrl, {
+  outDir = 'dist', wasmModule = 'gpui_json5_editor_web',
+} = {}) {
   const wasm = (await import(pathToFileURL(require.resolve('vite-plugin-wasm')).href)).default;
   const { viteStaticCopy } = await import(pathToFileURL(require.resolve('vite-plugin-static-copy')).href);
   const appRoot = fileURLToPath(rootUrl);
@@ -21,23 +27,29 @@ export async function createEditorConfig(rootUrl, { outDir = 'dist' } = {}) {
   const iconsPath = asset('assets/icons');
   const componentIcons = readFileSync(asset('crates/assets/default-icons.txt'), 'utf8')
     .trim().split(/\r?\n/).map(file => path.posix.basename(file));
+  const favicon = path.join(appRoot, 'favicon.ico');
   const pageAssets = [
-    ['initial-theme.js', initialTheme],
-    ['LICENSE-APACHE', asset('LICENSE-APACHE')],
-    ['NOTICE', asset('NOTICE')],
+    ['initial-theme.js', initialTheme, 'text/javascript'],
+    ['LICENSE-APACHE', asset('LICENSE-APACHE'), 'text/plain; charset=utf-8'],
+    ['NOTICE', asset('NOTICE'), 'text/plain; charset=utf-8'],
+    ...(existsSync(favicon) ? [['favicon.ico', favicon, 'image/x-icon']] : []),
   ];
 
   return {
     root: editorRoot,
     publicDir: false,
-    resolve: { alias: { '/app-entry.js': path.join(appRoot, 'src/main.js') } },
+    resolve: { alias: {
+      '/app-entry.js': path.join(appRoot, 'src/main.js'),
+      '/gpui-browser-input-focus.js': path.join(editorRoot, 'src/browser-input-focus.js'),
+      '/gpui-clipboard.js': path.join(editorRoot, 'src/clipboard.js'),
+    } },
     plugins: [
       {
         name: 'editor-page-assets',
         configureServer(server) {
-          for (const [fileName, source] of pageAssets) {
+          for (const [fileName, source, contentType] of pageAssets) {
             server.middlewares.use(`/${fileName}`, (_, response) => {
-              response.setHeader('Content-Type', fileName.endsWith('.js') ? 'text/javascript' : 'text/plain; charset=utf-8');
+              response.setHeader('Content-Type', contentType);
               response.end(readFileSync(source));
             });
           }
@@ -48,10 +60,10 @@ export async function createEditorConfig(rootUrl, { outDir = 'dist' } = {}) {
           }
         },
       },
-      wasmCsp(),
-      browserGpuDefaults(),
-      browserClipboard(),
-      browserInputFocus(),
+      wasmCsp(wasmModule),
+      browserGpuDefaults(wasmModule),
+      browserClipboard(wasmModule),
+      browserInputFocus(wasmModule),
       wasm(),
       viteStaticCopy({
         targets: [
@@ -110,7 +122,7 @@ export async function createEditorConfig(rootUrl, { outDir = 'dist' } = {}) {
       },
     },
     optimizeDeps: {
-      exclude: ['./src/wasm/gpui_json5_editor_web.js', './src/worker-wasm/gpui_json5_processor.js'],
+      exclude: [`./src/wasm/${wasmModule}.js`, './src/worker-wasm/gpui_json5_processor.js'],
     },
   };
 }

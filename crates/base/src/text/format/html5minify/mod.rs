@@ -11,11 +11,25 @@ use html5ever::{
 };
 use markup5ever_rcdom::{Node, NodeData, RcDom};
 
+/// Defines the minify trait.
 #[allow(dead_code)]
 pub(crate) trait Minify {
+    /// Minifies the source returning the minified HTML5.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if unable to read from the input reader or unable to
+    /// write to the output writer.
     fn minify(&self) -> Result<Vec<u8>, io::Error>;
 }
 
+/// Minifies the HTML input to the destination writer.
+/// Outputs HTML5; non-HTML5 input will be transformed to HTML5.
+///
+/// # Errors
+///
+/// Will return `Err` if unable to read from the input reader or unable to write
+/// to the output writer.
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn minify<R: io::Read, W: io::Write>(mut r: &mut R, w: &mut W) -> io::Result<()> {
@@ -36,6 +50,7 @@ where
     }
 }
 
+/// Minifier implementation for `io::Write`.
 #[allow(clippy::struct_excessive_bools)]
 pub struct Minifier<'a, W: io::Write> {
     w: &'a mut W,
@@ -45,6 +60,7 @@ pub struct Minifier<'a, W: io::Write> {
     preceding_whitespace: bool,
 }
 
+/// Holds node positional context.
 struct Context<'a> {
     parent: &'a Node,
     parent_context: Option<&'a Context<'a>>,
@@ -53,6 +69,8 @@ struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
+    /// Determine whether to trim whitespace.
+    /// Uses naive HTML5 whitespace collapsing rules.
     fn trim(&self, preceding_whitespace: bool) -> (bool, bool) {
         (preceding_whitespace || self.trim_left(), self.trim_right())
     }
@@ -98,12 +116,22 @@ impl<'a> Context<'a> {
             None
         }
     }
+
+    /// Whether the parent keeps its whitespace, or an element above it does:
+    /// text in `<pre><code>` keeps its whitespace as well.
+    fn preserves_whitespace(&self) -> bool {
+        matches!(&self.parent.data, NodeData::Element { name, .. } if preserve_whitespace(name.local.as_ref()))
+            || self
+                .parent_context
+                .is_some_and(Context::preserves_whitespace)
+    }
 }
 
 impl<'a, W> Minifier<'a, W>
 where
     W: io::Write,
 {
+    /// Creates a new `Minifier` instance.
     #[inline]
     pub fn new(w: &'a mut W) -> Self {
         Self {
@@ -115,6 +143,8 @@ where
         }
     }
 
+    /// Collapse whitespace between elements and in text when whitespace isn't preserved by default.
+    /// Enabled by default.
     #[inline]
     #[allow(dead_code)]
     pub fn collapse_whitespace(&mut self, collapse: bool) -> &mut Self {
@@ -122,6 +152,8 @@ where
         self
     }
 
+    /// Omit writing the HTML5 doctype.
+    /// Disabled by default.
     #[inline]
     #[allow(dead_code)]
     pub fn omit_doctype(&mut self, omit: bool) -> &mut Self {
@@ -129,6 +161,8 @@ where
         self
     }
 
+    /// Preserve HTML comments.
+    /// Disabled by default.
     #[inline]
     #[allow(dead_code)]
     pub fn preserve_comments(&mut self, preserve: bool) -> &mut Self {
@@ -136,6 +170,11 @@ where
         self
     }
 
+    /// Minifies the given reader input.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if unable to write to the output writer.
     #[inline]
     #[allow(dead_code)]
     pub fn minify<R: io::Read>(&mut self, mut r: &mut R) -> io::Result<()> {
@@ -162,7 +201,7 @@ where
                 }
 
                 // Check if parent is whitespace preserving element or contains code (<script>, <style>)
-                let (skip_collapse_whitespace, contains_code) =
+                let (parent_preserves_whitespace, contains_code) =
                     ctx.as_ref().map_or((false, false), |ctx| {
                         if let NodeData::Element { name, .. } = &ctx.parent.data {
                             let name = name.local.as_ref();
@@ -172,9 +211,31 @@ where
                             (false, false)
                         }
                     });
+                let skip_collapse_whitespace =
+                    ctx.as_ref().is_some_and(Context::preserves_whitespace);
 
                 if skip_collapse_whitespace {
-                    return self.w.write_all(contents.as_bytes());
+                    // The parser drops a line feed right after `<pre>` or
+                    // `<textarea>`, so one that starts the text needs another
+                    // in front of it to survive the next parse. Comments
+                    // before it are left out, so they do not count. A line
+                    // feed after a nested start tag, as in `<pre><code>`, is
+                    // kept by the parser and needs nothing.
+                    let first = parent_preserves_whitespace
+                        && ctx.as_ref().is_some_and(|ctx| {
+                            ctx.left.is_none_or(|left| {
+                                !self.preserve_comments
+                                    && left
+                                        .iter()
+                                        .all(|node| matches!(node.data, NodeData::Comment { .. }))
+                            })
+                        });
+                    if first && contents.starts_with('\n') {
+                        self.w.write_all(b"\n")?;
+                    }
+                    // The text is decoded: `&lt;b&gt;` is `<b>` here, and
+                    // would come back as markup if written as it is.
+                    return self.write(contents.as_bytes(), reserved_entity);
                 }
 
                 if contains_code {
@@ -288,6 +349,8 @@ where
         }
     }
 
+    /// Determines if start and end tags can be omitted.
+    /// Whitespace rules are ignored if `collapse_whitespace` is enabled.
     #[allow(clippy::too_many_lines)]
     fn omit_tags(
         &self,
@@ -527,6 +590,8 @@ where
         self.w.write_all(quote)
     }
 
+    /// Efficiently writes blocks of content, e.g. a string with no collapsed
+    /// whitespace would result in a single write.
     fn write_collapse_whitespace(
         &mut self,
         b: &[u8],

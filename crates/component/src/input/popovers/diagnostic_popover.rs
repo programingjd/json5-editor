@@ -9,7 +9,7 @@ use crate::{
     highlighter::DiagnosticEntry,
     input::{
         EditorState,
-        popovers::{Popover, render_markdown},
+        popovers::Popover,
     },
 };
 
@@ -38,13 +38,11 @@ impl Render for DiagnosticPopover {
         let Some(state) = self.state.upgrade() else {
             return Empty.into_any_element();
         };
-        let message = self.diagnostic.message.clone();
-
         Popover::new(
             "diagnostic-popover",
             state,
             self.diagnostic.range.clone(),
-            move |window, cx| render_markdown("message", message.clone(), window, cx),
+            self.diagnostic.message.clone(),
         )
         .text_size(crate::tooltip::tooltip_text_size())
         .text_color(cx.theme().popover_foreground)

@@ -1,10 +1,10 @@
 use std::{rc::Rc, time::Duration};
 
 use gpui::{
-    AnyElement, AnyView, App, Bounds, Context, Div, ElementId, Global, InteractiveElement,
-    IntoElement, ParentElement, Pixels, Render, RenderOnce, Role, Stateful,
-    StatefulInteractiveElement, Styled, Task, Window, deferred, div, prelude::FluentBuilder as _,
-    px,
+    AnyElement, AnyTooltip, AnyView, App, AppContext as _, Bounds, Context, Div, ElementId,
+    EmptyView, Global, InteractiveElement, IntoElement, ParentElement, Pixels, Render, RenderOnce,
+    Role, Stateful, StatefulInteractiveElement, Styled, Task, Window, canvas, deferred, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::{Placement, Positioner};
@@ -15,6 +15,10 @@ const WINDOW_MARGIN: Pixels = px(4.);
 type TooltipBuilder = Rc<dyn Fn(&mut Window, &mut App) -> AnyView>;
 type TooltipRenderer = Rc<dyn Fn(AnyView, TooltipTransition, &mut Window, &mut App) -> AnyElement>;
 
+/// An unstyled tooltip popup.
+///
+/// This corresponds to Base UI's `Tooltip.Popup`: it owns the accessible
+/// tooltip role and accepts application-owned content and presentation.
 #[derive(IntoElement)]
 pub struct Tooltip {
     base: Stateful<Div>,
@@ -46,6 +50,10 @@ impl RenderOnce for Tooltip {
     }
 }
 
+/// Application-wide timing for tooltips shown through [`TooltipOverlay`].
+///
+/// Read on every show and hide request, so installing new defaults takes
+/// effect in windows that are already open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TooltipDefaults {
     show_delay: Duration,
@@ -55,6 +63,7 @@ pub struct TooltipDefaults {
 impl Global for TooltipDefaults {}
 
 impl TooltipDefaults {
+    /// Creates the Base defaults: a 500 ms show delay and a 300 ms grace period.
     pub fn new() -> Self {
         Self {
             show_delay: Duration::from_millis(500),
@@ -62,28 +71,37 @@ impl TooltipDefaults {
         }
     }
 
+    /// Sets how long the pointer must rest on a trigger before its tooltip shows.
     pub fn with_show_delay(mut self, delay: Duration) -> Self {
         self.show_delay = delay;
         self
     }
 
+    /// Sets how long a tooltip stays after the pointer leaves its trigger.
+    ///
+    /// Entering another trigger within this period switches to its tooltip
+    /// without waiting for the show delay.
     pub fn with_grace_period(mut self, period: Duration) -> Self {
         self.grace_period = period;
         self
     }
 
+    /// How long the pointer must rest on a trigger before its tooltip shows.
     pub fn show_delay(&self) -> Duration {
         self.show_delay
     }
 
+    /// How long a tooltip stays after the pointer leaves its trigger.
     pub fn grace_period(&self) -> Duration {
         self.grace_period
     }
 
+    /// Installs these defaults for the whole application.
     pub fn install(self, cx: &mut App) {
         cx.set_global(self);
     }
 
+    /// Returns the installed defaults, or the Base ones when none were.
     pub fn global(cx: &App) -> Self {
         cx.try_global::<Self>().copied().unwrap_or_default()
     }
@@ -95,11 +113,13 @@ impl Default for TooltipDefaults {
     }
 }
 
+/// Content requested by a tooltip trigger.
 #[derive(Clone)]
 pub struct TooltipRequest {
     build: TooltipBuilder,
     trigger_bounds: Bounds<Pixels>,
     preferred_placement: Option<Placement>,
+    offset: Pixels,
     show_delay: Option<Duration>,
 }
 
@@ -112,10 +132,12 @@ impl TooltipRequest {
             build: Rc::new(build),
             trigger_bounds,
             preferred_placement: None,
+            offset: px(0.),
             show_delay: None,
         }
     }
 
+    /// Prefers a side for the tooltip, falling back when it does not fit.
     pub fn with_placement(mut self, placement: Placement) -> Self {
         self.preferred_placement = Some(placement);
         self
@@ -126,12 +148,20 @@ impl TooltipRequest {
         self.with_placement(placement)
     }
 
+    /// Sets the gap between the trigger and tooltip. Defaults to zero.
+    pub fn with_offset(mut self, offset: Pixels) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    /// Overrides [`TooltipDefaults::show_delay`] for this trigger.
     pub fn with_show_delay(mut self, delay: Duration) -> Self {
         self.show_delay = Some(delay);
         self
     }
 }
 
+/// Presentation transition requested by the Base tooltip lifecycle.
 #[derive(Clone, Copy, Debug)]
 pub enum TooltipTransition {
     Enter {
@@ -144,6 +174,10 @@ pub enum TooltipTransition {
     },
 }
 
+/// Per-window tooltip provider and overlay.
+///
+/// Show requests are ignored on iOS and Android, where touch input must not
+/// open hover tooltips. This does not control GPUI's native `.tooltip()` API.
 pub struct TooltipOverlay {
     enabled: bool,
     content: Option<TooltipRequest>,
@@ -155,6 +189,10 @@ pub struct TooltipOverlay {
     show_task: Option<Task<()>>,
     hide_task: Option<Task<()>>,
     renderer: TooltipRenderer,
+    /// An empty GPUI tooltip that holds the window's one tooltip place while
+    /// this overlay shows one, so a native `.tooltip()` around the trigger
+    /// does not show as well.
+    native_placeholder: Option<AnyView>,
 }
 
 impl TooltipOverlay {
@@ -170,6 +208,7 @@ impl TooltipOverlay {
             show_task: None,
             hide_task: None,
             renderer: Rc::new(|view, _, _, _| div().child(view).into_any_element()),
+            native_placeholder: None,
         }
     }
 
@@ -289,18 +328,42 @@ impl Render for TooltipOverlay {
             },
         };
         let rendered = (self.renderer)(view, transition, window, cx);
+        let placeholder = self
+            .native_placeholder
+            .get_or_insert_with(|| cx.new(|_| EmptyView).into())
+            .clone();
         deferred(
-            TooltipPositioner::new(content.trigger_bounds)
-                .when_some(content.preferred_placement, |this, placement| {
-                    this.placement(placement)
-                })
-                .child(rendered),
+            div()
+                .child(
+                    TooltipPositioner::new(content.trigger_bounds)
+                        .offset(content.offset)
+                        .when_some(content.preferred_placement, |this, placement| {
+                            this.placement(placement)
+                        })
+                        .child(rendered),
+                )
+                // GPUI draws only the last tooltip requested in a frame, and
+                // this layer is prepainted after the content and its popups.
+                .child(canvas(
+                    move |_, window, _| {
+                        window.set_tooltip(AnyTooltip {
+                            view: placeholder,
+                            mouse_position: window.mouse_position(),
+                            check_visible_and_update: Rc::new(|_, _, _| true),
+                        });
+                    },
+                    |_, _, _, _| {},
+                )),
         )
         .with_priority(TOOLTIP_PRIORITY)
         .into_any_element()
     }
 }
 
+/// An unstyled tooltip positioner with viewport-aware flipping and clamping.
+///
+/// This is a tooltip-named view of [`crate::Positioner`]'s side placement. It
+/// adds no element of its own; the shared positioner is what gets rendered.
 pub struct TooltipPositioner(Positioner);
 
 impl TooltipPositioner {
@@ -310,6 +373,12 @@ impl TooltipPositioner {
 
     pub fn placement(mut self, placement: Placement) -> Self {
         self.0 = self.0.placement(placement);
+        self
+    }
+
+    /// Sets the gap between the trigger and tooltip. Defaults to zero.
+    pub fn offset(mut self, offset: Pixels) -> Self {
+        self.0 = self.0.offset(offset);
         self
     }
 }

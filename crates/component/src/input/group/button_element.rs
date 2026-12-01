@@ -1,6 +1,6 @@
 use gpui::{
-    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, Pixels, Window,
+    IntoElement, AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
+    Pixels, Window,
 };
 
 use super::InputGroupButton;
@@ -42,7 +42,7 @@ pub(super) fn unwrapped_element(mut element: &mut AnyElement) -> &mut AnyElement
 impl IntoElement for InputGroupButtonElement {
     type Element = Self;
 
-    fn into_element(self) -> Self {
+    fn into_element(self) -> Self::Element {
         self
     }
 }

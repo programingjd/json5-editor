@@ -2,15 +2,17 @@ use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CharType {
+    /// a-z, A-Z, 0-9, _
     Word,
-
+    /// '\t', ' ', '\u{00A0}' etc.
     Whitespace,
-
+    /// \n, \r
     Newline,
-
+    /// . , ; : ( ) [ ] { } ... or CJK characters: `汉`, `🎉` etc.
     Other,
 }
 
+/// Implementation based on <https://github.com/zed-industries/zed/blob/main/crates/gpui/src/text_system/line_wrapper.rs>
 fn is_word_char(c: char) -> bool {
     matches!(c, '_')
         // ASCII alphanumeric characters, for English, numbers: `Hello123`, etc.

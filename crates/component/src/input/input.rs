@@ -11,6 +11,8 @@ use gpui::{
 use crate::button::{Button, ButtonVariants as _};
 use crate::context_menu::ContextMenu;
 use crate::input::clear_button;
+use crate::list::{ListDelegate, ListState};
+use crate::root::WindowState;
 use crate::spinner::Spinner;
 use crate::touch_selection::{EditMenuItem, TouchSelectionOverlay};
 use crate::{ActiveTheme, Colorize, v_flex};
@@ -18,10 +20,13 @@ use crate::{IconName, Size};
 use crate::{RoleOverride, Selectable, StyledExt, h_flex};
 use crate::{Sizable, StyleSized};
 use gpui_base::InputBase as BaseInput;
+use gpui_base::input::Editor as BaseEditor;
+use gpui_base::input::InputContextMenuCapabilities;
+use gpui_base::{LayoutDirection, LogicalStyledExt as _};
 use rust_i18n::t;
 
 use super::state::{TextInputState, sync_focused_input_registry};
-use super::{InputContentType, InputState};
+use super::{GutterStyle, InputContentType, InputState};
 use crate::ThemeStyled as _;
 
 fn accessibility_role(
@@ -94,6 +99,80 @@ fn exposes_accessibility_value(masked: bool, content_type: Option<InputContentTy
         )
 }
 
+/// Append the input's built-in context menu items to `menu` and return it.
+///
+/// A custom context menu, which starts from an empty menu, uses this to keep
+/// the default items after its own; read `capabilities` from the state with
+/// `context_menu_capabilities()`.
+pub fn default_context_menu(
+    menu: ContextMenu,
+    capabilities: InputContextMenuCapabilities,
+) -> ContextMenu {
+    let enabled = !capabilities.is_disabled();
+    // A read-only input can still navigate the code, it only
+    // rejects the items that would change the text.
+    let editable = enabled && !capabilities.is_readonly();
+    menu.menu_with_disabled(
+        t!("Input.Cut"),
+        !(editable && capabilities.is_copyable()),
+        Box::new(gpui_base::input::Cut),
+    )
+    .menu_with_disabled(
+        t!("Input.Copy"),
+        !capabilities.is_copyable(),
+        Box::new(gpui_base::input::Copy),
+    )
+    // Offered whenever the text can change, without peeking
+    // at the clipboard: the synchronous read is always empty
+    // on the web, and an empty clipboard pastes nothing.
+    .menu_with_disabled(
+        t!("Input.Paste"),
+        !editable,
+        Box::new(gpui_base::input::Paste),
+    )
+    .separator()
+    .menu(
+        t!("Input.Select All"),
+        Box::new(gpui_base::input::SelectAll),
+    )
+}
+
+/// Append what can be done about `misspelling` to `menu` and return it: each
+/// of the spell checker's guesses, which replaces the word, then Learn
+/// Spelling. With no misspelling, `menu` is returned as it was.
+///
+/// The built-in context menu begins with these; a custom one reads the word
+/// it was opened on with `context_menu_misspelling()`.
+pub fn spelling_context_menu(
+    mut menu: ContextMenu,
+    misspelling: Option<&gpui_base::input::Misspelling>,
+) -> ContextMenu {
+    let Some(misspelling) = misspelling else {
+        return menu;
+    };
+    if misspelling.guesses.is_empty() {
+        menu = menu.menu_with_disabled(
+            t!("Input.No Guesses Found"),
+            true,
+            Box::new(gpui_base::input::LearnSpelling),
+        );
+    }
+    for guess in &misspelling.guesses {
+        menu = menu.menu(
+            guess.clone(),
+            Box::new(gpui_base::input::CorrectSpelling {
+                replacement: guess.clone(),
+            }),
+        );
+    }
+    menu.separator()
+        .menu(
+            t!("Input.Learn Spelling"),
+            Box::new(gpui_base::input::LearnSpelling),
+        )
+        .separator()
+}
+
 pub(crate) fn input_style(disabled: bool, cx: &App) -> (Hsla, Hsla) {
     if disabled {
         (
@@ -112,6 +191,7 @@ pub struct Input {
     token_hover_listener: Option<gpui_base::input::InlineTokenHoverListener>,
     id: Option<ElementId>,
     state: TextInputState,
+    gutter_style: GutterStyle,
     style: StyleRefinement,
     size: Size,
     prefix: Option<AnyElement>,
@@ -135,6 +215,7 @@ pub struct Input {
 
     paste_handler: Option<Rc<dyn Fn(&gpui::ClipboardItem, &mut Window, &mut App) -> bool>>,
     highlight_style_resolver: Option<gpui_base::input::SharedHighlightStyleResolver>,
+    list: Option<Rc<dyn super::list_popup::InputList>>,
 }
 
 impl Sizable for Input {
@@ -217,6 +298,7 @@ impl Input {
 
     fn with_state(state: TextInputState) -> Self {
         Self {
+            gutter_style: GutterStyle::default(),
             id: None,
             state,
             size: Size::default(),
@@ -243,7 +325,13 @@ impl Input {
             token_renderer: None,
             token_click_listener: None,
             token_hover_listener: None,
+            list: None,
         }
+    }
+
+    pub(crate) fn gutter_style(mut self, style: GutterStyle) -> Self {
+        self.gutter_style = style;
+        self
     }
 
     pub(crate) fn state(&self) -> &TextInputState {
@@ -252,6 +340,13 @@ impl Input {
 
     pub(crate) fn is_disabled(&self) -> bool {
         self.disabled
+    }
+
+    /// Offer a [`List`](crate::list::List) under the field while the user
+    /// types, as an HTML `<input list>` does.
+    pub fn list<D: ListDelegate>(mut self, list: &Entity<ListState<D>>) -> Self {
+        self.list = Some(Rc::new(list.clone()));
+        self
     }
 
     pub fn accessibility_id(mut self, id: impl Into<SharedString>) -> Self {
@@ -334,6 +429,11 @@ impl Input {
         self
     }
 
+    /// Sets a custom context menu builder for the input.
+    ///
+    /// If set, this overrides the built-in right-click context menu; its items
+    /// can still be added with [`default_context_menu`]. It shows only while the
+    /// state's context menu is enabled, which is the default.
     pub fn context_menu(
         mut self,
         f: impl Fn(ContextMenu, &mut Window, &mut App) -> ContextMenu + 'static,
@@ -458,14 +558,30 @@ impl Input {
 
     fn render_editor(
         input_state: TextInputState,
+        gutter_style: GutterStyle,
         search_panel: Option<AnyElement>,
+        disabled: bool,
         _: &Window,
     ) -> impl IntoElement {
+        let context_menu_state = input_state.clone();
         v_flex().size_full().children(search_panel).child(
             div()
                 .relative()
                 .flex_1()
-                .child(input_state.into_any_element()),
+                .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                    // InputBaseState's `track_focus` sets `default_prevented` while
+                    // bubbling `MouseDown` so ancestors do not steal focus; do not
+                    // treat that focus guard as cancelling the context-menu press.
+                    if !disabled && context_menu_state.is_context_menu_enabled(cx) {
+                        WindowState::arm_context_menu(window, cx);
+                    }
+                })
+                .child(match input_state {
+                    TextInputState::Editor(state) => BaseEditor::new(&state)
+                        .with_line_number_renderer(gutter_style)
+                        .into_any_element(),
+                    state => state.into_any_element(),
+                }),
         )
     }
 }
@@ -476,10 +592,24 @@ impl Styled for Input {
     }
 }
 
+/// The text alignment of the start edge in the global layout direction.
+fn start_text_align(cx: &App) -> TextAlign {
+    if LayoutDirection::global(cx).is_rtl() {
+        TextAlign::Right
+    } else {
+        TextAlign::Left
+    }
+}
+
 impl RenderOnce for Input {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         const LINE_HEIGHT: Rems = Rems(1.25);
-        let text_align = self.style.text.text_align.unwrap_or(TextAlign::Left);
+        // Unless the caller aligns the text, it starts on the start edge.
+        let text_align = self
+            .style
+            .text
+            .text_align
+            .unwrap_or_else(|| start_text_align(cx));
         let state = self.state.clone();
         state.install_token_presentation(
             Some(self.token_renderer.unwrap_or_else(|| {
@@ -497,6 +627,13 @@ impl RenderOnce for Input {
         sync_focused_input_registry(&state, window, cx);
 
         state.ensure_highlighter_factory(crate::highlighter::input_highlighter_factory(), cx);
+        let editor_surface = self
+            .style
+            .background
+            .as_ref()
+            .and_then(|fill| fill.color())
+            .and_then(|background| background.as_solid())
+            .filter(|color| color.a == 1.);
         state.set_editor_style(
             gpui_base::input::InputEditorStyle {
                 foreground: cx.theme().foreground,
@@ -506,7 +643,7 @@ impl RenderOnce for Input {
                     .style
                     .editor_line_number
                     .unwrap_or(cx.theme().muted_foreground),
-                background: cx.theme().editor_background(),
+                background: editor_surface.unwrap_or_else(|| cx.theme().editor_background()),
                 border: cx.theme().border,
                 selection: cx.theme().selection,
                 caret: cx.theme().caret,
@@ -527,7 +664,11 @@ impl RenderOnce for Input {
                     .highlight_theme
                     .style
                     .editor_active_line_number,
-                editor_gutter_background: cx.theme().highlight_theme.style.editor_gutter_background,
+                editor_gutter_background: editor_surface.or(cx
+                    .theme()
+                    .highlight_theme
+                    .style
+                    .editor_gutter_background),
                 fold_icon_renderer: Some({
                     let color = cx
                         .theme()
@@ -550,21 +691,28 @@ impl RenderOnce for Input {
             },
             cx,
         );
+        let presentation = state.presentation(cx);
         state.set_editor_paddings(
-            if state.presentation(cx).is_multi_line() {
+            if presentation.is_multi_line() {
+                let gutter_padding = if presentation.is_code_editor() {
+                    px(2.)
+                } else {
+                    self.size.input_px()
+                };
+                let (left, right) = if presentation.gutter_side().is_left() {
+                    (gutter_padding, self.size.input_px())
+                } else {
+                    (self.size.input_px(), gutter_padding)
+                };
                 Edges {
-                    top: if state.presentation(cx).is_code_editor() {
+                    top: if presentation.is_code_editor() {
                         px(0.)
                     } else {
                         self.size.input_py()
                     },
-                    right: self.size.input_px(),
+                    right,
                     bottom: self.size.input_py(),
-                    left: if state.presentation(cx).is_code_editor() {
-                        px(2.)
-                    } else {
-                        self.size.input_px()
-                    },
+                    left,
                 }
             } else {
                 Edges::default()
@@ -575,37 +723,22 @@ impl RenderOnce for Input {
         state.set_readonly(self.readonly, cx);
         state.set_text_align(text_align, cx);
         let custom = self.context_menu_builder.clone();
+        let misspelling = state.context_menu_misspelling();
         state.on_context_menu(
             Rc::new(move |capabilities, position, window, cx| {
-                let menu = if let Some(custom) = custom.as_ref() {
-                    custom(ContextMenu::new(), window, cx)
-                } else {
-                    let enabled = !capabilities.is_disabled();
-                    let editable = enabled && !capabilities.is_readonly();
-                    ContextMenu::new()
-                        .menu_with_disabled(
-                            t!("Input.Cut"),
-                            !(editable && capabilities.is_copyable()),
-                            Box::new(gpui_base::input::Cut),
-                        )
-                        .menu_with_disabled(
-                            t!("Input.Copy"),
-                            !capabilities.is_copyable(),
-                            Box::new(gpui_base::input::Copy),
-                        )
-                        // Offered whenever the text can change, without peeking
-                        // at the clipboard: the synchronous read is always empty
-                        // on the web, and an empty clipboard pastes nothing.
-                        .menu_with_disabled(
-                            t!("Input.Paste"),
-                            !editable,
-                            Box::new(gpui_base::input::Paste),
-                        )
-                        .separator()
-                        .menu(
-                            t!("Input.Select All"),
-                            Box::new(gpui_base::input::SelectAll),
-                        )
+                // Ignore stale right-click state left behind when a previous
+                // press started inside the input and released outside it.
+                if !WindowState::take_input_context_menu_gesture(window, cx) {
+                    return;
+                }
+                let menu = match custom.as_ref() {
+                    Some(custom) => custom(ContextMenu::new(), window, cx),
+                    None => {
+                        let misspelling = misspelling(cx);
+                        let menu =
+                            spelling_context_menu(ContextMenu::new(), misspelling.as_ref());
+                        default_context_menu(menu, capabilities)
+                    }
                 };
                 menu.show(position, window, cx);
             }),
@@ -618,6 +751,7 @@ impl RenderOnce for Input {
             .clone()
             .filter(|_| state.presentation(cx).is_editable());
         let mut overlays = state.render_overlays(window, cx);
+        let search_open = overlays.search.is_some();
         overlays
             .floating
             .extend(Self::render_touch_selection(&state, window, cx));
@@ -625,6 +759,18 @@ impl RenderOnce for Input {
         let presentation = state.presentation(cx);
         let content_type = self.content_type;
         let disabled = self.disabled;
+        // A list belongs to a single-line input, like an HTML `<input list>`.
+        let list_popup = match (&state, self.list.take()) {
+            (TextInputState::Input(input), Some(list)) => Some(super::list_popup::ListPopup::new(
+                input,
+                list,
+                !self.disabled && !self.readonly,
+                self.size,
+                window,
+                cx,
+            )),
+            _ => None,
+        };
         let is_multi_line = presentation.is_multi_line();
         let accessibility_role = accessibility_role(is_multi_line, content_type, self.role);
         let accessibility_state = state.clone();
@@ -687,13 +833,36 @@ impl RenderOnce for Input {
             .focused(focused)
             .disabled(disabled)
             .track_focus(&frame_focus_handle)
+            .when(!presentation.is_disabled(), |this| {
+                let state = state.clone();
+                this.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    // Forward frame-padding clicks to the inner text state when no
+                    // prefix/suffix control already consumed the press, and prevent
+                    // BaseInput::track_focus from reclaiming focus onto the outer frame.
+                    if !window.default_prevented() {
+                        if !state.presentation(cx).focus_handle().is_focused(window) {
+                            state.focus(window, cx);
+                        }
+                        window.prevent_default();
+                    }
+                })
+            })
             .on_mouse_down(MouseButton::Right, {
                 let state = state.clone();
-                move |_, window, cx| {
+                move |event, window, cx| {
                     // The text element has already taken focus. Publish its state
                     // before an outer ContextMenu resolves the selection owner;
                     // render-time registration still names the previous input.
                     sync_focused_input_registry(&state, window, cx);
+                    // InputBaseState's `track_focus` sets `default_prevented` on
+                    // `MouseDown` as it bubbles; arm whenever the press landed
+                    // within the enabled single-line text area.
+                    if !disabled && !is_multi_line && state.is_context_menu_enabled(cx) {
+                        let bounds = state.input_bounds(cx);
+                        if bounds.left() <= event.position.x && event.position.x <= bounds.right() {
+                            WindowState::arm_context_menu(window, cx);
+                        }
+                    }
                 }
             })
             .when(disabled, |this| {
@@ -723,7 +892,7 @@ impl RenderOnce for Input {
                     Self::handle_accessibility_set_value(&accessibility_state, data, window, cx);
                 })
             })
-            .flex()
+            .flex_row_dir(cx)
             .size_full()
             .line_height(LINE_HEIGHT)
             .when(!is_multi_line, |this| {
@@ -745,6 +914,9 @@ impl RenderOnce for Input {
             })
             .items_center()
             .gap(gap_x)
+            // The text element paints in the color it inherits, and a host
+            // other than `Root` may hand down none.
+            .text_color(cx.theme().foreground)
             .refine_style(&self.style)
             .when(
                 focused && self.appearance && self.bordered && self.focus_bordered,
@@ -756,14 +928,21 @@ impl RenderOnce for Input {
                     .child(p)
             }))
             .when(presentation.is_multi_line(), |this| {
-                this.child(Self::render_editor(state.clone(), overlays.search, window))
+                this.child(Self::render_editor(
+                    state.clone(),
+                    self.gutter_style,
+                    overlays.search,
+                    disabled,
+                    window,
+                ))
             })
             .when(!presentation.is_multi_line(), |this| {
                 this.child(state.clone().into_any_element())
             })
             .when(has_suffix, |this| {
-                this.pr(self.size.input_px()).child(
+                this.pe(self.size.input_px(), cx).child(
                     h_flex()
+                        .flex_row_dir(cx)
                         .id("suffix")
                         .gap(gap_x)
                         .items_center()
@@ -788,13 +967,31 @@ impl RenderOnce for Input {
                 )
             })
             .relative()
-            .children(overlays.floating)
+            .when(!overlays.floating.is_empty(), |this| {
+                this.child(div().absolute().inset_0().children(overlays.floating))
+            })
+            .when_some(list_popup, |this, popup| popup.attach(this, cx))
             .when_some(paste_handler, |this, handler| {
                 this.capture_action(move |_: &gpui_base::input::Paste, window, cx| {
                     if let Some(clipboard) = cx.read_from_clipboard() {
                         if handler(&clipboard, window, cx) {
                             cx.stop_propagation();
                         }
+                    }
+                })
+            })
+            // The frame holds both the editor and its search panel, so these
+            // reach the panel from either one.
+            .when(search_open, |this| {
+                let replace_all = state.clone();
+                this.on_action(move |_: &super::ReplaceNext, window, cx| {
+                    if !state.replace_search_next(window, cx) {
+                        cx.propagate();
+                    }
+                })
+                .on_action(move |_: &super::ReplaceAll, window, cx| {
+                    if !replace_all.replace_search_all(window, cx) {
+                        cx.propagate();
                     }
                 })
             })
