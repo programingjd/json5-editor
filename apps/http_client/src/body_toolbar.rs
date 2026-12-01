@@ -58,6 +58,7 @@ pub(super) enum BodyAction {
     Replace,
     Open,
     Revert,
+    Repair,
     Indent,
     Convert,
     Download,
@@ -83,6 +84,7 @@ impl BodyAction {
                 | Self::Replace
                 | Self::Open
                 | Self::Revert
+                | Self::Repair
                 | Self::Indent
                 | Self::Convert
         )
@@ -130,6 +132,10 @@ impl BodyAction {
             Revert => (
                 "Revert body",
                 Some(include_bytes!("../../../assets/icons/revert.svg")),
+            ),
+            Repair => (
+                "Repair JSON",
+                Some(include_bytes!("../../../assets/icons/build.svg")),
             ),
             Indent => (
                 "Indent",

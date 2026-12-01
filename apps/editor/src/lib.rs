@@ -20,6 +20,7 @@ mod error_scrollbar;
 mod filename;
 mod info_dialogs;
 mod json5_format;
+mod json5_repair;
 mod overlay_frame;
 mod palette;
 mod paste_format;
@@ -43,6 +44,7 @@ gpui_kit::actions!(
         PreviousSearchMatch,
         OpenFile,
         SaveFile,
+        RepairDocument,
         IndentDocument,
         ConvertToJson,
         CollapseAllScopes,
@@ -297,6 +299,23 @@ impl Json5EditorApp {
         self.save_overlay.read(cx).is_open() || self.info_dialogs.read(cx).is_open()
     }
 
+    fn repair(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open(cx) || self.convert_action.read(cx).is_busy() {
+            return;
+        }
+        self.editor.update(cx, |editor, cx| {
+            if !editor.is_editable() {
+                return;
+            }
+            let current = editor.text().to_string();
+            let repaired = json5_repair::repair(&current);
+            if repaired != current {
+                editor.replace_all(repaired, window, cx);
+            }
+            editor.focus(window, cx);
+        });
+    }
+
     fn indent(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal_open(cx) || self.convert_action.read(cx).is_busy() {
             return;
@@ -414,6 +433,10 @@ impl Render for Json5EditorApp {
                 if !this.modal_open(cx) {
                     this.save(window, cx);
                 }
+            }))
+            .capture_action(cx.listener(|this, _: &RepairDocument, window, cx| {
+                cx.stop_propagation();
+                this.repair(window, cx);
             }))
             .capture_action(cx.listener(|this, _: &IndentDocument, window, cx| {
                 cx.stop_propagation();
@@ -713,6 +736,24 @@ impl Render for Json5EditorApp {
                                                 )
                                             });
                                         }
+                                    })),
+                            )
+                            .content(
+                                Button::new("repair-json5")
+                                    .cursor_pointer()
+                                    .with_size(Size::Small)
+                                    .custom(button_style.clone())
+                                    .rounded(ButtonRounded::Size(px(4.)))
+                                    .icon(Icon::default().data(include_bytes!(
+                                        "../../../assets/icons/build.svg"
+                                    )))
+                                    .accessibility_label("Repair JSON")
+                                    .tooltip_with(|window, cx| {
+                                        shortcuts::tooltip("Repair JSON", shortcuts::REPAIR, window, cx)
+                                    })
+                                    .disabled(self.convert_action.read(cx).is_busy())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.repair(window, cx);
                                     })),
                             )
                             .content(

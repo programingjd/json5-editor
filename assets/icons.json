@@ -418,6 +418,12 @@
       "source": "https://intellij-icons.jetbrains.design/icons/AllIcons/expui/actions/reformatCode.svg",
       "sha256": "28ae353d10fc1733979d9839a68e4c05d7be44108036e1bcd59c13275f2e17ec",
       "provider": "jetbrains"
+    },
+    {
+      "file": "icons/build.svg",
+      "source": "https://intellij-icons.jetbrains.design/icons/AllIcons/expui/toolwindows/build.svg",
+      "sha256": "a8d2349c5bee1ff7637ae56481cd24ef1db350ac4f8c30687c5b80df05e14101",
+      "provider": "jetbrains"
     }
   ]
 }

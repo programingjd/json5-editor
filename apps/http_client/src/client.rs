@@ -1605,6 +1605,21 @@ impl HttpClient {
             Search | Replace => body.search.update(cx, |search, cx| {
                 search.open(matches!(action, Replace), window, cx);
             }),
+            Repair => {
+                body.error = None;
+                body.editor.update(cx, |editor, cx| {
+                    if !editor.is_editable() {
+                        return;
+                    }
+                    let current = editor.text().to_string();
+                    let repaired = crate::json5_repair::repair(&current);
+                    if repaired != current {
+                        editor.replace_all(repaired, window, cx);
+                    }
+                    editor.focus(window, cx);
+                });
+                cx.notify();
+            }
             Indent => {
                 body.error = None;
                 body.editor.update(cx, |editor, cx| {
@@ -2072,6 +2087,17 @@ impl HttpClient {
                         });
                         true
                     }
+                    "b" if !response
+                        && (modifiers.control || modifiers.platform)
+                        && !modifiers.alt
+                        && !modifiers.shift =>
+                    {
+                        key_owner
+                            .update(cx, |this, cx| {
+                                this.run_body_action(false, Repair, window, cx);
+                            })
+                            .is_ok()
+                    }
                     "i" if !response
                         && (modifiers.control || modifiers.platform)
                         && !modifiers.alt
@@ -2146,6 +2172,7 @@ impl HttpClient {
                                         )
                                 }),
                         )
+                        .content(button(Repair))
                         .content(button(Indent))
                         .content(button(Convert))
                 })
