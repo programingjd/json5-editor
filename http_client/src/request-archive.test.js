@@ -12,8 +12,14 @@ test('rearchiving a restored request adds a new entry and preserves the original
     last_run_at: { epoch_ms: 1760000001000, utc_offset_minutes: 60 },
   };
   const first = { method: 'POST', url: 'https://example.com/a', headers: 'Accept: */*', body: '{"a":1}', ...dates };
-  const second = { method: 'POST', url: 'https://example.com/b', body_format: 'binary',
-    body: { name: 'file.bin', type: 'application/octet-stream', data: 'data:application/octet-stream;base64,AP8=' } };
+  const second = {
+    name: 'Binary upload',
+    tags: [{ name: 'Uploads', color: '#3B82F6' }],
+    method: 'POST',
+    url: 'https://example.com/b',
+    body_format: 'binary',
+    body: { name: 'file.bin', type: 'application/octet-stream', data: 'data:application/octet-stream;base64,AP8=' },
+  };
   const storage = new Map([[key, JSON.stringify([
     { id: 'first', archived_at: '2026-11-27T00:00:00Z', request: first },
     { id: 'second', archived_at: '2026-11-28T00:00:00Z', request: second },
@@ -27,7 +33,7 @@ test('rearchiving a restored request adds a new entry and preserves the original
   });
   try {
     assert.deepEqual(listArchivedRequests(), [
-      { id: 'second', method: 'POST', url: 'https://example.com/b' },
+      { id: 'second', name: 'Binary upload', tags: [{ name: 'Uploads', color: '#3B82F6' }], method: 'POST', url: 'https://example.com/b' },
       { id: 'first', method: 'POST', url: 'https://example.com/a', ...dates },
     ]);
     assert.deepEqual(readArchivedRequest('first'), first);
@@ -51,6 +57,40 @@ test('rearchiving a restored request adds a new entry and preserves the original
     assert.throws(() => readArchivedRequest('first'), /no longer in the archive/);
     assert.deepEqual(readArchivedRequest(copy.id), restored);
     assert.deepEqual(readArchivedRequest('second'), second);
+  } finally {
+    if (getStorage) Object.defineProperty(globalThis, 'localStorage', getStorage);
+    else delete globalThis.localStorage;
+  }
+});
+
+test('overwriting a restored request replaces the existing entry and falls back if missing', () => {
+  const getStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const key = 'json5-http-client.archived-requests';
+  const first = { method: 'POST', url: 'https://example.com/a', body: '{"a":1}' };
+  const second = { method: 'GET', url: 'https://example.com/b', body: '' };
+  const storage = new Map([[key, JSON.stringify([
+    { id: 'first', archived_at: '2026-11-27T00:00:00Z', request: first },
+    { id: 'second', archived_at: '2026-11-28T00:00:00Z', request: second },
+  ])]]);
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: name => storage.get(name),
+      setItem: (name, value) => storage.set(name, value),
+    },
+  });
+  try {
+    const updated = { method: 'POST', url: 'https://example.com/a', body: '{"a":2}' };
+    const returnedId = archiveRequest(updated, 'first');
+    assert.equal(returnedId, 'first');
+    assert.deepEqual(listArchivedRequests().map(entry => entry.id), ['first', 'second']);
+    assert.deepEqual(readArchivedRequest('first'), updated);
+
+    const fallback = { method: 'PUT', url: 'https://example.com/c', body: '{"c":3}' };
+    const fallbackId = archiveRequest(fallback, 'missing-id');
+    assert.notEqual(fallbackId, 'missing-id');
+    assert.deepEqual(listArchivedRequests().map(entry => entry.id), [fallbackId, 'first', 'second']);
+    assert.deepEqual(readArchivedRequest(fallbackId), fallback);
   } finally {
     if (getStorage) Object.defineProperty(globalThis, 'localStorage', getStorage);
     else delete globalThis.localStorage;

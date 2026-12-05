@@ -10,7 +10,7 @@ use smallvec::SmallVec;
 
 use crate::{
     RoleOverride, Selectable, StateStyle, StyledExt as _, TestSupportExt as _,
-    a11y_disabled::A11yDisabledExt as _,
+    UnfocusedCursorExt as _, a11y_disabled::A11yDisabledExt as _,
 };
 
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -329,6 +329,7 @@ impl RenderOnce for Button {
             })
             .children(self.children)
             .refine_style(&style)
+            .track_unfocused_cursor()
             .a11y_disabled(disabled)
     }
 }

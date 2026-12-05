@@ -1,6 +1,6 @@
 use std::{cell::Cell, rc::Rc};
 
-use gpui_kit::base::input::InputEvent;
+use gpui_kit::base::{UnfocusedCursorExt as _, input::InputEvent};
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, Size, input::InputState, menu::DropdownMenu as _,
     popover::Popover, scroll::ScrollableElement as _,
@@ -918,7 +918,8 @@ impl RequestFields {
                         };
                         cx.stop_propagation();
                         this.move_row(index, target, window, cx);
-                    })),
+                    }))
+                    .track_unfocused_cursor(),
             )
             .map(|view| {
                 if headers {

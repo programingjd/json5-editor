@@ -1,8 +1,6 @@
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, Size,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
-    kbd::ShortcutHint,
-    tooltip::Tooltip,
 };
 use gpui_kit::{AnyView, App, Hsla, ParentElement as _, Styled as _, Window, div, rems};
 
@@ -35,15 +33,7 @@ pub(super) fn search_tooltip(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyView {
-    Tooltip::element(move |_, _| {
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(label)
-            .child(ShortcutHint::new(keys.split('+')).text_size(rems(0.53125)))
-    })
-    .build(window, cx)
+    crate::info_dialogs::shortcut_tooltip(label, keys, window, cx)
 }
 
 #[derive(Clone, Copy)]

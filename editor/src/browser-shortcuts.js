@@ -17,6 +17,31 @@ export function installSearchShortcut(openSearch) {
   };
 }
 
+// Editor shortcuts whose defaults belong to the browser (Ctrl+F, Ctrl+R, Ctrl+O,
+// Ctrl+S, Ctrl+-/+, F3, ...) must be canceled synchronously during keydown
+// whenever an editor owns focus, even if DOM focus moved off the hidden input.
+export function installEditorShortcuts(handleShortcut) {
+  const keydown = event => {
+    if (event.isComposing || event.altKey) return;
+    const primary = event.ctrlKey || event.metaKey;
+    const key = event.key.toLowerCase();
+    const matches =
+      (primary && !event.shiftKey
+        && ['f', 'r', 'o', 's', 'b', 'i', 'j', 'd', '-', '+', '='].includes(key))
+      || (primary && event.shiftKey && ['-', '_', '+', '='].includes(key))
+      || (!primary && key === 'f3');
+    if (!matches) return;
+    if (handleShortcut({ key, shift: event.shiftKey, repeat: event.repeat })) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  };
+  window.addEventListener('keydown', keydown, { capture: true });
+  return () => {
+    window.removeEventListener('keydown', keydown, { capture: true });
+  };
+}
+
 export function preserveHistoryMouseButtons() {
   const leaveToBrowser = event => {
     if ((event.button === 3 || event.button === 4) && event.target instanceof HTMLCanvasElement) {

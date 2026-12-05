@@ -107,15 +107,45 @@ export async function startEditor({ initialDocument = null } = {}) {
     documents.convertToJson();
   });
 
-  window.addEventListener('dragover', (event) => {
+  let canvasHovered = false;
+  const resetCanvasHover = () => {
+    canvasHovered = false;
+  };
+  const onPointerEnter = event => {
+    if (event.target?.tagName === 'CANVAS') canvasHovered = true;
+  };
+  const onPointerLeave = event => {
+    if (event.target?.tagName === 'CANVAS') canvasHovered = false;
+  };
+  const onPointerMove = event => {
+    if (canvasHovered || event.pointerType === 'touch') return;
+    const canvas = document.querySelector('canvas');
+    if (!canvas || event.target !== canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) return;
+    canvas.dispatchEvent(new PointerEvent('pointerenter', {
+      pointerId: event.pointerId,
+      pointerType: event.pointerType,
+      clientX: event.clientX,
+      clientY: event.clientY,
+    }));
+  };
+  const onDragOver = (event) => {
     if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
-  });
-  window.addEventListener('drop', (event) => {
+  };
+  const onDrop = (event) => {
+    resetCanvasHover();
     const file = event.dataTransfer?.files?.[0];
     if (!file) return;
     event.preventDefault();
     documents.openFile(file);
-  });
+  };
+  window.addEventListener('blur', resetCanvasHover);
+  window.addEventListener('pointerenter', onPointerEnter, { capture: true });
+  window.addEventListener('pointerleave', onPointerLeave, { capture: true });
+  window.addEventListener('pointermove', onPointerMove, { capture: true });
+  window.addEventListener('dragover', onDragOver);
+  window.addEventListener('drop', onDrop);
 
   const stopPreservingContextMenu = preserveNativeContextMenu(
     () => wasm.consume_custom_context_menu(),
@@ -136,6 +166,12 @@ export async function startEditor({ initialDocument = null } = {}) {
       stopSearchShortcut();
       stopPreservingHistoryMouseButtons();
       stopPreservingContextMenu();
+      window.removeEventListener('blur', resetCanvasHover);
+      window.removeEventListener('pointerenter', onPointerEnter, { capture: true });
+      window.removeEventListener('pointerleave', onPointerLeave, { capture: true });
+      window.removeEventListener('pointermove', onPointerMove, { capture: true });
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('drop', onDrop);
     }
   });
 }

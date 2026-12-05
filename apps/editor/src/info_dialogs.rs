@@ -1,3 +1,4 @@
+use gpui_kit::base::UnfocusedCursorExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, FocusTrapElement as _, Icon, Sizable as _, Size,
     button::{Button, ButtonRounded, ButtonVariants as _},
@@ -345,6 +346,7 @@ impl InfoDialogs {
         div()
             .id("zed-credit-focus")
             .cursor_pointer()
+            .track_unfocused_cursor()
             .track_focus(&self.zed_focus)
             .when(self.zed_focus.is_focused(window), |link| {
                 link.bg(cx.theme().selection.opacity(0.35))
@@ -454,6 +456,7 @@ impl InfoDialogs {
                             div()
                                 .id("jetbrains-link-focus")
                                 .cursor_pointer()
+                                .track_unfocused_cursor()
                                 .track_focus(&self.jetbrains_focus)
                                 .on_key_down(|event, window, cx| {
                                     if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -579,6 +582,7 @@ fn about_link(
     div()
         .id((id.clone(), "keyboard"))
         .cursor_pointer()
+        .track_unfocused_cursor()
         .track_focus(focus)
         .text_xs()
         .when(focus.is_focused(window), |link| {

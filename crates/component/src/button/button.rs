@@ -744,6 +744,7 @@ impl RenderOnce for Button {
                         .border_color(disabled_style.border)
                         .shadow_none()
                         .refine_style(&instance_style)
+                        .cursor_default()
                 })
         })
         .when_some(accessibility_label, |this, label| {

@@ -1,5 +1,5 @@
 use gpui_kit::base::{
-    Scrollbar, ScrollbarPlacement,
+    Scrollbar, ScrollbarPlacement, UnfocusedCursorExt as _,
     input::{DiagnosticEntry, DiagnosticSeverity, EditorScrollbarContext, RopeExt as _},
 };
 use gpui_kit::component::{input::EditorState, tooltip::Tooltip};
@@ -195,6 +195,7 @@ impl Element for ErrorScrollbar {
                             .max_w(px(500.))
                             .build(window, cx)
                     })
+                    .track_unfocused_cursor()
                     .into_any_element();
                 target.prepaint_as_root(
                     point(track.left(), hit_top),

@@ -1,6 +1,14 @@
 # Changelog
 
-### Version 0.1.4
+## Version 0.1.5
+
+### Fixes
+
+Fixed the cursor position reset after Reformat or Convert to JSON
+
+Fixed the cursors when the tab is not focused
+
+## Version 0.1.4
 
 ### Fixes
 

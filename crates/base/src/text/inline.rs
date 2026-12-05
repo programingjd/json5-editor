@@ -1298,6 +1298,7 @@ impl Element for Inline {
             .is_some_and(|view| view.read(cx).shows_text_cursor());
         if (is_selection || is_selectable) && shows_text_cursor {
             window.set_cursor_style(CursorStyle::IBeam, &hitbox);
+            crate::register_unfocused_cursor(CursorStyle::IBeam, &hitbox, window);
         }
 
         // link cursor pointer. Only text under the pointer reads where the pointer
@@ -1312,6 +1313,7 @@ impl Element for Inline {
             .flatten();
         if hovered_link.is_some() {
             window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
+            crate::register_unfocused_cursor(CursorStyle::PointingHand, &hitbox, window);
         }
 
         // The hovered link's color is laid out, so a change shows next frame.

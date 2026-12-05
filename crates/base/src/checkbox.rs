@@ -9,7 +9,7 @@ use gpui::{
 use smallvec::SmallVec;
 
 use crate::{
-    RoleOverride, StateStyle, StyledExt as _, TestSupportExt as _,
+    RoleOverride, StateStyle, StyledExt as _, TestSupportExt as _, UnfocusedCursorExt as _,
     a11y_disabled::A11yDisabledExt as _,
 };
 
@@ -403,6 +403,7 @@ impl RenderOnce for Checkbox {
             )
             .children(self.children)
             .refine_style(&style)
+            .track_unfocused_cursor()
             .a11y_disabled(disabled)
     }
 }

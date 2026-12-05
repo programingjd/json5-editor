@@ -22,7 +22,7 @@ use crate::{Sizable, StyleSized};
 use gpui_base::InputBase as BaseInput;
 use gpui_base::input::Editor as BaseEditor;
 use gpui_base::input::InputContextMenuCapabilities;
-use gpui_base::{LayoutDirection, LogicalStyledExt as _};
+use gpui_base::{LayoutDirection, LogicalStyledExt as _, UnfocusedCursorExt as _};
 use rust_i18n::t;
 
 use super::state::{TextInputState, sync_focused_input_registry};
@@ -963,7 +963,8 @@ impl RenderOnce for Input {
                                 }
                             }))
                         })
-                        .children(suffix),
+                        .children(suffix)
+                        .track_unfocused_cursor(),
                 )
             })
             .relative()

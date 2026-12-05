@@ -1,6 +1,6 @@
 import { afterEach, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { preserveNativeContextMenu } from './browser-shortcuts.js';
+import { installEditorShortcuts, preserveNativeContextMenu } from './browser-shortcuts.js';
 
 class FakeCanvas {}
 
@@ -31,19 +31,27 @@ function setupDom() {
     globalThis.window = previousWindow;
     globalThis.HTMLCanvasElement = previousCanvas;
   };
+  const dispatchEvent = (type, event = {}) => {
+    let stopped = false;
+    let prevented = false;
+    let immediateStopped = false;
+    const dispatched = {
+      ...event,
+      stopPropagation() { stopped = true; },
+      preventDefault() { prevented = true; },
+      stopImmediatePropagation() { immediateStopped = true; },
+    };
+    for (const entry of [...listeners]) {
+      if (entry.type === type && entry.capture) entry.listener(dispatched);
+    }
+    return { stopped, prevented, immediateStopped };
+  };
   return {
     listeners,
     dispatch(type, event = {}) {
-      let stopped = false;
-      const dispatched = {
-        ...event,
-        stopPropagation() { stopped = true; },
-      };
-      for (const entry of [...listeners]) {
-        if (entry.type === type && entry.capture) entry.listener(dispatched);
-      }
-      return stopped;
+      return dispatchEvent(type, event).stopped;
     },
+    dispatchEvent,
   };
 }
 
@@ -107,6 +115,49 @@ test('ignores contextmenu events outside the canvas and unregisters on cleanup',
   const stop = preserveNativeContextMenu(consume);
   assert.equal(dispatch('contextmenu', { target: {}, button: 2, pointerType: 'mouse' }), false);
   assert.equal(consume.mock.callCount(), 0);
+  stop();
+  assert.equal(listeners.length, 0);
+});
+
+test('installEditorShortcuts intercepts handled editor shortcuts and leaves unhandled or browser shortcuts intact', () => {
+  const { dispatchEvent, listeners } = setupDom();
+  const seen = [];
+  const stop = installEditorShortcuts(shortcut => {
+    seen.push(shortcut);
+    return shortcut.key !== 'd';
+  });
+
+  for (const [key, modifiers] of [
+    ['f', { ctrlKey: true }],
+    ['r', { ctrlKey: true }],
+    ['o', { ctrlKey: true }],
+    ['s', { ctrlKey: true }],
+    ['-', { ctrlKey: true, shiftKey: true }],
+    ['F3', {}],
+    ['F3', { shiftKey: true }],
+  ]) {
+    const result = dispatchEvent('keydown', { key, ...modifiers, repeat: false });
+    assert.equal(result.prevented, true);
+    assert.equal(result.immediateStopped, true);
+  }
+
+  const unhandled = dispatchEvent('keydown', { key: 'd', ctrlKey: true, repeat: false });
+  assert.equal(unhandled.prevented, false);
+  assert.equal(unhandled.immediateStopped, false);
+
+  const countBeforeIgnored = seen.length;
+  for (const event of [
+    { key: 'R', ctrlKey: true, shiftKey: true },
+    { key: 'I', ctrlKey: true, shiftKey: true },
+    { key: 'f', ctrlKey: true, altKey: true },
+    { key: 'f', ctrlKey: true, isComposing: true },
+  ]) {
+    const result = dispatchEvent('keydown', event);
+    assert.equal(result.prevented, false);
+    assert.equal(result.immediateStopped, false);
+  }
+  assert.equal(seen.length, countBeforeIgnored);
+
   stop();
   assert.equal(listeners.length, 0);
 });

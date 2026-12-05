@@ -16,6 +16,7 @@ use std::{cell::RefCell, rc::Rc};
 use wasm_bindgen::prelude::*;
 
 mod convert_action;
+mod cursor_preservation;
 mod error_scrollbar;
 mod filename;
 mod info_dialogs;
@@ -324,11 +325,7 @@ impl Json5EditorApp {
             if !editor.is_editable() {
                 return;
             }
-            let current = editor.text().to_string();
-            let formatted = json5_format::auto_indent(&current, 2);
-            if formatted != current {
-                editor.replace_all(formatted, window, cx);
-            }
+            cursor_preservation::indent_document(editor, 2, window, cx);
             editor.focus(window, cx);
         });
     }

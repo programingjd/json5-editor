@@ -298,6 +298,7 @@ impl Render for Root {
             .on_action(cx.listener(Self::on_action_copy))
             .relative()
             .size_full()
+            .child(crate::unfocused_cursor::UnfocusedCursorLayer)
             .child(TextSelectionLayer)
             .child(self.view.clone())
             .children(self.plugins.iter().map(|plugin| {
@@ -314,7 +315,8 @@ impl Render for Root {
                         }
                     })
                     .child(plugin.view.clone())
-            }));
+            }))
+            .child(gpui::deferred(crate::unfocused_cursor::UnfocusedCursorCommitLayer).with_priority(usize::MAX));
         for plugin in &self.plugins {
             (plugin.style)(&mut content, window, cx);
         }

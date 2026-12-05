@@ -1726,6 +1726,11 @@ impl Element for Scrollbar {
                     let painted_thumb_bg = state.thumb_bg.clone().opacity(visibility_opacity);
 
                     window.set_cursor_style(CursorStyle::default(), &state.bar_hitbox);
+                    crate::register_unfocused_cursor(
+                        CursorStyle::default(),
+                        &state.bar_hitbox,
+                        window,
+                    );
 
                     let paint = |cx: &mut Window| {
                         cx.paint_quad(fill(painted_bounds, painted_track_bg));

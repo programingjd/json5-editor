@@ -1,27 +1,29 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use gpui_kit::base::{FocusTrapElement as _, StyledExt as _};
+use gpui_kit::base::{FocusTrapElement as _, StyledExt as _, UnfocusedCursorExt as _};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     input::{Textarea, TextareaState},
     scroll::ScrollableElement as _,
+    tooltip::Tooltip,
 };
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable, Hsla,
+    App, AppContext as _, Context, Div, ElementId, Entity, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TextStyleRefinement, WeakEntity,
-    Window, accesskit::Role, div, prelude::FluentBuilder as _, rems,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TextStyleRefinement,
+    WeakEntity, Window, accesskit::Role, div, prelude::FluentBuilder as _, relative, rems,
 };
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
 
 use crate::{
-    buttons::{action_button, disclosure_icon, modal_overlay},
+    buttons::{action_button, archive_icon, disclosure_icon, modal_overlay},
     client::Workspace,
     palette,
     request_search::RequestSearch,
+    request_tags::{RequestTag, TagCatalog, clickable_tag_chip_badge},
 };
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -96,7 +98,7 @@ impl RequestDates {
         self.last_run_at = Some(RequestTimestamp::now());
     }
 
-    fn label(self) -> String {
+    pub(super) fn label(self) -> String {
         format!(
             "Created {} · Last run {}",
             self.created_at
@@ -137,6 +139,10 @@ pub(super) struct SavedRequestEntry {
     url: SharedString,
     #[serde(default)]
     name: Option<SharedString>,
+    #[serde(default)]
+    archive_id: Option<SharedString>,
+    #[serde(default)]
+    tags: Vec<RequestTag>,
     #[serde(flatten)]
     dates: RequestDates,
     #[serde(skip)]
@@ -148,6 +154,9 @@ impl SavedRequestEntry {
         id: u32,
         method: &str,
         url: String,
+        name: Option<SharedString>,
+        archive_id: Option<SharedString>,
+        tags: Vec<RequestTag>,
         color: Hsla,
         dates: RequestDates,
     ) -> Self {
@@ -155,7 +164,9 @@ impl SavedRequestEntry {
             id: id.to_string().into(),
             method: method.to_owned().into(),
             url: url.into(),
-            name: None,
+            name,
+            archive_id,
+            tags,
             dates,
             open_tab: Some((id, color)),
         }
@@ -165,8 +176,42 @@ impl SavedRequestEntry {
         self.open_tab = tab(&self.id);
     }
 
+    pub(super) fn retain_archive_id(&mut self, keep: impl FnOnce(&str) -> bool) {
+        if self.archive_id.as_deref().is_some_and(|id| !keep(id)) {
+            self.archive_id = None;
+        }
+    }
+
     pub(super) fn source(&self) -> (RequestList, &str) {
         RequestList::Search.source(&self.id)
+    }
+
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(super) fn method(&self) -> &str {
+        &self.method
+    }
+
+    pub(super) fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub(super) fn name(&self) -> Option<&SharedString> {
+        self.name.as_ref()
+    }
+
+    pub(super) fn dates(&self) -> RequestDates {
+        self.dates
+    }
+
+    pub(super) fn archive_id(&self) -> Option<&str> {
+        self.archive_id.as_deref()
+    }
+
+    pub(super) fn tags(&self) -> &[RequestTag] {
+        &self.tags
     }
 }
 
@@ -276,14 +321,14 @@ impl PreviewText {
     }
 }
 
-struct ExpandedRequest {
+pub(super) struct ExpandedRequest {
     headers: Option<PreviewText>,
     body: Option<PreviewText>,
     attachment: Option<(SharedString, SharedString)>,
 }
 
 impl ExpandedRequest {
-    fn new(preview: SavedRequestPreview, window: &mut Window, cx: &mut App) -> Self {
+    pub(super) fn new(preview: SavedRequestPreview, window: &mut Window, cx: &mut App) -> Self {
         let (body, attachment) = match preview.body {
             SavedRequestBody::Text { text } => (PreviewText::new(text, 8, window, cx), None),
             SavedRequestBody::Attachment { name, media_type } => (None, Some((name, media_type))),
@@ -296,7 +341,7 @@ impl ExpandedRequest {
         }
     }
 
-    fn render(&self, cx: &App) -> impl IntoElement + use<> {
+    pub(super) fn render(&self, cx: &App) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         div()
             .pl_7()
@@ -338,6 +383,7 @@ impl ExpandedRequest {
 
 pub(super) struct SavedRequestsPane {
     workspace: WeakEntity<Workspace>,
+    tag_catalog: Entity<TagCatalog>,
     list: RequestList,
     search: Option<RequestSearch>,
     searched: bool,
@@ -350,11 +396,13 @@ pub(super) struct SavedRequestsPane {
     restoring: bool,
     confirm_delete: Option<SharedString>,
     error: Option<SharedString>,
+    _tag_catalog_subscription: Subscription,
 }
 
 impl SavedRequestsPane {
     pub(super) fn new(
         workspace: WeakEntity<Workspace>,
+        tag_catalog: Entity<TagCatalog>,
         list: RequestList,
         entries: Result<Vec<SavedRequestEntry>, String>,
         restoring: bool,
@@ -365,10 +413,14 @@ impl SavedRequestsPane {
             Ok(entries) => (entries, None),
             Err(error) => (Vec::new(), Some(error.into())),
         };
+        let search =
+            (list == RequestList::Search).then(|| RequestSearch::new(tag_catalog.clone(), window, cx));
+        let tag_catalog_subscription = cx.observe(&tag_catalog, |_, _, cx| cx.notify());
         Self {
             workspace,
+            tag_catalog,
             list,
-            search: (list == RequestList::Search).then(|| RequestSearch::new(window, cx)),
+            search,
             searched: false,
             results_expanded: true,
             pending_search: None,
@@ -379,6 +431,7 @@ impl SavedRequestsPane {
             restoring,
             confirm_delete: None,
             error,
+            _tag_catalog_subscription: tag_catalog_subscription,
         }
     }
 
@@ -469,6 +522,17 @@ impl SavedRequestsPane {
         });
     }
 
+    pub(super) fn open_tag_view(
+        &self,
+        tag_name: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.workspace.update(cx, |workspace, cx| {
+            workspace.open_tags_view(Some(tag_name), window, cx)
+        });
+    }
+
     fn result_summary(&self, cx: &mut Context<Self>) -> Div {
         let count = self.entries.len();
         let label = if count == 1 {
@@ -516,8 +580,8 @@ impl SavedRequestsPane {
 
     fn delete(&mut self, id: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
         let (list, source_id) = self.list.source(id);
-        self.error = match self.workspace.update(cx, |workspace, _| {
-            workspace.delete_saved_request(list, source_id)
+        self.error = match self.workspace.update(cx, |workspace, cx| {
+            workspace.delete_saved_request(list, source_id, cx)
         }) {
             Ok(Ok(())) => {
                 self.entries.retain(|entry| entry.id != *id);
@@ -551,6 +615,7 @@ impl SavedRequestsPane {
 
     fn row(&self, entry: &SavedRequestEntry, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let id = entry.id.clone();
+        let row_id = id.clone();
         let restore_id = id.clone();
         let delete_id = id.clone();
         let preview_id = id.clone();
@@ -632,6 +697,28 @@ impl SavedRequestsPane {
                                 this.toggle_preview(&preview_id, window, cx)
                             })),
                     )
+                    .when(self.list != RequestList::Archive, |row| {
+                        let foreground = palette::get(cx).foreground;
+                        row.child(div().flex_none().size_6().when(
+                            entry.archive_id().is_some(),
+                            |slot| {
+                                slot.flex().items_center().justify_center().child(
+                                    div()
+                                        .id("saved-item-archive-indicator")
+                                        .size_6()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("In archive").build(window, cx)
+                                        })
+                                        .child(archive_icon(rems(0.875), foreground))
+                                        .track_unfocused_cursor(),
+                                )
+                            },
+                        ))
+                    })
                     .child(div().flex_none().size_6().when_some(
                         entry.open_tab,
                         |status, (tab, color)| {
@@ -696,16 +783,91 @@ impl SavedRequestsPane {
                         )
                     }),
             )
-            .child(
+            .child({
+                let resolved_tags: Vec<(SharedString, SharedString)> = {
+                    let catalog = self.tag_catalog.read(cx);
+                    entry
+                        .tags
+                        .iter()
+                        .map(|tag| {
+                            let color = catalog
+                                .color_for(&tag.name)
+                                .unwrap_or_else(|| tag.color.clone());
+                            (tag.name.clone(), color)
+                        })
+                        .collect()
+                };
+                let title = match self.list {
+                    RequestList::Search | RequestList::Archive => {
+                        entry.name.clone().or_else(|| Some("Request".into()))
+                    }
+                    RequestList::History => entry.name.clone(),
+                };
                 div()
                     .pl_6()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .when_some(entry.name.clone(), |label, name| {
-                        label.child(format!("{name} · "))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .when(title.is_some() || !resolved_tags.is_empty(), |meta| {
+                        meta.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(palette::get(cx).foreground)
+                                        .when_some(title.clone(), |line, title| line.child(title)),
+                                )
+                                .when(!resolved_tags.is_empty(), |line| {
+                                    line.child(
+                                        div()
+                                            .flex_none()
+                                            .max_w(relative(0.6))
+                                            .flex()
+                                            .flex_wrap()
+                                            .justify_end()
+                                            .items_center()
+                                            .gap_1()
+                                            .children(resolved_tags.into_iter().enumerate().map(
+                                                |(idx, (name, color))| {
+                                                    let tag_name = name.clone();
+                                                    clickable_tag_chip_badge(
+                                                        ElementId::Name(SharedString::from(
+                                                            format!("saved-tag-{row_id}-{idx}"),
+                                                        )),
+                                                        name,
+                                                        &color,
+                                                        cx.listener(move |this, _, window, cx| {
+                                                            this.open_tag_view(
+                                                                tag_name.clone(),
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        }),
+                                                        cx,
+                                                    )
+                                                },
+                                            )),
+                                    )
+                                }),
+                        )
                     })
-                    .child(entry.dates.label()),
-            )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(entry.dates.label()),
+                    )
+            })
             .when_some(preview, |row, preview| match preview {
                 Ok(view) => row.child(view.render(cx)),
                 Err(error) => row.child(
@@ -874,5 +1036,152 @@ impl Render for SavedRequestsPane {
             })
             .focus_trap("saved-requests-focus-trap", &self.focus);
         modal_overlay("saved-requests-backdrop", pane, window, cx)
+    }
+}
+
+pub(super) struct ArchiveConfirmDialog {
+    tab_id: u32,
+    archive_id: SharedString,
+    request_name: SharedString,
+    workspace: WeakEntity<Workspace>,
+    focus: FocusHandle,
+}
+
+impl ArchiveConfirmDialog {
+    pub(super) fn new(
+        tab_id: u32,
+        archive_id: SharedString,
+        request_name: SharedString,
+        workspace: WeakEntity<Workspace>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            tab_id,
+            archive_id,
+            request_name,
+            workspace,
+            focus: cx.focus_handle(),
+        }
+    }
+
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self
+            .workspace
+            .update(cx, |workspace, cx| workspace.close_archive_confirm(window, cx));
+    }
+
+    fn confirm(&mut self, overwrite: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let replace_id = overwrite.then(|| self.archive_id.clone());
+        let tab_id = self.tab_id;
+        let _ = self.workspace.update(cx, |workspace, cx| {
+            workspace.confirm_archive_tab(tab_id, replace_id, window, cx)
+        });
+    }
+}
+
+impl Focusable for ArchiveConfirmDialog {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for ArchiveConfirmDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let palette = palette::get(cx);
+        let ghost_button = ButtonCustomVariant::new(cx)
+            .hover(palette.hover)
+            .active(palette.active);
+        let dialog = div()
+            .id("archive-confirm-dialog")
+            .role(Role::Dialog)
+            .aria_label("Archive restored request")
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.cancel(window, cx);
+                }
+            }))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w(rems(28.))
+            .max_w(viewport.width * 0.9)
+            .p_4()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(palette.background)
+            .text_color(palette.foreground)
+            .text_sm()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().font_semibold().child("Archive restored request?"))
+                    .child(
+                        Button::new("close-archive-confirm")
+                            .custom(ghost_button.clone())
+                            .cursor_pointer()
+                            .with_size(Size::Small)
+                            .accessibility_label("Cancel archiving")
+                            .icon(
+                                Icon::default()
+                                    .data(include_bytes!("../../../assets/icons/close.svg")),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "“{}” was restored from the archive. Overwrite the previous archive entry or add a new entry?",
+                        self.request_name
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("archive-confirm-cancel")
+                            .custom(ghost_button.clone())
+                            .cursor_pointer()
+                            .with_size(Size::Small)
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx))),
+                    )
+                    .child(
+                        Button::new("archive-confirm-add-new")
+                            .custom(ghost_button)
+                            .cursor_pointer()
+                            .with_size(Size::Small)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .label("Add new entry")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.confirm(false, window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("archive-confirm-overwrite")
+                            .primary()
+                            .cursor_pointer()
+                            .with_size(Size::Small)
+                            .label("Overwrite previous")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.confirm(true, window, cx)),
+                            ),
+                    ),
+            )
+            .focus_trap("archive-confirm-focus-trap", &self.focus);
+        modal_overlay("archive-confirm-backdrop", dialog, window, cx)
     }
 }

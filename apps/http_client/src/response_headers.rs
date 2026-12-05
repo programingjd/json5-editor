@@ -2,7 +2,7 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::base::{
     ElementExt as _, FocusTrapElement as _, SelectableText, TextSelection, TextSelectionHandle,
-    TextSelectionScopeId, input::Copy,
+    TextSelectionScopeId, UnfocusedCursorExt as _, input::Copy,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IndexPath, Selectable, Sizable as _, Size,
@@ -280,6 +280,7 @@ impl RenderOnce for HeaderRow {
                     .text_size(rems(VALUE_FONT_SIZE_REMS))
                     .child(value),
             )
+            .track_unfocused_cursor()
     }
 }
 
@@ -446,7 +447,8 @@ impl ResponseHeaders {
                     .child(
                         SelectableText::new("full-header-value-text", value.clone())
                             .selection_color(cx.theme().selection),
-                    ),
+                    )
+                    .track_unfocused_cursor(),
             )
             .focus_trap("header-value-focus-trap", &self.modal_focus);
         Some(modal_overlay("header-value-backdrop", dialog, window, cx))

@@ -102,9 +102,7 @@ impl ConvertAction {
             Some("Document changed during conversion. Try again.".into())
         } else {
             self.editor.update(cx, |editor, cx| {
-                if !(editor.text().len() == 0 && content.is_empty()) {
-                    editor.replace_all(content, window, cx);
-                }
+                crate::cursor_preservation::apply_converted_json(editor, content, window, cx);
                 editor.focus(window, cx);
             });
             None

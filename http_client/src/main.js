@@ -1,6 +1,9 @@
 import { loadFonts } from '../../editor/src/font-loader.js';
 import { readColorScheme, observeColorScheme } from '../../editor/src/color-scheme.js';
-import { preserveHistoryMouseButtons, preserveNativeContextMenu } from '../../editor/src/browser-shortcuts.js';
+import sbomUrl from '../../assets/sbom.json?url';
+import {
+  installEditorShortcuts, preserveHistoryMouseButtons, preserveNativeContextMenu,
+} from '../../editor/src/browser-shortcuts.js';
 import { DocumentClient } from '../../editor/src/document-client.js';
 import '../../editor/src/editor-shell.css';
 import { createPreviewTransport, extractBinaryFile, prepareRequestBody } from './transport.js';
@@ -15,7 +18,7 @@ import init, {
   advance_body_preparation, apply_syntax, begin_response, binary_drop_tab, binary_paste_tab,
   body_preparation_progress, cancel_body_preparation, consume_custom_context_menu, finish_archive,
   finish_saved_request_restore, open_archived_request, open_history_request,
-  finish_body_action, finish_request_error, finish_request_search, install_body, install_non_json_response, mark_request_run, prepare_body, restore_open_tabs, run,
+  finish_body_action, finish_request_error, finish_request_search, handle_editor_shortcut, install_body, install_non_json_response, mark_request_run, prepare_body, restore_open_tabs, run,
   save_open_tabs, selected_response_text, set_binary_drag_over, set_binary_file, set_color_scheme,
   set_request_loading,
 } from './wasm/gpui_http_client_web.js';
@@ -216,7 +219,7 @@ function createTabDocuments(tab, transport, rememberTabs, onRun) {
       .then(response => { if (response && !disposed) openResponse(response); })
       .catch(reportResponseError);
   };
-  const archive = async (payload, text) => {
+  const archive = async (payload, text, replaceId) => {
     const request = JSON.parse(payload);
     let body = text;
     if (request.body_format === 'json') {
@@ -224,7 +227,7 @@ function createTabDocuments(tab, transport, rememberTabs, onRun) {
     } else if (request.body_format === 'binary' && binaryFile) {
       body = savedAttachment ?? await serializeBinaryFile(binaryFile);
     }
-    return archiveRequest({ ...request, body });
+    return archiveRequest({ ...request, body }, replaceId);
   };
   const dispose = () => {
     disposed = true;
@@ -280,8 +283,8 @@ async function start(transport, initial, rememberTabs) {
     });
     scheduleWorkspaceSave();
   };
-  const archiveTab = (tab, payload, text) => {
-    void Promise.resolve().then(() => documentsFor(tab).archive(payload, text)).then(
+  const archiveTab = (tab, payload, text, replaceId) => {
+    void Promise.resolve().then(() => documentsFor(tab).archive(payload, text, replaceId)).then(
       id => finish_archive(tab, '', id),
       error => finish_archive(tab, error?.message ?? String(error), ''),
     );
@@ -321,8 +324,11 @@ async function start(transport, initial, rememberTabs) {
       }
       return;
     }
-    return JSON.stringify(closed.map(({ id, request }) => ({
+    return JSON.stringify(closed.map(({ id, name, archive_id, request }) => ({
       id: String(id), method: request.method, url: request.url,
+      ...(name != null && { name }),
+      ...(archive_id != null && { archive_id }),
+      ...(Array.isArray(request.tags) && request.tags.length > 0 && { tags: request.tags }),
       created_at: request.created_at, last_run_at: request.last_run_at,
     })));
   };
@@ -337,7 +343,25 @@ async function start(transport, initial, rememberTabs) {
       ? fillTabSnapshot(JSON.parse(snapshot))
       : findHistoryRequest(id))));
   const deleteSavedRequest = (list, id) => {
-    if (list === 'archive') return removeArchivedRequest(id);
+    if (list === 'archive') {
+      removeArchivedRequest(id);
+      for (const tab of closedHistory) {
+        if (tab.archive_id === id) delete tab.archive_id;
+      }
+      const raw = localStorage.getItem(openTabsKey);
+      if (raw) {
+        const session = JSON.parse(raw);
+        let changed = false;
+        for (const tab of session.tabs ?? []) {
+          if (isClosedTab(tab) && tab.archive_id === id) {
+            delete tab.archive_id;
+            changed = true;
+          }
+        }
+        if (changed) localStorage.setItem(openTabsKey, JSON.stringify(session));
+      }
+      return;
+    }
     const entry = findHistoryRequest(id);
     const raw = localStorage.getItem(openTabsKey);
     if (raw) {
@@ -500,9 +524,12 @@ async function start(transport, initial, rememberTabs) {
     }
   });
   const requestDefaultsKey = 'json5-http-client.request-defaults';
+  const requestTagsKey = 'json5-http-client.request-tags';
   let requestDefaults = '';
+  let requestTags = '';
   try {
     requestDefaults = localStorage.getItem(requestDefaultsKey) ?? '';
+    requestTags = localStorage.getItem(requestTagsKey) ?? '';
   } catch {
     // Storage can be unavailable. Start with the built-in defaults.
   }
@@ -513,14 +540,27 @@ async function start(transport, initial, rememberTabs) {
     retention = next;
     if (policyChanged) scheduleWorkspaceSave();
   };
+  const persistRequestTags = value => {
+    try {
+      localStorage.setItem(requestTagsKey, value);
+    } catch (error) {
+      console.warn('Could not save request tags:', error);
+    }
+  };
   const stopContextMenu = preserveNativeContextMenu(() => consume_custom_context_menu());
   try {
     run(readColorScheme().dark, inter, mono, interItalic, send, queueEdit, loadRequest, pickBinary, clearBinary, downloadResponse, bodyAction, closeTab, archiveTab, duplicateTab, ready,
-      initialMetadata, requestDefaults, persistRequestDefaults, listSavedRequests, restoreSavedRequest, deleteSavedRequest, previewSavedRequest);
+      initialMetadata, requestDefaults, persistRequestDefaults, listSavedRequests, restoreSavedRequest, deleteSavedRequest, previewSavedRequest,
+      requestTags, persistRequestTags,
+      new URL(sbomUrl, window.location.href).href,
+      new URL('./NOTICE', window.location.href).href);
   } catch (error) {
     stopContextMenu();
     throw error;
   }
+  const stopEditorShortcuts = installEditorShortcuts(({ key, shift, repeat }) =>
+    handle_editor_shortcut(key, shift, repeat),
+  );
   // Browser menu commands can send a copy event without a keydown.
   const copyResponseSelection = event => {
     if (!event.clipboardData) return;
@@ -633,6 +673,7 @@ async function start(transport, initial, rememberTabs) {
     stopTheme();
     stopHistory();
     stopContextMenu();
+    stopEditorShortcuts();
     document.removeEventListener('copy', copyResponseSelection);
     window.removeEventListener('blur', resetCanvasHover);
     window.removeEventListener('pointerenter', onPointerEnter, { capture: true });

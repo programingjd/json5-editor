@@ -53,6 +53,7 @@ mod toolbar;
 mod tooltip;
 mod touch_selection;
 mod undo_history;
+mod unfocused_cursor;
 mod virtual_list;
 
 pub use auto_scroll::AutoScroll;
@@ -136,6 +137,9 @@ pub use tooltip::{
 };
 pub use touch_selection::{SelectionEdge, TouchHandle, TouchSelectionSnapshot};
 pub use undo_history::UndoHistory;
+pub use unfocused_cursor::{
+    UnfocusedCursorElement, UnfocusedCursorExt, register_unfocused_cursor,
+};
 #[doc(hidden)]
 pub use virtual_list::virtual_list;
 pub use virtual_list::{VirtualList, VirtualListScrollHandle, h_virtual_list, v_virtual_list};
@@ -150,5 +154,6 @@ pub fn init(cx: &mut App) {
     number_input::init(cx);
     input::init(cx);
     text::init(cx);
+    unfocused_cursor::init(cx);
     root::init(cx);
 }

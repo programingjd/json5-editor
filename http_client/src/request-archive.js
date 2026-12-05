@@ -6,10 +6,20 @@ export function readArchive() {
   return entries;
 }
 
-export function archiveRequest(request) {
+export function archiveRequest(request, replaceId) {
   const entries = readArchive();
+  const archived_at = new Date().toISOString();
+  if (typeof replaceId === 'string' && replaceId.length > 0) {
+    const index = entries.findIndex(entry => entry.id === replaceId);
+    if (index !== -1) {
+      entries.splice(index, 1);
+      entries.push({ id: replaceId, archived_at, request });
+      localStorage.setItem(archiveKey, JSON.stringify(entries));
+      return replaceId;
+    }
+  }
   const id = crypto.randomUUID();
-  entries.push({ id, archived_at: new Date().toISOString(), request });
+  entries.push({ id, archived_at, request });
   localStorage.setItem(archiveKey, JSON.stringify(entries));
   return id;
 }
@@ -17,6 +27,8 @@ export function archiveRequest(request) {
 export function listArchivedRequests() {
   return readArchive().reverse().map(({ id, request }) => ({
     id, method: request.method, url: request.url,
+    ...(request.name != null && { name: request.name }),
+    ...(Array.isArray(request.tags) && request.tags.length > 0 && { tags: request.tags }),
     ...(request.created_at != null && { created_at: request.created_at }),
     ...(request.last_run_at != null && { last_run_at: request.last_run_at }),
   }));

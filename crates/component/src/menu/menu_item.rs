@@ -4,7 +4,9 @@ use gpui::{
     MouseButton, ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
     StyleRefinement, Styled, Window, prelude::FluentBuilder as _,
 };
-use gpui_base::{A11yDisabledExt as _, LogicalStyledExt as _, TestSupportExt as _};
+use gpui_base::{
+    A11yDisabledExt as _, LogicalStyledExt as _, TestSupportExt as _, UnfocusedCursorExt as _,
+};
 use smallvec::SmallVec;
 
 #[derive(IntoElement)]
@@ -158,7 +160,8 @@ impl RenderOnce for MenuItemElement {
                 // Not `group_hover` on the item's own group: GPUI styles an
                 // element before registering its group, and that fallback keeps
                 // the pointer's item lit after a key moves the highlight away.
-                this.when(self.danger, |this| this.text_color(cx.theme().danger))
+                this.cursor_pointer()
+                    .when(self.danger, |this| this.text_color(cx.theme().danger))
                     .hover(|this| this.bg(highlight_bg).text_color(highlight_fg))
                     .when(self.selected, |this| {
                         this.bg(highlight_bg).text_color(highlight_fg)
@@ -174,6 +177,7 @@ impl RenderOnce for MenuItemElement {
                 this.text_color(cx.theme().muted_foreground)
             })
             .children(self.children)
+            .track_unfocused_cursor()
             .a11y_disabled(self.disabled)
     }
 }

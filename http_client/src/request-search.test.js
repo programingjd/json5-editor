@@ -90,3 +90,61 @@ test('selects empty bodies across sources and keeps distinct result IDs', () => 
     ['history:4', 'archive:4']);
   assert.throws(() => searchRequests(search({ name: match('[', 'regex') }), [], [], []), /name/);
 });
+
+test('filters by selected tags case-insensitively and returns request tags on summaries', () => {
+  const authTag = { name: 'Auth', color: '#3B82F6' };
+  const prodTag = { name: 'Production', color: '#EF4444' };
+  const activeTab = createTab(1, 'Login', 'https://example.com/login', '{}');
+  activeTab.request.tags = [authTag, prodTag];
+  const closedTab = createTab(2, 'Health', 'https://example.com/health', '{}');
+  closedTab.request.tags = [prodTag];
+  const archived = {
+    id: 'saved-1',
+    request: {
+      name: 'Archived login',
+      method: 'POST',
+      url: 'https://example.com/oauth',
+      headers: '',
+      body_format: 'no_body',
+      tags: [{ name: 'auth', color: '#3B82F6' }, prodTag],
+    },
+  };
+
+  const results = searchRequests(
+    search({ tags: ['AUTH', 'production'] }),
+    [activeTab],
+    [closedTab],
+    [archived],
+  );
+  assert.deepEqual(results.map(entry => ({ id: entry.id, name: entry.name, tags: entry.tags })), [
+    { id: 'history:1', name: 'Login', tags: [authTag, prodTag] },
+    { id: 'archive:saved-1', name: 'Archived login', tags: [{ name: 'auth', color: '#3B82F6' }, prodTag] },
+  ]);
+});
+
+test('includes archive_id on archived search results and restored history tabs', () => {
+  const activeRestored = { ...createTab(1, 'Restored open', 'https://example.com/1', '{}'), archive_id: 'arch-1' };
+  const activePlain = createTab(2, 'Plain open', 'https://example.com/2', '{}');
+  const closedRestored = { ...createTab(3, 'Restored closed', 'https://example.com/3', '{}'), archive_id: 'arch-3' };
+  const archived = {
+    id: 'arch-1',
+    request: {
+      name: 'Archived one',
+      method: 'GET',
+      url: 'https://example.com/1',
+      headers: '',
+      body_format: 'no_body',
+    },
+  };
+
+  const results = searchRequests(search(), [activeRestored, activePlain], [closedRestored], [archived]);
+  assert.deepEqual(
+    results.map(({ id, archive_id }) => ({ id, archive_id })),
+    [
+      { id: 'history:1', archive_id: 'arch-1' },
+      { id: 'history:2', archive_id: undefined },
+      { id: 'history:3', archive_id: 'arch-3' },
+      { id: 'archive:arch-1', archive_id: 'arch-1' },
+    ],
+  );
+});

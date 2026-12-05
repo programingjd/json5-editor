@@ -8,7 +8,9 @@ use gpui::{
 };
 use smallvec::SmallVec;
 
-use crate::{StateStyle, StyledExt as _, a11y_disabled::A11yDisabledExt as _};
+use crate::{
+    StateStyle, StyledExt as _, UnfocusedCursorExt as _, a11y_disabled::A11yDisabledExt as _,
+};
 
 type ActivationHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 type OpenHandler = Rc<dyn Fn(&str, &ClickEvent, &mut Window, &mut App)>;
@@ -199,6 +201,7 @@ impl RenderOnce for Link {
             })
             .children(self.children)
             .refine_style(&style)
+            .track_unfocused_cursor()
             .a11y_disabled(disabled)
     }
 }

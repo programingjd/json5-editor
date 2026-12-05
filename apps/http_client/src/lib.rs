@@ -11,7 +11,10 @@ mod archive;
 mod body_toolbar;
 mod buttons;
 mod client;
+#[path = "../../editor/src/cursor_preservation.rs"]
+mod cursor_preservation;
 mod header_picker;
+mod info_dialogs;
 #[path = "../../editor/src/json5_format.rs"]
 mod json5_format;
 #[path = "../../editor/src/json5_repair.rs"]
@@ -25,9 +28,11 @@ mod request_date;
 mod request_defaults;
 mod request_fields;
 mod request_search;
+mod request_tags;
 mod response_headers;
 #[path = "../../editor/src/search_panel.rs"]
 mod search_panel;
+mod tags_view;
 use body_toolbar::{
     bordered_action_button, editor_separator_color, search_tooltip, toolbar_button_style,
 };
@@ -73,6 +78,10 @@ pub fn run(
     restore_saved_request: Function,
     delete_saved_request: Function,
     preview_saved_request: Function,
+    request_tags: String,
+    persist_request_tags: Function,
+    sbom_url: String,
+    notice_url: String,
 ) -> Result<(), JsValue> {
     console_error_panic_hook::set_once();
     let fonts = vec![
@@ -118,6 +127,10 @@ pub fn run(
                     preview,
                     defaults,
                     persist_request_defaults,
+                    request_tags,
+                    persist_request_tags,
+                    sbom_url.into(),
+                    notice_url.into(),
                 )
             })
         })
@@ -218,6 +231,14 @@ pub fn restore_open_tabs(saved: &str) -> bool {
     };
     update_workspace_in_window(|view, window, cx| view.restore_open_tabs(saved, window, cx))
         .unwrap_or(false)
+}
+
+#[wasm_bindgen]
+pub fn handle_editor_shortcut(key: &str, shift: bool, repeat: bool) -> bool {
+    update_workspace_in_window(|view, window, cx| {
+        view.handle_editor_shortcut(key, shift, repeat, window, cx)
+    })
+    .unwrap_or(false)
 }
 
 fn update_view_in_window<T>(

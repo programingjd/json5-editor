@@ -58,6 +58,7 @@ impl SourceProjection {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn auto_indent(source: &str, width: usize) -> String {
     let mut core = AutoIndentCore::new(String::with_capacity(source.len() + source.len() / 4), 0, width);
     let done = core.step(source, usize::MAX);
@@ -1132,6 +1133,630 @@ fn is_word(character: char) -> bool {
     character.is_alphanumeric() || matches!(character, '_' | '$')
 }
 
+#[allow(dead_code)]
+fn contains_line_break(text: &str) -> bool {
+    text.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+}
+
+#[allow(dead_code)]
+fn snap_char_boundary(text: &str, index: usize) -> usize {
+    let mut clamped = index.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    clamped
+}
+
+#[allow(dead_code)]
+struct OffsetTracker {
+    target: usize,
+    mapped: Option<usize>,
+    last_source_end: usize,
+    last_output_end: usize,
+}
+
+#[allow(dead_code)]
+impl OffsetTracker {
+    fn new(target: usize) -> Self {
+        Self {
+            target,
+            mapped: None,
+            last_source_end: 0,
+            last_output_end: 0,
+        }
+    }
+
+    fn on_append_source(&mut self, source: &str, range: &std::ops::Range<usize>, output_len: usize) {
+        if self.mapped.is_some() {
+            return;
+        }
+        if self.target <= range.end {
+            let mapped = if self.target < range.start {
+                let before = &source[self.last_source_end..self.target];
+                let after = &source[self.target..range.start];
+                if self.last_source_end > 0
+                    && !contains_line_break(before)
+                    && contains_line_break(after)
+                {
+                    self.last_output_end
+                } else {
+                    output_len
+                }
+            } else {
+                output_len + (self.target - range.start)
+            };
+            self.mapped = Some(mapped);
+        }
+        self.last_source_end = range.end;
+        self.last_output_end = output_len + range.len();
+    }
+
+    fn on_truncate(&mut self, len: usize) {
+        self.last_output_end = self.last_output_end.min(len);
+        if let Some(mapped) = &mut self.mapped {
+            *mapped = (*mapped).min(len);
+        }
+    }
+
+    fn finish(self, output_len: usize) -> usize {
+        self.mapped.unwrap_or(output_len).min(output_len)
+    }
+}
+
+#[allow(dead_code)]
+struct SelectionTrackingOutput {
+    output: String,
+    start: OffsetTracker,
+    end: OffsetTracker,
+}
+
+#[allow(dead_code)]
+impl SelectionTrackingOutput {
+    fn with_source_capacity(source: &str, selection: std::ops::Range<usize>) -> Self {
+        let len = source.len();
+        let clamped_start = snap_char_boundary(source, selection.start.min(len));
+        let clamped_end = snap_char_boundary(source, selection.end.min(len));
+        let (start, end) = if clamped_start <= clamped_end {
+            (clamped_start, clamped_end)
+        } else {
+            (clamped_end, clamped_start)
+        };
+        Self {
+            output: String::with_capacity(len + len / 4),
+            start: OffsetTracker::new(start),
+            end: OffsetTracker::new(end),
+        }
+    }
+}
+
+impl FormatOutput for SelectionTrackingOutput {
+    fn output(&self) -> &str {
+        &self.output
+    }
+
+    fn append_source(&mut self, source: &str, range: std::ops::Range<usize>) {
+        let output_len = self.output.len();
+        self.start.on_append_source(source, &range, output_len);
+        self.end.on_append_source(source, &range, output_len);
+        self.output.push_str(&source[range]);
+    }
+
+    fn push_virtual(&mut self, character: char, _source_anchor: usize) {
+        self.output.push(character);
+    }
+
+    fn push_indent(&mut self, depth: usize, width: usize, _source_anchor: usize) {
+        for _ in 0..depth.saturating_mul(width) {
+            self.output.push(' ');
+        }
+    }
+
+    fn trim_trailing_space(&mut self) {
+        let trimmed = self.output.trim_end_matches([' ', '\t']).len();
+        self.output.truncate(trimmed);
+        self.start.on_truncate(trimmed);
+        self.end.on_truncate(trimmed);
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn auto_indent_with_selection(
+    source: &str,
+    width: usize,
+    selection: std::ops::Range<usize>,
+) -> (String, std::ops::Range<usize>) {
+    let mut core = AutoIndentCore::new(
+        SelectionTrackingOutput::with_source_capacity(source, selection),
+        0,
+        width,
+    );
+    let done = core.step(source, usize::MAX);
+    debug_assert!(done);
+    let tracked = core.into_output();
+    let len = tracked.output.len();
+    let mapped_start = tracked.start.finish(len);
+    let mapped_end = tracked.end.finish(len);
+    let ordered = if mapped_start <= mapped_end {
+        mapped_start..mapped_end
+    } else {
+        mapped_end..mapped_start
+    };
+    (tracked.output, ordered)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum JsonTokenShape {
+    Punct(u8),
+    String,
+    Word,
+}
+
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct TokenSpan {
+    shape: JsonTokenShape,
+    start: usize,
+    end: usize,
+}
+
+#[allow(dead_code)]
+fn skip_json5_trivia(source: &str, mut pos: usize) -> usize {
+    let bytes = source.as_bytes();
+    while pos < source.len() {
+        if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'/') {
+            pos += 2;
+            while pos < source.len() {
+                let ch = source[pos..].chars().next().expect("valid utf8");
+                pos += ch.len_utf8();
+                if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                    break;
+                }
+            }
+            continue;
+        }
+        if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+            pos += 2;
+            while pos < source.len() {
+                if bytes[pos] == b'*' && bytes.get(pos + 1) == Some(&b'/') {
+                    pos += 2;
+                    break;
+                }
+                let ch = source[pos..].chars().next().expect("valid utf8");
+                pos += ch.len_utf8();
+            }
+            continue;
+        }
+        let ch = source[pos..].chars().next().expect("valid utf8");
+        if ch.is_whitespace() || ch == '\u{FEFF}' {
+            pos += ch.len_utf8();
+            continue;
+        }
+        break;
+    }
+    pos
+}
+
+#[allow(dead_code)]
+fn scan_quoted_string(source: &str, start: usize, quote: u8) -> usize {
+    let bytes = source.as_bytes();
+    let mut pos = start + 1;
+    while pos < source.len() {
+        if bytes[pos] == b'\\' {
+            pos += 1;
+            if pos < source.len() {
+                let ch = source[pos..].chars().next().expect("valid utf8");
+                pos += ch.len_utf8();
+            }
+            continue;
+        }
+        if bytes[pos] == quote {
+            return pos + 1;
+        }
+        let ch = source[pos..].chars().next().expect("valid utf8");
+        pos += ch.len_utf8();
+    }
+    source.len()
+}
+
+#[allow(dead_code)]
+fn next_json5_token(source: &str, cursor: &mut usize) -> Option<TokenSpan> {
+    let bytes = source.as_bytes();
+    loop {
+        let start = skip_json5_trivia(source, *cursor);
+        if start >= source.len() {
+            *cursor = source.len();
+            return None;
+        }
+        let byte = bytes[start];
+        if matches!(byte, b'{' | b'}' | b'[' | b']' | b':' | b',') {
+            let end = start + 1;
+            *cursor = end;
+            if byte == b',' {
+                let next = skip_json5_trivia(source, end);
+                if matches!(bytes.get(next), Some(b'}' | b']')) {
+                    continue;
+                }
+            }
+            return Some(TokenSpan {
+                shape: JsonTokenShape::Punct(byte),
+                start,
+                end,
+            });
+        }
+        if matches!(byte, b'"' | b'\'') {
+            let end = scan_quoted_string(source, start, byte);
+            *cursor = end;
+            return Some(TokenSpan {
+                shape: JsonTokenShape::String,
+                start,
+                end,
+            });
+        }
+        let mut end = start;
+        while end < source.len() {
+            let b = bytes[end];
+            if matches!(b, b'{' | b'}' | b'[' | b']' | b':' | b',' | b'"' | b'\'')
+                || (b == b'/' && matches!(bytes.get(end + 1), Some(b'/' | b'*')))
+            {
+                break;
+            }
+            let ch = source[end..].chars().next().expect("valid utf8");
+            if ch.is_whitespace() || ch == '\u{FEFF}' {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        if end == start {
+            let ch = source[start..].chars().next().expect("valid utf8");
+            end = start + ch.len_utf8();
+        }
+        *cursor = end;
+        return Some(TokenSpan {
+            shape: JsonTokenShape::Word,
+            start,
+            end,
+        });
+    }
+}
+
+#[allow(dead_code)]
+fn next_json_token(source: &str, cursor: &mut usize) -> Option<TokenSpan> {
+    let bytes = source.as_bytes();
+    let mut start = *cursor;
+    while start < source.len() {
+        let ch = source[start..].chars().next().expect("valid utf8");
+        if ch.is_whitespace() {
+            start += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if start >= source.len() {
+        *cursor = source.len();
+        return None;
+    }
+    let byte = bytes[start];
+    if matches!(byte, b'{' | b'}' | b'[' | b']' | b':' | b',') {
+        let end = start + 1;
+        *cursor = end;
+        return Some(TokenSpan {
+            shape: JsonTokenShape::Punct(byte),
+            start,
+            end,
+        });
+    }
+    if byte == b'"' {
+        let end = scan_quoted_string(source, start, b'"');
+        *cursor = end;
+        return Some(TokenSpan {
+            shape: JsonTokenShape::String,
+            start,
+            end,
+        });
+    }
+    let mut end = start;
+    while end < source.len() {
+        let b = bytes[end];
+        if matches!(b, b'{' | b'}' | b'[' | b']' | b':' | b',' | b'"') {
+            break;
+        }
+        let ch = source[end..].chars().next().expect("valid utf8");
+        if ch.is_whitespace() {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    *cursor = end;
+    Some(TokenSpan {
+        shape: JsonTokenShape::Word,
+        start,
+        end,
+    })
+}
+
+#[allow(dead_code)]
+fn tokens_compatible(old: JsonTokenShape, new: JsonTokenShape) -> bool {
+    match (old, new) {
+        (JsonTokenShape::Punct(a), JsonTokenShape::Punct(b)) => a == b,
+        (JsonTokenShape::String, JsonTokenShape::String) => true,
+        (JsonTokenShape::Word, JsonTokenShape::String | JsonTokenShape::Word) => true,
+        _ => false,
+    }
+}
+
+#[allow(dead_code)]
+fn write_char_encoded_len(ch: char) -> usize {
+    if matches!(ch, '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}') {
+        2
+    } else if ch < ' ' {
+        6
+    } else {
+        ch.len_utf8()
+    }
+}
+
+#[allow(dead_code)]
+fn map_json5_string_offset(old_tok: &str, new_tok: &str, rel: usize) -> usize {
+    if old_tok.len() < 2 || new_tok.len() < 2 {
+        return rel.min(new_tok.len());
+    }
+    let old_content = &old_tok[1..old_tok.len() - 1];
+    let content_rel = rel.saturating_sub(1);
+    let max_new = new_tok.len() - 1;
+    let mut old_i = 0usize;
+    let mut new_i = 1usize;
+
+    while old_i < old_content.len() {
+        if content_rel <= old_i {
+            return snap_char_boundary(new_tok, new_i.min(max_new));
+        }
+        let ch = old_content[old_i..].chars().next().expect("valid utf8");
+        if ch != '\\' {
+            let elem_old_end = old_i + ch.len_utf8();
+            let new_len = write_char_encoded_len(ch);
+            if content_rel < elem_old_end {
+                return snap_char_boundary(new_tok, new_i.min(max_new));
+            }
+            old_i = elem_old_end;
+            new_i += new_len;
+            continue;
+        }
+        let after_slash = old_i + 1;
+        if after_slash >= old_content.len() {
+            break;
+        }
+        let escaped = old_content[after_slash..].chars().next().expect("valid utf8");
+        let after_escaped = after_slash + escaped.len_utf8();
+        let (elem_old_end, new_len) = match escaped {
+            'u' => {
+                let mut end = after_escaped;
+                for _ in 0..4 {
+                    if let Some(digit) = old_content[end..]
+                        .chars()
+                        .next()
+                        .filter(char::is_ascii_hexdigit)
+                    {
+                        end += digit.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                (end, 6)
+            }
+            'x' => {
+                let mut end = after_escaped;
+                for _ in 0..2 {
+                    if let Some(digit) = old_content[end..]
+                        .chars()
+                        .next()
+                        .filter(char::is_ascii_hexdigit)
+                    {
+                        end += digit.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                (end, 6)
+            }
+            '\'' | '"' | '\\' | '/' => (after_escaped, write_char_encoded_len(escaped)),
+            'b' | 'f' | 'n' | 'r' | 't' => (after_escaped, 2),
+            'v' => (after_escaped, 6),
+            '0' if !old_content[after_escaped..]
+                .chars()
+                .next()
+                .is_some_and(|next| next.is_ascii_digit()) =>
+            {
+                (after_escaped, 6)
+            }
+            '\n' | '\u{2028}' | '\u{2029}' => (after_escaped, 0),
+            '\r' => {
+                let end = if old_content.as_bytes().get(after_escaped) == Some(&b'\n') {
+                    after_escaped + 1
+                } else {
+                    after_escaped
+                };
+                (end, 0)
+            }
+            other => (after_escaped, write_char_encoded_len(other)),
+        };
+        if content_rel < elem_old_end {
+            return snap_char_boundary(new_tok, new_i.min(max_new));
+        }
+        old_i = elem_old_end;
+        new_i += new_len;
+    }
+
+    snap_char_boundary(new_tok, new_i.min(max_new))
+}
+
+#[allow(dead_code)]
+fn map_token_offset(
+    old_source: &str,
+    new_source: &str,
+    old_tok: TokenSpan,
+    new_tok: TokenSpan,
+    target: usize,
+) -> usize {
+    if target <= old_tok.start {
+        return new_tok.start;
+    }
+    if target >= old_tok.end {
+        return new_tok.end;
+    }
+    let rel = target - old_tok.start;
+    let old_str = &old_source[old_tok.start..old_tok.end];
+    let new_str = &new_source[new_tok.start..new_tok.end];
+    if old_str == new_str {
+        return new_tok.start + rel;
+    }
+    let mapped_rel = match (old_tok.shape, new_tok.shape) {
+        (JsonTokenShape::Word, JsonTokenShape::String) => {
+            (1 + rel).min(new_str.len().saturating_sub(1))
+        }
+        (JsonTokenShape::String, JsonTokenShape::String) => {
+            map_json5_string_offset(old_str, new_str, rel)
+        }
+        (JsonTokenShape::Word, JsonTokenShape::Word) => {
+            if old_str.strip_prefix('+') == Some(new_str) {
+                rel.saturating_sub(1)
+            } else if new_str.starts_with('0') && old_str.starts_with('.') {
+                rel + 1
+            } else if old_str.starts_with("-.") && new_str.starts_with("-0.") {
+                if rel == 0 { 0 } else { rel + 1 }
+            } else if let Some(rest) = old_str.strip_prefix("+.")
+                && new_str.starts_with("0.")
+                && new_str[1..] == *rest
+            {
+                rel.max(1)
+            } else {
+                (rel.saturating_mul(new_str.len())) / old_str.len().max(1)
+            }
+        }
+        _ => rel.min(new_str.len()),
+    };
+    snap_char_boundary(new_source, new_tok.start + mapped_rel.min(new_str.len()))
+}
+
+#[allow(dead_code)]
+struct ConversionSlot {
+    target: usize,
+    mapped: Option<usize>,
+}
+
+#[allow(dead_code)]
+impl ConversionSlot {
+    fn new(target: usize) -> Self {
+        Self {
+            target,
+            mapped: None,
+        }
+    }
+
+    fn resolve(
+        &mut self,
+        old_source: &str,
+        new_source: &str,
+        old_tok: TokenSpan,
+        new_tok: TokenSpan,
+        has_prev: bool,
+        prev_old_end: usize,
+        prev_new_end: usize,
+    ) {
+        if self.mapped.is_some() || self.target > old_tok.end {
+            return;
+        }
+        let mapped = if self.target < old_tok.start {
+            let before = &old_source[prev_old_end..self.target];
+            let after = &old_source[self.target..old_tok.start];
+            if has_prev && !contains_line_break(before) && contains_line_break(after) {
+                prev_new_end
+            } else {
+                new_tok.start
+            }
+        } else {
+            map_token_offset(old_source, new_source, old_tok, new_tok, self.target)
+        };
+        self.mapped = Some(snap_char_boundary(new_source, mapped));
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn map_json5_to_json_selection(
+    json5: &str,
+    json: &str,
+    selection: std::ops::Range<usize>,
+) -> std::ops::Range<usize> {
+    let clamped_start = snap_char_boundary(json5, selection.start.min(json5.len()));
+    let clamped_end = snap_char_boundary(json5, selection.end.min(json5.len()));
+    let (target_start, target_end) = if clamped_start <= clamped_end {
+        (clamped_start, clamped_end)
+    } else {
+        (clamped_end, clamped_start)
+    };
+    let mut start_slot = ConversionSlot::new(target_start);
+    let mut end_slot = ConversionSlot::new(target_end);
+
+    let mut old_cursor = 0usize;
+    let mut new_cursor = 0usize;
+    let mut has_prev = false;
+    let mut prev_old_end = 0usize;
+    let mut prev_new_end = 0usize;
+    let mut diverged = false;
+
+    loop {
+        match (
+            next_json5_token(json5, &mut old_cursor),
+            next_json_token(json, &mut new_cursor),
+        ) {
+            (Some(old_tok), Some(new_tok)) if tokens_compatible(old_tok.shape, new_tok.shape) => {
+                start_slot.resolve(
+                    json5,
+                    json,
+                    old_tok,
+                    new_tok,
+                    has_prev,
+                    prev_old_end,
+                    prev_new_end,
+                );
+                end_slot.resolve(
+                    json5,
+                    json,
+                    old_tok,
+                    new_tok,
+                    has_prev,
+                    prev_old_end,
+                    prev_new_end,
+                );
+                if start_slot.mapped.is_some() && end_slot.mapped.is_some() {
+                    break;
+                }
+                has_prev = true;
+                prev_old_end = old_tok.end;
+                prev_new_end = new_tok.end;
+            }
+            (None, None) => break,
+            _ => {
+                diverged = true;
+                break;
+            }
+        }
+    }
+
+    let fallback = if diverged {
+        snap_char_boundary(json, if has_prev { prev_new_end } else { 0 })
+    } else {
+        json.len()
+    };
+    let mapped_start = start_slot.mapped.unwrap_or(fallback);
+    let mapped_end = end_slot.mapped.unwrap_or(fallback);
+    if mapped_start <= mapped_end {
+        mapped_start..mapped_end
+    } else {
+        mapped_end..mapped_start
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1467,5 +2092,210 @@ flag:true}"#,
             }
         };
         assert_eq!(aborted, deep_brackets);
+    }
+
+    #[test]
+    fn auto_indent_with_selection_preserves_cursor_and_selection() {
+        let single_line =
+            "{ unquotedKey: 'single-quoted', nested: { enabled: true, }, // tail\n}";
+        let expected_formatted =
+            "{\n  unquotedKey: 'single-quoted',\n  nested: {\n    enabled: true,\n  }, // tail\n}";
+
+        // Cursor inside a string value and inside a key stay on the exact characters.
+        for marker in ["le-quoted", "enabled", "tail"] {
+            let offset = single_line.find(marker).unwrap() + 2;
+            let expected_offset = expected_formatted.find(marker).unwrap() + 2;
+            let (formatted, mapped) = auto_indent_with_selection(single_line, 2, offset..offset);
+            assert_eq!(formatted, expected_formatted);
+            assert_eq!(mapped, expected_offset..expected_offset, "marker {marker}");
+        }
+
+        // Cursor before and after ':' stays around ':' cleanly.
+        let colon = single_line.find(':').unwrap();
+        let expected_colon = expected_formatted.find(':').unwrap();
+        assert_eq!(
+            auto_indent_with_selection(single_line, 2, colon..colon).1,
+            expected_colon..expected_colon
+        );
+        assert_eq!(
+            auto_indent_with_selection(single_line, 2, colon + 1..colon + 1).1,
+            expected_colon + 1..expected_colon + 1
+        );
+        // Cursor right before the key after ": " lands right before "'single-quoted'".
+        let quoted = single_line.find("'single").unwrap();
+        let expected_quoted = expected_formatted.find("'single").unwrap();
+        assert_eq!(
+            auto_indent_with_selection(single_line, 2, quoted..quoted).1,
+            expected_quoted..expected_quoted
+        );
+
+        // Cursor inside over-indented leading whitespace before a token snaps to the token start.
+        let over_indented = "{\n        \"ключ\": \"значение\"   \n  }\n";
+        let expected_over = "{\n  \"ключ\": \"значение\"\n}";
+        let inside_leading = over_indented.find("\"ключ\"").unwrap() - 3;
+        let expected_key = expected_over.find("\"ключ\"").unwrap();
+        assert_eq!(
+            auto_indent_with_selection(over_indented, 2, inside_leading..inside_leading),
+            (expected_over.to_owned(), expected_key..expected_key)
+        );
+
+        // Cursor in trailing horizontal spaces before a newline stays on its original line.
+        let trailing_space_cursor = over_indented.find("\"значение\"").unwrap() + "\"значение\"".len() + 2;
+        let expected_val_end = expected_over.find("\"значение\"").unwrap() + "\"значение\"".len();
+        assert_eq!(
+            auto_indent_with_selection(
+                over_indented,
+                2,
+                trailing_space_cursor..trailing_space_cursor
+            )
+            .1,
+            expected_val_end..expected_val_end
+        );
+
+        // Cursor right before '}' and inside trimmed trailing comment spaces.
+        let before_brace = over_indented.rfind('}').unwrap();
+        let expected_brace = expected_over.rfind('}').unwrap();
+        assert_eq!(
+            auto_indent_with_selection(over_indented, 2, before_brace..before_brace).1,
+            expected_brace..expected_brace
+        );
+        let comment_spaces = "{ a: 1 // hi   \n}";
+        let (comment_out, comment_cursor) =
+            auto_indent_with_selection(comment_spaces, 2, comment_spaces.find('\n').unwrap()..comment_spaces.find('\n').unwrap());
+        assert_eq!(comment_out, "{\n  a: 1 // hi\n}");
+        assert_eq!(comment_cursor, "{\n  a: 1 // hi".len().."{\n  a: 1 // hi".len());
+
+        // Selection range, reversed input safety, empty input, and EOF.
+        let sel_start = over_indented.find("\"ключ\"").unwrap();
+        let sel_end = over_indented.find("\"значение\"").unwrap() + "\"значение\"".len();
+        let expected_sel_end = expected_over.find("\"значение\"").unwrap() + "\"значение\"".len();
+        assert_eq!(
+            auto_indent_with_selection(over_indented, 2, sel_end..sel_start).1,
+            expected_key..expected_sel_end
+        );
+        assert_eq!(auto_indent_with_selection("", 2, 0..0), (String::new(), 0..0));
+        assert_eq!(
+            auto_indent_with_selection("   \n  ", 2, 3..3),
+            (String::new(), 0..0)
+        );
+        assert_eq!(
+            auto_indent_with_selection(single_line, 2, single_line.len()..single_line.len()).1,
+            expected_formatted.len()..expected_formatted.len()
+        );
+    }
+
+    #[test]
+    fn map_json5_to_json_selection_preserves_cursor_across_conversions() {
+        let example_json5 = "{ unquotedKey: 'single-quoted strings are valid', numbers: [0xdecaf, +Infinity, NaN, .5,], nested: { enabled: true, trailingComma: 'yes', }, }";
+        let example_json = "{\n  \"unquotedKey\": \"single-quoted strings are valid\",\n  \"numbers\": [\n    912559,\n    null,\n    null,\n    0.5\n  ],\n  \"nested\": {\n    \"enabled\": true,\n    \"trailingComma\": \"yes\"\n  }\n}";
+
+        // Unquoted key -> quoted key, single-quoted string -> double-quoted, 0xdecaf -> 912559, .5 -> 0.5.
+        for (needle5, needle_json, delta) in [
+            ("unquotedKey", "unquotedKey\"", 4usize),
+            ("strings", "strings", 3usize),
+            ("enabled", "enabled\"", 2usize),
+            ("yes", "yes\"", 1usize),
+        ] {
+            let off5 = example_json5.find(needle5).unwrap() + delta;
+            let off_json = example_json.find(needle_json).unwrap() + delta;
+            assert_eq!(
+                map_json5_to_json_selection(example_json5, example_json, off5..off5),
+                off_json..off_json,
+                "cursor in {needle5}"
+            );
+        }
+
+        // Number transforms: +Infinity -> null, .5 -> 0.5 (shifted by leading '0').
+        let inf = example_json5.find("+Infinity").unwrap();
+        let inf_json = example_json.find("null,").unwrap();
+        assert_eq!(
+            map_json5_to_json_selection(example_json5, example_json, inf..inf),
+            inf_json..inf_json
+        );
+        let dot5 = example_json5.find(".5").unwrap();
+        let zero_dot5 = example_json.find("0.5").unwrap();
+        assert_eq!(
+            map_json5_to_json_selection(example_json5, example_json, dot5 + 1..dot5 + 1),
+            zero_dot5 + 2..zero_dot5 + 2
+        );
+
+        // Trailing comma before ']' maps to the end of '.5' before the comma and right before ']' after it.
+        let trailing_arr_comma = example_json5.find(",]").unwrap();
+        let json_close_bracket = example_json.find("\n  ],").unwrap() + 3;
+        assert_eq!(
+            map_json5_to_json_selection(
+                example_json5,
+                example_json,
+                trailing_arr_comma..trailing_arr_comma,
+            ),
+            (zero_dot5 + 3)..(zero_dot5 + 3)
+        );
+        assert_eq!(
+            map_json5_to_json_selection(
+                example_json5,
+                example_json,
+                (trailing_arr_comma + 1)..(trailing_arr_comma + 1),
+            ),
+            json_close_bracket..json_close_bracket
+        );
+
+        // Escapes in strings ('it\'s "ok"', line continuations, \x41).
+        let escaped5 = r#"{ msg: 'it\'s "ok"', cont: "a\
+b", hex: "\x41b" }"#;
+        let escaped_json = "{\n  \"msg\": \"it's \\\"ok\\\"\",\n  \"cont\": \"ab\",\n  \"hex\": \"\\u0041b\"\n}";
+        let after_apo = escaped5.find("s \"").unwrap();
+        let after_apo_json = escaped_json.find("s \\\"").unwrap();
+        assert_eq!(
+            map_json5_to_json_selection(escaped5, escaped_json, after_apo..after_apo),
+            after_apo_json..after_apo_json
+        );
+        let at_b = escaped5.rfind("b\", hex").unwrap();
+        let at_b_json = escaped_json.find("ab\"").unwrap() + 1;
+        assert_eq!(
+            map_json5_to_json_selection(escaped5, escaped_json, at_b..at_b),
+            at_b_json..at_b_json
+        );
+        let at_hex_b = escaped5.rfind('b').unwrap();
+        let at_hex_b_json = escaped_json.rfind('b').unwrap();
+        assert_eq!(
+            map_json5_to_json_selection(escaped5, escaped_json, at_hex_b..at_hex_b),
+            at_hex_b_json..at_hex_b_json
+        );
+
+        // Comments: standalone comment before property moves to that property; inline trailing comment stays on previous token's line.
+        let with_comments = "{\n  // header\n  a: 1, // inline\n  b: 2\n}";
+        let converted = "{\n  \"a\": 1,\n  \"b\": 2\n}";
+        let in_header = with_comments.find("header").unwrap();
+        let at_a = converted.find("\"a\"").unwrap();
+        assert_eq!(
+            map_json5_to_json_selection(with_comments, converted, in_header..in_header),
+            at_a..at_a
+        );
+        let in_inline = with_comments.find("inline").unwrap();
+        let after_comma = converted.find("1,").unwrap() + 2;
+        assert_eq!(
+            map_json5_to_json_selection(with_comments, converted, in_inline..in_inline),
+            after_comma..after_comma
+        );
+
+        // Multi-token selection, leading whitespace, empty/blank, and EOF.
+        let sel_a = example_json5.find("unquotedKey").unwrap();
+        let sel_end = example_json5.find("valid'").unwrap() + "valid'".len();
+        let json_a = example_json.find("\"unquotedKey\"").unwrap();
+        let json_end = example_json.find("valid\"").unwrap() + "valid\"".len();
+        assert_eq!(
+            map_json5_to_json_selection(example_json5, example_json, sel_a..sel_end),
+            json_a..json_end
+        );
+        assert_eq!(map_json5_to_json_selection("", "", 0..0), 0..0);
+        assert_eq!(map_json5_to_json_selection("  \n", "", 2..2), 0..0);
+        assert_eq!(
+            map_json5_to_json_selection(
+                example_json5,
+                example_json,
+                example_json5.len()..example_json5.len()
+            ),
+            example_json.len()..example_json.len()
+        );
     }
 }

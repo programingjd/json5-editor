@@ -18,6 +18,14 @@ const INHERITED_ICON: &[u8] =
     include_bytes!("../../../assets/icons/inherited-attribute-overlay.svg");
 const FORCE_REFRESH_ICON: &[u8] = include_bytes!("../../../assets/icons/force-refresh.svg");
 const INHERITANCE_ICON_COLOR: u32 = 0xb08e90;
+pub(super) const ARCHIVE_ICON: &[u8] = br##"<!-- Copyright 2000-2022 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license. -->
+<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+<rect x="2.5" y="2.5" width="11" height="11" rx="1.5" stroke="currentColor"/>
+<rect x="6" y="4" width="2" height="2" rx="0.5" fill="currentColor"/>
+<rect x="6" y="8" width="2" height="2" rx="0.5" fill="currentColor"/>
+<rect x="8" y="10" width="2" height="2" rx="0.5" fill="currentColor"/>
+<rect x="8" y="6" width="2" height="2" rx="0.5" fill="currentColor"/>
+</svg>"##;
 
 pub(super) fn action_button(id: impl Into<ElementId>, cx: &App) -> Button {
     let palette = palette::get(cx);
@@ -66,6 +74,13 @@ pub(super) fn inherited_icon() -> Div {
 
 pub(super) fn reset_icon() -> Icon {
     small_icon(FORCE_REFRESH_ICON, rgb(INHERITANCE_ICON_COLOR).into())
+}
+
+pub(super) fn archive_icon(size: Rems, color: Hsla) -> Div {
+    div()
+        .size(size)
+        .flex_none()
+        .child(svg().data(ARCHIVE_ICON).size(size).text_color(color))
 }
 
 pub(super) fn inheritance_button(
@@ -145,6 +160,7 @@ pub(super) fn modal_overlay(
 pub(super) fn field_button(id: impl Into<ElementId>, cx: &App) -> Button {
     Button::new(id)
         .custom(ButtonCustomVariant::new(cx))
+        .cursor_pointer()
         .group(FIELD_ACTION)
 }
 

@@ -21,7 +21,7 @@ use smallvec::SmallVec;
 use std::{collections::BTreeSet, ops::Range, rc::Rc};
 
 use crate::{
-    Scrollbar, ScrollbarPlacement, Side,
+    Scrollbar, ScrollbarPlacement, Side, UnfocusedCursorExt as _,
     input::{
         RopeExt as _,
         blink_cursor::CURSOR_WIDTH,
@@ -2962,6 +2962,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         });
                     }
                 })
+                .track_unfocused_cursor()
                 .into_any_element();
 
             icon.prepaint_as_root(
@@ -3076,6 +3077,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                                     });
                                 }
                             })
+                            .track_unfocused_cursor()
                             .into_any_element();
                         let summary_size = summary_element.layout_as_root(
                             size(
@@ -3378,7 +3380,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                             cx.notify();
                         });
                     }
-                });
+                })
+                .track_unfocused_cursor();
             let mut placeholder = gpui::div()
                 .h(line_height)
                 .flex()
@@ -3497,6 +3500,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         window.set_cursor_style(
             gpui::CursorStyle::Arrow,
             &fold_icon_layout.line_number_hitbox,
+        );
+        crate::register_unfocused_cursor(
+            gpui::CursorStyle::Arrow,
+            &fold_icon_layout.line_number_hitbox,
+            window,
         );
         let is_hovered = fold_icon_layout.line_number_hitbox.is_hovered(window);
         if !fold_icon_layout.icons.is_empty() {
@@ -3695,6 +3703,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 }
             })
             .child(child)
+            .track_unfocused_cursor()
             .into_any_element()
     }
 
@@ -5885,6 +5894,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         }
         if let Some(hitbox) = &prepaint.gutter_hitbox {
             window.set_cursor_style(gpui::CursorStyle::Arrow, hitbox);
+            crate::register_unfocused_cursor(gpui::CursorStyle::Arrow, hitbox, window);
         }
 
         // Paint fold icons (only visible on hover or for current line)

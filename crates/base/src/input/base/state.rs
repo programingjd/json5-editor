@@ -49,7 +49,7 @@ use crate::input::{
     element::RIGHT_MARGIN,
     layout::{InputHit, InputHitArea, LastLayout},
 };
-use crate::{AutoScroll, StepAction, TestSupportExt as _};
+use crate::{AutoScroll, StepAction, TestSupportExt as _, UnfocusedCursorExt as _};
 
 pub(super) const EDITOR_ELEMENT_ID: &str = "input-state";
 
@@ -5913,6 +5913,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         M::register_actions(element, &entity, window)
             .test_support()
             .track_focus(&self.focus_handle)
+            .track_unfocused_cursor()
     }
 }
 

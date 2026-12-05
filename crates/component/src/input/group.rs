@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use gpui_base::{LogicalStyledExt as _, TestSupportExt as _};
+use gpui_base::{LogicalStyledExt as _, TestSupportExt as _, UnfocusedCursorExt as _};
 
 use gpui::{
     AnyElement, App, ElementId, InteractiveElement, Interactivity, IntoElement, MouseButton,
@@ -411,6 +411,7 @@ impl InputGroupAddon {
             })
             .refine_style(&self.style)
             .children(self.children.into_iter().map(addon_child))
+            .track_unfocused_cursor()
             .into_any_element()
     }
 }

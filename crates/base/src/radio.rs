@@ -9,7 +9,7 @@ use gpui::{
 use smallvec::SmallVec;
 
 use crate::{
-    StateStyle, StyledExt as _, TestSupportExt as _,
+    StateStyle, StyledExt as _, TestSupportExt as _, UnfocusedCursorExt as _,
     a11y_disabled::A11yDisabledExt as _,
     radio_group::{ChangeHandler, RadioEntry, RadioRegistry},
 };
@@ -255,6 +255,7 @@ impl RenderOnce for Radio {
             )
             .children(self.children)
             .refine_style(&style)
+            .track_unfocused_cursor()
             .a11y_disabled(disabled)
     }
 }

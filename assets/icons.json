@@ -424,6 +424,18 @@
       "source": "https://intellij-icons.jetbrains.design/icons/AllIcons/expui/toolwindows/build.svg",
       "sha256": "a8d2349c5bee1ff7637ae56481cd24ef1db350ac4f8c30687c5b80df05e14101",
       "provider": "jetbrains"
+    },
+    {
+      "file": "icons/add-changelog.svg",
+      "source": "https://intellij-icons.jetbrains.design/icons/JpaIcons/icons/newui/addChangelog.svg",
+      "sha256": "f6a178a8ebf792f2e5b30528a2609fa73342cca2b7da6470479edb776a9bf6db",
+      "provider": "jetbrains"
+    },
+    {
+      "file": "icons/hashtag.svg",
+      "source": "https://raw.githubusercontent.com/JetBrains/intellij-community/master/platform/icons/src/expui/general/hashtag.svg",
+      "sha256": "811dc135a05ab4b4a690421aeb6c1e935f107b89932ab54256d7a9a6036ba7d4",
+      "provider": "jetbrains"
     }
   ]
 }

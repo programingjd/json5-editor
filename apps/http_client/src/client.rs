@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     ops::Range,
     rc::Rc,
     sync::Arc,
@@ -8,7 +9,7 @@ use std::{
 
 use gpui_kit::base::{
     MotionStatus, StyledExt as _, TextSelection, TextSelectionHandle, TextSelectionRegistration,
-    TextSelectionRun, Transition,
+    TextSelectionRun, Transition, UnfocusedCursorExt as _,
     input::{Copy, Enter, InputEvent, InputPreparation},
     transition_with_status,
 };
@@ -23,15 +24,16 @@ use gpui_kit::component::{
     tooltip::Tooltip,
 };
 use gpui_kit::{
-    Along, Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Axis, BorderStyle,
-    Bounds, ClipboardItem, Context, Corners, CursorStyle, DispatchPhase, Div, DragMoveEvent, Edges,
-    Element, ElementId, EmptyView, Entity, FocusHandle, Focusable as _, GlobalElementId, Hitbox,
-    HitboxBehavior, Hsla, InspectorElementId, InteractiveElement as _, IntoElement, KeyBinding,
-    KeyDownEvent, LayoutId, MouseButton, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, TextLayout,
-    TextStyleRefinement, Transformation, WeakEntity, Window, accesskit::Role, canvas, deferred, div,
-    percentage, prelude::FluentBuilder as _, px, relative, rems, transparent_black,
+    Action, Along, Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Axis,
+    BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, DispatchPhase, Div,
+    DragMoveEvent, Edges, Element, ElementId, EmptyView, Entity, FocusHandle, Focusable as _,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, InteractiveElement as _,
+    IntoElement, KeyBinding, KeyDownEvent, LayoutId, MouseButton, MouseMoveEvent, MouseUpEvent,
+    NoAction, PaintQuad, ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledText,
+    Subscription, TextLayout, TextStyleRefinement, Transformation, WeakEntity, Window,
+    accesskit::Role, canvas, deferred, div, percentage, prelude::FluentBuilder as _, px, relative,
+    rems, transparent_black,
 };
 use js_sys::Function;
 use serde::{Deserialize, Serialize};
@@ -40,13 +42,15 @@ use wasm_bindgen::JsValue;
 use crate::{
     DETAIL_PANE_MAX_WIDTH_REMS,
     archive::{
-        RequestDates, RequestList, SavedRequestEntry, SavedRequestPreview, SavedRequestsPane,
+        ArchiveConfirmDialog, RequestDates, RequestList, SavedRequestEntry, SavedRequestPreview,
+        SavedRequestsPane,
     },
-    body_toolbar::BodyAction,
+    body_toolbar::{BodyAction, toolbar_button_style},
     buttons::{
-        action_button, checked_menu_item, field_button, field_button_icon, field_button_label,
-        small_icon,
+        ARCHIVE_ICON, action_button, checked_menu_item, field_button, field_button_icon,
+        field_button_label, small_icon,
     },
+    info_dialogs::{InfoDialog, InfoDialogPage, is_mac_platform},
     palette,
     query::url_with_default_scheme,
     request_defaults::{
@@ -54,16 +58,28 @@ use crate::{
         request_settings_controls, set_timeout_input, timeout_input, timeout_seconds,
     },
     request_fields::{RequestFields, SavedHeaders},
+    request_tags::{
+        PopoverAnchor, RequestTag, TagCatalog, TagColorPicker, TagCreator, normalize_hex_color,
+        parse_tag_color, tag_foreground,
+    },
     response_headers::ResponseHeaders,
     search_panel::EditorSearchPanel,
+    tags_view::{OpenTabRecord, TagGroup, TagsView, build_tag_groups},
     timeline_foregrounds,
     tree_sitter_highlighter::{ParseSnapshot, SyntaxEditHandler, TreeSitterHighlighter},
     workspace_tab_foreground,
     workspace_tabs::{
-        NEW_TAB_WIDTH, RenameTab, TAB_GAP, TAB_STRIP_PADDING, TabColor, TabSlot, default_tab_name,
+        NEW_TAB_WIDTH, TAB_GAP, TAB_STRIP_PADDING, TabColor, TabSlot, default_tab_name,
         duplicate_tab_name, visible_tab_slots,
     },
 };
+
+const EDIT_ICON: &[u8] = include_bytes!("../../../assets/icons/edit.svg");
+const PALETTE_ICON: &[u8] = include_bytes!("../../../assets/icons/palette.svg");
+const MORE_VERTICAL_ICON: &[u8] = include_bytes!("../../../assets/icons/more-vertical.svg");
+const PLUS_ICON: &[u8] = include_bytes!("../../../assets/icons/plus.svg");
+const DELETE_ICON: &[u8] = include_bytes!("../../../assets/icons/delete.svg");
+const CHECK_ICON: &[u8] = include_bytes!("../../../assets/icons/check.svg");
 
 const RESPONSE_TABS: &[&str] = &["Response", "Headers", "Cookies", "Timeline"];
 const DEFAULT_REQUEST_FRACTION: f32 = 0.515;
@@ -73,9 +89,124 @@ const PANE_SPACING_REMS: f32 = 0.5;
 const REQUEST_PANE_CONTEXT: &str = "HttpRequestPane";
 const TIMELINE_CONTEXT: &str = "ResponseTimeline";
 
-gpui_kit::actions!(http_client, [SendRequest]);
+gpui_kit::actions!(
+    http_client,
+    [
+        SendRequest,
+        OpenBodyReplace,
+        NextBodySearchMatch,
+        PreviousBodySearchMatch,
+        OpenBodyFile,
+        DownloadBodyFile,
+        RepairBodyDocument,
+        IndentBodyDocument,
+        ConvertBodyToJson,
+        CollapseAllBodyScopes,
+        ExpandAllBodyScopes,
+        CollapseChildBodyScopes,
+        ExpandChildBodyScopes,
+        DuplicateBodySelection,
+    ]
+);
+
+fn accelerator(cx: &mut App, key: &str, action: impl Action + Clone, context: &str) {
+    // GPUI displays the last matching binding in menus. Prefer the modifier
+    // for the browser's platform while keeping both accelerators available.
+    let modifiers = if is_mac_platform() {
+        ["ctrl", "cmd"]
+    } else {
+        ["cmd", "ctrl"]
+    };
+    cx.bind_keys(modifiers.map(|modifier| {
+        KeyBinding::new(&format!("{modifier}-{key}"), action.clone(), Some(context))
+    }));
+}
 
 pub(super) fn bind_keys(cx: &mut App) {
+    use gpui_kit::base::input::*;
+
+    accelerator(cx, "f", Search, "JsonBodyEditor");
+    accelerator(cx, "r", OpenBodyReplace, "JsonBodyEditor");
+    accelerator(cx, "o", OpenBodyFile, "JsonBodyEditor");
+    accelerator(cx, "s", DownloadBodyFile, "JsonBodyEditor");
+    accelerator(cx, "b", RepairBodyDocument, "JsonBodyEditor");
+    accelerator(cx, "i", IndentBodyDocument, "JsonBodyEditor");
+    accelerator(cx, "j", ConvertBodyToJson, "JsonBodyEditor");
+    accelerator(cx, "shift--", CollapseAllBodyScopes, "JsonBodyEditor");
+    accelerator(cx, "shift-+", ExpandAllBodyScopes, "JsonBodyEditor");
+    accelerator(cx, "-", CollapseChildBodyScopes, "JsonBodyEditor");
+    accelerator(cx, "+", ExpandChildBodyScopes, "JsonBodyEditor");
+    accelerator(cx, "shift-_", CollapseAllBodyScopes, "JsonBodyEditor");
+    accelerator(cx, "shift-=", ExpandAllBodyScopes, "JsonBodyEditor");
+    accelerator(cx, "=", ExpandChildBodyScopes, "JsonBodyEditor");
+    accelerator(cx, "d", DuplicateBodySelection, "JsonBodyDocument");
+    cx.bind_keys([
+        KeyBinding::new("f3", NextBodySearchMatch, Some("JsonBodyEditor")),
+        KeyBinding::new("shift-f3", PreviousBodySearchMatch, Some("JsonBodyEditor")),
+    ]);
+
+    accelerator(cx, "k", Cut, "Input");
+    accelerator(cx, "u", Paste, "Input");
+    accelerator(cx, "a", SelectAll, "Input");
+    accelerator(cx, "c", Copy, "Input");
+    accelerator(cx, "x", Cut, "Input");
+    accelerator(cx, "v", Paste, "Input");
+    accelerator(cx, "z", Undo, "Input");
+    accelerator(cx, "y", Redo, "Input");
+    accelerator(cx, "shift-z", Redo, "Input");
+    accelerator(
+        cx,
+        "enter",
+        Enter {
+            secondary: true,
+            shift: false,
+        },
+        "Input",
+    );
+    accelerator(
+        cx,
+        "shift-enter",
+        Enter {
+            secondary: true,
+            shift: true,
+        },
+        "SearchField",
+    );
+    accelerator(cx, "[", NoAction, "Input");
+    accelerator(cx, "]", NoAction, "Input");
+    cx.bind_keys([
+        KeyBinding::new("alt-shift-up", AddCursorAbove, Some("Input")),
+        KeyBinding::new("alt-shift-down", AddCursorBelow, Some("Input")),
+        KeyBinding::new("escape", Escape, Some("JsonBodyEditor")),
+    ]);
+
+    if is_mac_platform() {
+        cx.bind_keys([
+            KeyBinding::new("cmd-left", MoveHome, Some("Input")),
+            KeyBinding::new("cmd-right", MoveEnd, Some("Input")),
+            KeyBinding::new("cmd-up", MoveToStart, Some("Input")),
+            KeyBinding::new("cmd-down", MoveToEnd, Some("Input")),
+            KeyBinding::new("cmd-home", MoveToStart, Some("Input")),
+            KeyBinding::new("cmd-end", MoveToEnd, Some("Input")),
+            KeyBinding::new("cmd-shift-left", SelectToStartOfLine, Some("Input")),
+            KeyBinding::new("cmd-shift-right", SelectToEndOfLine, Some("Input")),
+            KeyBinding::new("cmd-shift-up", SelectToStart, Some("Input")),
+            KeyBinding::new("cmd-shift-down", SelectToEnd, Some("Input")),
+            KeyBinding::new("cmd-shift-home", SelectToStart, Some("Input")),
+            KeyBinding::new("cmd-shift-end", SelectToEnd, Some("Input")),
+            KeyBinding::new("alt-left", MoveToPreviousWord, Some("Input")),
+            KeyBinding::new("alt-right", MoveToNextWord, Some("Input")),
+            KeyBinding::new("alt-shift-left", SelectToPreviousWordStart, Some("Input")),
+            KeyBinding::new("alt-shift-right", SelectToNextWordEnd, Some("Input")),
+            KeyBinding::new("alt-backspace", DeleteToPreviousWordStart, Some("Input")),
+            KeyBinding::new("alt-delete", DeleteToNextWordEnd, Some("Input")),
+            KeyBinding::new("cmd-backspace", DeleteToBeginningOfLine, Some("Input")),
+            KeyBinding::new("cmd-delete", DeleteToEndOfLine, Some("Input")),
+            KeyBinding::new("cmd-alt-up", AddCursorAbove, Some("Input")),
+            KeyBinding::new("cmd-alt-down", AddCursorBelow, Some("Input")),
+        ]);
+    }
+
     cx.bind_keys([
         KeyBinding::new("ctrl-enter", SendRequest, Some(REQUEST_PANE_CONTEXT)),
         // Match at input depth too so the editor's secondary Enter binding cannot win.
@@ -274,6 +405,8 @@ pub(super) struct ArchivedRequest {
     request: Request,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<SharedString>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<RequestTag>,
     #[serde(flatten)]
     dates: RequestDates,
 }
@@ -282,6 +415,7 @@ enum RequestSource {
     Preview(Preview),
     Archive {
         request: Request,
+        tags: Vec<RequestTag>,
         text: String,
         dates: RequestDates,
     },
@@ -302,6 +436,8 @@ struct SavedRequest {
     follow_redirects_inherited: bool,
     #[serde(default)]
     convert_json_on_send: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<RequestTag>,
     url_encoded: String,
     multipart: String,
     text: String,
@@ -714,6 +850,7 @@ struct Response {
 }
 
 struct JsonBody {
+    focus: FocusHandle,
     editor: Entity<EditorState>,
     search: Entity<EditorSearchPanel>,
     syntax: Rc<RefCell<ParseSnapshot>>,
@@ -725,6 +862,7 @@ struct JsonBody {
 impl JsonBody {
     fn new(on_edit: Option<SyntaxEditHandler>, window: &mut Window, cx: &mut App) -> Self {
         let editable = on_edit.is_some();
+        let focus = cx.focus_handle();
         let syntax = Rc::new(RefCell::new(ParseSnapshot::default()));
         syntax.borrow_mut().prepare_open();
         let snapshot = syntax.clone();
@@ -758,6 +896,7 @@ impl JsonBody {
         });
         let search = EditorSearchPanel::new(&editor, editable, window, cx);
         Self {
+            focus,
             editor,
             search,
             syntax,
@@ -875,7 +1014,68 @@ fn editor_busy_spinner(label: &'static str, palette: &palette::Palette, cx: &App
         .into_any_element()
 }
 
+struct InlineTextEdit {
+    input: Entity<InputState>,
+    previous_focus: Option<FocusHandle>,
+    _subscription: Subscription,
+}
+
+impl InlineTextEdit {
+    fn new(
+        value: SharedString,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<HttpClient>,
+        on_blur: impl Fn(&mut HttpClient, &mut Window, &mut Context<HttpClient>) + 'static,
+    ) -> Self {
+        let previous_focus = window.focused(cx);
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(value)
+        });
+        let focus = input.read(cx).focus_handle(cx);
+        let field = input.downgrade();
+        window.on_next_frame(move |window, cx| {
+            focus.focus(window, cx);
+            let _ = field.update(cx, |input, cx| input.select_all(window, cx));
+        });
+        let subscription = cx.subscribe_in(&input, window, move |this, _, event, window, cx| {
+            if matches!(event, InputEvent::Blur) {
+                on_blur(this, window, cx);
+            }
+        });
+        Self {
+            input,
+            previous_focus,
+            _subscription: subscription,
+        }
+    }
+
+    fn restore_focus(&self, fallback: &FocusHandle, window: &mut Window, cx: &mut App) {
+        self.previous_focus
+            .as_ref()
+            .unwrap_or(fallback)
+            .focus(window, cx);
+    }
+}
+
+struct RequestTagItem {
+    id: u64,
+    tag: RequestTag,
+}
+
 pub(super) struct HttpClient {
+    workspace: WeakEntity<Workspace>,
+    tag_catalog: Entity<TagCatalog>,
+    name: Option<SharedString>,
+    name_edit: Option<InlineTextEdit>,
+    tags: Vec<RequestTagItem>,
+    next_tag_id: u64,
+    tag_rename: Option<(u64, InlineTextEdit)>,
+    tag_color_picker: Option<u64>,
+    tag_color_picker_epoch: u64,
+    tag_creator_epoch: u64,
     dates: RequestDates,
     method: HttpMethod,
     url: Entity<InputState>,
@@ -924,6 +1124,7 @@ pub(super) struct HttpClient {
     _timeout_subscription: Subscription,
     _pane_layout_subscription: Subscription,
     _request_paste_subscription: Subscription,
+    _tag_catalog_subscription: Subscription,
 }
 
 impl HttpClient {
@@ -931,6 +1132,9 @@ impl HttpClient {
         window: &mut Window,
         cx: &mut Context<Self>,
         tab_id: u32,
+        workspace: WeakEntity<Workspace>,
+        tag_catalog: Entity<TagCatalog>,
+        name: Option<SharedString>,
         callbacks: &ClientCallbacks,
         source: RequestSource,
         defaults: &RequestDefaults,
@@ -939,6 +1143,7 @@ impl HttpClient {
     ) -> Self {
         let mut session = None;
         let mut convert_json_on_send = None;
+        let mut initial_tags = Vec::new();
         let restored = !matches!(source, RequestSource::Preview(_));
         let dates = match &source {
             RequestSource::Preview(_) => RequestDates::new_request(),
@@ -967,8 +1172,14 @@ impl HttpClient {
                         String::new(),
                     )
                 }
-                RequestSource::Archive { request, text, .. } => {
+                RequestSource::Archive {
+                    request,
+                    tags,
+                    text,
+                    ..
+                } => {
                     convert_json_on_send = request.convert_json_on_send;
+                    initial_tags = tags;
                     (
                         request.method,
                         request.url,
@@ -981,6 +1192,7 @@ impl HttpClient {
                 }
                 RequestSource::Session(saved) => {
                     convert_json_on_send = saved.convert_json_on_send;
+                    initial_tags = saved.tags.clone();
                     let initial = (
                         saved.method,
                         saved.url.clone(),
@@ -1100,8 +1312,39 @@ impl HttpClient {
             font_family: Some(cx.theme().font_family.clone()),
             ..Default::default()
         };
+        let mut next_tag_id = 0u64;
+        let tags = {
+            let catalog = tag_catalog.read(cx);
+            initial_tags
+                .into_iter()
+                .map(|mut tag| {
+                    if let Some(color) = catalog
+                        .color_for(&tag.name)
+                        .or_else(|| normalize_hex_color(&tag.color))
+                    {
+                        tag.color = color;
+                    }
+                    let id = next_tag_id;
+                    next_tag_id += 1;
+                    RequestTagItem { id, tag }
+                })
+                .collect()
+        };
+        let tag_catalog_subscription = cx.observe(&tag_catalog, |this, catalog, cx| {
+            this.sync_tag_colors(&catalog, cx);
+        });
         let pane_layout_subscription = cx.observe(&pane_layout, |_, _, cx| cx.notify());
         Self {
+            workspace,
+            tag_catalog,
+            name,
+            name_edit: None,
+            tags,
+            next_tag_id,
+            tag_rename: None,
+            tag_color_picker: None,
+            tag_color_picker_epoch: 0,
+            tag_creator_epoch: 0,
             method,
             url,
             request,
@@ -1160,6 +1403,7 @@ impl HttpClient {
             _timeout_subscription: timeout_subscription,
             _pane_layout_subscription: pane_layout_subscription,
             _request_paste_subscription: request_paste_subscription,
+            _tag_catalog_subscription: tag_catalog_subscription,
         }
     }
 
@@ -1283,11 +1527,240 @@ impl HttpClient {
             follow_redirects: self.follow_redirects,
             follow_redirects_inherited: self.follow_redirects_inherited,
             convert_json_on_send: self.convert_json_on_send,
+            tags: self.saved_tags(),
             url_encoded: self.url_encoded_body.read(cx).value().to_string(),
             multipart: self.multipart_body.read(cx).value().to_string(),
             text: self.text_body.read(cx).value().to_string(),
             selected_panel: self.request_tab,
         }
+    }
+
+    pub(super) fn display_name(&self) -> SharedString {
+        self.name
+            .clone()
+            .unwrap_or_else(|| default_tab_name(self.tab_id))
+    }
+
+    fn saved_tags(&self) -> Vec<RequestTag> {
+        self.tags.iter().map(|item| item.tag.clone()).collect()
+    }
+
+    fn commit_inline_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_name_edit(true, false, window, cx);
+        self.finish_tag_rename(true, false, window, cx);
+    }
+
+    fn notify_workspace(&self, cx: &mut App) {
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn begin_name_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.archiving || self.name_edit.is_some() {
+            return;
+        }
+        self.finish_tag_rename(true, false, window, cx);
+        self.tag_color_picker = None;
+        let current = self.display_name();
+        self.name_edit = Some(InlineTextEdit::new(
+            current,
+            "Request name",
+            window,
+            cx,
+            |this, window, cx| this.finish_name_edit(true, false, window, cx),
+        ));
+        cx.notify();
+    }
+
+    fn finish_name_edit(
+        &mut self,
+        apply: bool,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = self.name_edit.take() else {
+            return;
+        };
+        if apply {
+            let trimmed = edit.input.read(cx).value().trim().to_owned();
+            let next = (!trimmed.is_empty() && trimmed != default_tab_name(self.tab_id))
+                .then(|| SharedString::from(trimmed));
+            if self.name != next {
+                self.name = next;
+                self.notify_workspace(cx);
+            }
+        }
+        if restore_focus {
+            edit.restore_focus(&self.url.read(cx).focus_handle(cx), window, cx);
+        }
+        cx.notify();
+    }
+
+    fn sync_tag_colors(&mut self, catalog: &Entity<TagCatalog>, cx: &mut Context<Self>) {
+        let changed = {
+            let catalog = catalog.read(cx);
+            let mut changed = false;
+            for item in &mut self.tags {
+                if let Some(color) = catalog.color_for(&item.tag.name)
+                    && !item.tag.color.eq_ignore_ascii_case(&color)
+                {
+                    item.tag.color = color;
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn add_tag(&mut self, tag: RequestTag, cx: &mut Context<Self>) {
+        let name = tag.name.trim();
+        if name.is_empty()
+            || self
+                .tags
+                .iter()
+                .any(|existing| existing.tag.name.eq_ignore_ascii_case(name))
+        {
+            return;
+        }
+        let normalized = if let Some(existing) = self.tag_catalog.read(cx).find(name).cloned() {
+            existing
+        } else {
+            let color = normalize_hex_color(&tag.color).unwrap_or_else(|| {
+                let attached = self.saved_tags();
+                self.tag_catalog.read(cx).next_default_color(&attached)
+            });
+            let created = RequestTag {
+                name: name.to_owned().into(),
+                color,
+            };
+            self.tag_catalog
+                .update(cx, |catalog, cx| catalog.remember(&created, cx));
+            created
+        };
+        let id = self.next_tag_id;
+        self.next_tag_id += 1;
+        self.tags.push(RequestTagItem {
+            id,
+            tag: normalized,
+        });
+        cx.notify();
+    }
+
+    fn begin_tag_rename(&mut self, tag_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_inline_edits(window, cx);
+        self.tag_color_picker = None;
+        let Some(current) = self
+            .tags
+            .iter()
+            .find(|item| item.id == tag_id)
+            .map(|item| item.tag.name.clone())
+        else {
+            return;
+        };
+        self.tag_rename = Some((
+            tag_id,
+            InlineTextEdit::new(current, "Tag name", window, cx, |this, window, cx| {
+                this.finish_tag_rename(true, false, window, cx);
+            }),
+        ));
+        cx.notify();
+    }
+
+    fn finish_tag_rename(
+        &mut self,
+        apply: bool,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((tag_id, edit)) = self.tag_rename.take() else {
+            return;
+        };
+        let mut renamed = false;
+        if apply {
+            let trimmed = edit.input.read(cx).value().trim().to_owned();
+            let duplicate = !trimmed.is_empty()
+                && self
+                    .tags
+                    .iter()
+                    .any(|item| item.id != tag_id && item.tag.name.eq_ignore_ascii_case(&trimmed));
+            if !trimmed.is_empty() && !duplicate {
+                let existing = self.tag_catalog.read(cx).find(&trimmed).cloned();
+                let mut register = None;
+                if let Some(item) = self.tags.iter_mut().find(|item| item.id == tag_id) {
+                    let same_tag = item.tag.name.eq_ignore_ascii_case(&trimmed);
+                    if !same_tag && let Some(existing) = existing {
+                        item.tag = existing;
+                        renamed = true;
+                    } else if item.tag.name.as_ref() != trimmed {
+                        item.tag.name = trimmed.into();
+                        register = Some(item.tag.clone());
+                        renamed = true;
+                    }
+                }
+                if let Some(updated) = register {
+                    self.tag_catalog
+                        .update(cx, |catalog, cx| catalog.remember(&updated, cx));
+                }
+            }
+        }
+        if restore_focus {
+            edit.restore_focus(&self.url.read(cx).focus_handle(cx), window, cx);
+        }
+        cx.notify();
+        if renamed {
+            let workspace = self.workspace.clone();
+            window.defer(cx, move |_, cx| {
+                if let Some(workspace) = workspace.upgrade() {
+                    workspace.update(cx, |workspace, cx| workspace.prune_unused_tags(cx));
+                }
+            });
+        }
+    }
+
+    fn open_tag_color_picker(&mut self, tag_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_inline_edits(window, cx);
+        if self.tags.iter().any(|item| item.id == tag_id) {
+            self.tag_color_picker = Some(tag_id);
+            self.tag_color_picker_epoch = self.tag_color_picker_epoch.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    fn set_tag_color(&mut self, tag_id: u64, color: SharedString, cx: &mut Context<Self>) {
+        self.tag_color_picker = None;
+        if let Some(tag_name) = self
+            .tags
+            .iter()
+            .find(|item| item.id == tag_id)
+            .map(|item| item.tag.name.clone())
+            && let Some(hex) = self
+                .tag_catalog
+                .update(cx, |catalog, cx| catalog.set_color(&tag_name, color, cx))
+        {
+            for item in &mut self.tags {
+                if item.tag.name.eq_ignore_ascii_case(&tag_name) {
+                    item.tag.color = hex.clone();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn delete_tag(&mut self, tag_id: u64, cx: &mut Context<Self>) {
+        if self.tag_rename.as_ref().is_some_and(|(id, _)| *id == tag_id) {
+            self.tag_rename = None;
+        }
+        if self.tag_color_picker == Some(tag_id) {
+            self.tag_color_picker = None;
+        }
+        self.tags.retain(|item| item.id != tag_id);
+        cx.notify();
     }
 
     pub(super) fn mark_request_run(&mut self) {
@@ -1399,6 +1872,102 @@ impl HttpClient {
         } else {
             &mut self.request
         }
+    }
+
+    fn request_json_visible(&self) -> bool {
+        self.request_tab == RequestTab::Body && self.body_format == BodyFormat::Json
+    }
+
+    fn response_json_visible(&self) -> bool {
+        self.response_tab == 0
+            && self.response.as_ref().is_some_and(|response| {
+                !self.response_loading
+                    && response.bytes > 0
+                    && matches!(response.format, ResponseFormat::Json)
+            })
+    }
+
+    fn body_shortcut_action(&self, response: bool, key: &str, shift: bool) -> Option<BodyAction> {
+        use BodyAction::*;
+        match (key, shift) {
+            ("f", false) => Some(Search),
+            ("s", false) => Some(Download),
+            ("-" | "_", true) => Some(CollapseAll),
+            ("+" | "=", true) => Some(ExpandAll),
+            ("-", false) => Some(CollapseScope),
+            ("+" | "=", false) => Some(ExpandScope),
+            ("r", false) if !response => Some(Replace),
+            ("o", false) if !response => Some(Open),
+            ("b", false) if !response => Some(Repair),
+            ("i", false) if !response => Some(Indent),
+            ("j", false) if !response => Some(Convert),
+            _ => None,
+        }
+    }
+
+    pub(super) fn handle_editor_shortcut(
+        &mut self,
+        key: &str,
+        shift: bool,
+        repeat: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let request_focused =
+            self.request_json_visible() && self.request.focus.contains_focused(window, cx);
+        let response_focused = !request_focused
+            && self.response_json_visible()
+            && self.response_body.focus.contains_focused(window, cx);
+
+        if request_focused || response_focused {
+            let response = response_focused;
+            if let Some(action) = self.body_shortcut_action(response, key, shift) {
+                if !repeat {
+                    self.run_body_action(response, action, window, cx);
+                }
+                return true;
+            }
+            if key == "f3" {
+                if !repeat {
+                    self.body(response)
+                        .search
+                        .update(cx, |panel, cx| panel.navigate_match(shift, cx));
+                }
+                return true;
+            }
+            if !response
+                && (key, shift) == ("d", false)
+                && self
+                    .request
+                    .editor
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            {
+                if !repeat && !self.request_loading && !self.request.converting {
+                    self.request.editor.update(cx, |editor, cx| {
+                        if editor.is_editable() {
+                            editor.duplicate_selection(window, cx);
+                        }
+                    });
+                }
+                return true;
+            }
+            return false;
+        }
+
+        if (key, shift) == ("f", false) {
+            if !repeat {
+                if self.request_json_visible() {
+                    self.run_body_action(false, BodyAction::Search, window, cx);
+                } else if self.response_json_visible() {
+                    self.run_body_action(true, BodyAction::Search, window, cx);
+                }
+            }
+            return true;
+        }
+
+        false
     }
 
     pub(super) fn prepare_body(&mut self, response: bool, id: u32, view: String, cx: &App) {
@@ -1626,11 +2195,7 @@ impl HttpClient {
                     if !editor.is_editable() {
                         return;
                     }
-                    let current = editor.text().to_string();
-                    let formatted = crate::json5_format::auto_indent(&current, 2);
-                    if formatted != current {
-                        editor.replace_all(formatted, window, cx);
-                    }
+                    crate::cursor_preservation::indent_document(editor, 2, window, cx);
                     editor.focus(window, cx);
                 });
                 cx.notify();
@@ -1693,10 +2258,11 @@ impl HttpClient {
                 .update(cx, |editor, cx| editor.set_readonly(false, cx));
             if error.is_empty() {
                 if body.syntax.borrow().revision == revision {
-                    if !(body.editor.read(cx).text().len() == 0 && content.is_empty()) {
-                        body.editor
-                            .update(cx, |editor, cx| editor.replace_all(content, window, cx));
-                    }
+                    body.editor.update(cx, |editor, cx| {
+                        crate::cursor_preservation::apply_converted_json(
+                            editor, content, window, cx,
+                        );
+                    });
                 } else {
                     error = "Body changed during conversion. Try again.".into();
                 }
@@ -1704,6 +2270,536 @@ impl HttpClient {
         }
         body.error = (!error.is_empty()).then(|| error.into());
         cx.notify();
+    }
+
+    fn request_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let palette = palette::get(cx);
+        let foreground = workspace_tab_foreground();
+        let header_button_style = ButtonCustomVariant::new(cx)
+            .foreground(foreground)
+            .hover(foreground.opacity(0.12))
+            .active(foreground.opacity(0.20));
+        let owner = cx.weak_entity();
+        let tab_id = self.tab_id;
+        let current_color = self.tab_color;
+        let archive_disabled = self.archiving || self.send_disabled();
+        let rename_disabled = self.archiving;
+
+        let name_control = if let Some(edit) = &self.name_edit {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_7()
+                .flex()
+                .items_center()
+                .bg(palette.background)
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.65))
+                .rounded_sm()
+                .capture_action(cx.listener(|this, _: &Enter, window, cx| {
+                    cx.stop_propagation();
+                    this.finish_name_edit(true, true, window, cx);
+                }))
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        this.finish_name_edit(false, true, window, cx);
+                    }
+                }))
+                .child(
+                    Input::new(&edit.input)
+                        .with_size(Size::XSmall)
+                        .appearance(false)
+                        .bordered(false)
+                        .font_family(cx.theme().font_family.clone())
+                        .text_sm()
+                        .font_semibold()
+                        .aria_label("Request name")
+                        .px_1p5()
+                        .w_full(),
+                )
+                .into_any_element()
+        } else {
+            let name = self.display_name();
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .child(
+                    Button::new(("request-name-field", tab_id as usize))
+                        .custom(header_button_style)
+                        .cursor_pointer()
+                        .with_size(Size::Small)
+                        .rounded(ButtonRounded::Small)
+                        .h_7()
+                        .px_1p5()
+                        .max_w_full()
+                        .min_w_0()
+                        .disabled(rename_disabled)
+                        .accessibility_label(format!("Request name, {name}"))
+                        .tooltip("Rename request")
+                        .child(div().min_w_0().truncate().text_sm().font_semibold().child(name))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.begin_name_edit(window, cx)),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        let color_owner = owner.clone();
+        let archive_owner = owner.clone();
+        let archive_workspace = self.workspace.clone();
+        let name_row = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(rems(1.75))
+            .mb_1()
+            .child(name_control)
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .child(
+                        Button::new(("request-rename-action", tab_id as usize))
+                            .custom(header_button_style)
+                            .cursor_pointer()
+                            .with_size(Size::Small)
+                            .rounded(ButtonRounded::Small)
+                            .size_6()
+                            .p_0()
+                            .disabled(rename_disabled)
+                            .icon(
+                                Icon::default()
+                                    .data(EDIT_ICON)
+                                    .with_size(Size::Small)
+                                    .text_color(if rename_disabled {
+                                        foreground.opacity(0.45)
+                                    } else {
+                                        foreground
+                                    }),
+                            )
+                            .tooltip("Rename")
+                            .accessibility_label("Rename request")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.begin_name_edit(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new(("request-color-action", tab_id as usize))
+                            .custom(header_button_style)
+                            .cursor_pointer()
+                            .with_size(Size::Small)
+                            .rounded(ButtonRounded::Small)
+                            .size_6()
+                            .p_0()
+                            .icon(
+                                Icon::default()
+                                    .data(PALETTE_ICON)
+                                    .with_size(Size::Small)
+                                    .text_color(foreground),
+                            )
+                            .tooltip("Change color")
+                            .accessibility_label("Change request color")
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                                let menu_owner = color_owner.clone();
+                                TabColor::all().fold(menu.with_size(Size::Small), |menu, color| {
+                                    let pick_owner = menu_owner.clone();
+                                    let option = PopupMenuItem::element(move |_, _| {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .size_3()
+                                                    .rounded_sm()
+                                                    .bg(color.background()),
+                                            )
+                                            .child(color.name())
+                                    })
+                                    .checked(color == current_color);
+                                    let option = if color == current_color {
+                                        option.icon(Icon::default().data(CHECK_ICON))
+                                    } else {
+                                        option
+                                    };
+                                    menu.item(option.on_click(move |_, _, cx| {
+                                        let _ = pick_owner.update(cx, |this, cx| {
+                                            if this.tab_color != color {
+                                                this.tab_color = color;
+                                                this.notify_workspace(cx);
+                                                cx.notify();
+                                            }
+                                        });
+                                    }))
+                                })
+                            }),
+                    )
+                    .child(
+                        Button::new(("request-archive-action", tab_id as usize))
+                            .custom(header_button_style)
+                            .cursor_pointer()
+                            .with_size(Size::Small)
+                            .rounded(ButtonRounded::Small)
+                            .size_6()
+                            .p_0()
+                            .disabled(archive_disabled)
+                            .icon(
+                                Icon::default()
+                                    .data(ARCHIVE_ICON)
+                                    .with_size(Size::Small)
+                                    .text_color(if archive_disabled {
+                                        foreground.opacity(0.45)
+                                    } else {
+                                        foreground
+                                    }),
+                            )
+                            .tooltip("Archive")
+                            .accessibility_label("Archive request")
+                            .on_click(move |_, window, cx| {
+                                let _ = archive_owner.update(cx, |this, cx| {
+                                    this.commit_inline_edits(window, cx);
+                                    this.tag_color_picker = None;
+                                });
+                                if let Some(workspace) = archive_workspace.upgrade() {
+                                    workspace.update(cx, |workspace, cx| {
+                                        workspace.request_archive_tab(tab_id, window, cx);
+                                    });
+                                }
+                            }),
+                    ),
+            );
+
+        let tag_chips = self.tags.iter().map(|item| {
+            let tag_id = item.id;
+            let bg = parse_tag_color(&item.tag.color);
+            let fg = tag_foreground(bg);
+            let chip_id = ElementId::Name(SharedString::from(format!(
+                "request-tag-{tab_id}-{tag_id}"
+            )));
+            if let Some((_, rename_edit)) = self.tag_rename.as_ref().filter(|(id, _)| *id == tag_id)
+            {
+                return div()
+                    .id(chip_id)
+                    .h(rems(1.375))
+                    .w(rems(7.0))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pl_1p5()
+                    .pr_0p5()
+                    .bg(palette.background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded_sm()
+                    .capture_action(cx.listener(|this, _: &Enter, window, cx| {
+                        cx.stop_propagation();
+                        this.finish_tag_rename(true, true, window, cx);
+                    }))
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            this.finish_tag_rename(false, true, window, cx);
+                        }
+                    }))
+                    .child(div().size_2().flex_none().rounded_full().bg(bg))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&rename_edit.input)
+                                .with_size(Size::XSmall)
+                                .appearance(false)
+                                .bordered(false)
+                                .font_family(cx.theme().font_family.clone())
+                                .aria_label("Rename tag")
+                                .w_full(),
+                        ),
+                    )
+                    .into_any_element();
+            }
+
+            let tag_label = item.tag.name.clone();
+            let current_hex = item.tag.color.clone();
+            let picker_open = self.tag_color_picker == Some(tag_id);
+            let picker_epoch = self.tag_color_picker_epoch;
+            let label_id = ElementId::Name(SharedString::from(format!(
+                "request-tag-open-{tab_id}-{tag_id}"
+            )));
+            let menu_id = ElementId::Name(SharedString::from(format!(
+                "request-tag-menu-{tab_id}-{tag_id}"
+            )));
+            let popover_id = ElementId::Name(SharedString::from(format!(
+                "request-tag-color-{tab_id}-{tag_id}"
+            )));
+            let open_tag_owner = owner.clone();
+            let open_tag_workspace = self.workspace.clone();
+            let click_tag = tag_label.clone();
+            let menu_owner = owner.clone();
+            let picker_owner = owner.clone();
+            let close_owner = owner.clone();
+
+            div()
+                .id(chip_id)
+                .relative()
+                .flex()
+                .items_center()
+                .gap_0p5()
+                .h(rems(1.375))
+                .pl_0p5()
+                .pr_0p5()
+                .rounded_sm()
+                .bg(bg)
+                .text_color(fg)
+                .border_1()
+                .border_color(fg.opacity(0.18))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w_0()
+                        .child(
+                            Popover::new(popover_id)
+                                .anchor(Anchor::TopLeft)
+                                .p_2p5()
+                                .open(picker_open)
+                                .trigger(PopoverAnchor::new())
+                                .trigger_style(StyleRefinement::default().h_full().w_0())
+                                .on_open_change(move |open, _, cx| {
+                                    if !*open {
+                                        let _ = close_owner.update(cx, |this, cx| {
+                                            if this.tag_color_picker == Some(tag_id) {
+                                                this.tag_color_picker = None;
+                                                cx.notify();
+                                            }
+                                        });
+                                    }
+                                })
+                                .content(move |_, window, cx| {
+                                    let popover = cx.weak_entity();
+                                    let owner = picker_owner.clone();
+                                    let initial = current_hex.clone();
+                                    let state_key = ElementId::Name(SharedString::from(format!(
+                                        "tag-color-picker-{tab_id}-{tag_id}-{picker_epoch}"
+                                    )));
+                                    window.use_keyed_state(state_key, cx, move |window, cx| {
+                                        TagColorPicker::new(
+                                            initial,
+                                            popover,
+                                            move |hex, _, cx| {
+                                                let _ = owner.update(cx, |this, cx| {
+                                                    this.set_tag_color(tag_id, hex, cx);
+                                                });
+                                            },
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                }),
+                        ),
+                )
+                .child(
+                    Button::new(label_id)
+                        .custom(
+                            ButtonCustomVariant::new(cx)
+                                .foreground(fg)
+                                .hover(fg.opacity(0.12))
+                                .active(fg.opacity(0.20)),
+                        )
+                        .cursor_pointer()
+                        .with_size(Size::XSmall)
+                        .rounded(ButtonRounded::Small)
+                        .h_full()
+                        .px_1p5()
+                        .py_0()
+                        .tooltip(format!("Show requests tagged {tag_label}"))
+                        .accessibility_label(format!("View tag {tag_label}"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .line_height(rems(1.0))
+                                .max_w(rems(12.))
+                                .truncate()
+                                .child(tag_label.clone()),
+                        )
+                        .on_click(move |_, window, cx| {
+                            let _ = open_tag_owner.update(cx, |this, cx| {
+                                this.commit_inline_edits(window, cx);
+                                this.tag_color_picker = None;
+                            });
+                            if let Some(workspace) = open_tag_workspace.upgrade() {
+                                workspace.update(cx, |workspace, cx| {
+                                    workspace.open_tags_view(Some(click_tag.clone()), window, cx);
+                                });
+                            }
+                        }),
+                )
+                .child(
+                    Button::new(menu_id)
+                        .custom(
+                            ButtonCustomVariant::new(cx)
+                                .foreground(fg)
+                                .hover(fg.opacity(0.16))
+                                .active(fg.opacity(0.24)),
+                        )
+                        .cursor_pointer()
+                        .with_size(Size::XSmall)
+                        .rounded(ButtonRounded::Small)
+                        .size_4()
+                        .p_0()
+                        .icon(
+                            Icon::default()
+                                .data(MORE_VERTICAL_ICON)
+                                .with_size(Size::XSmall)
+                                .text_color(fg),
+                        )
+                        .tooltip("Tag actions")
+                        .accessibility_label(format!("Actions for tag {tag_label}"))
+                        .dropdown_menu_with_anchor(Anchor::TopRight, {
+                            let menu_workspace = self.workspace.clone();
+                            move |menu, _, _| {
+                                let rename_owner = menu_owner.clone();
+                                let color_owner = menu_owner.clone();
+                                let delete_owner = menu_owner.clone();
+                                let delete_workspace = menu_workspace.clone();
+                                menu.with_size(Size::Small)
+                                    .item(
+                                        PopupMenuItem::new("Rename")
+                                            .icon(Icon::default().data(EDIT_ICON))
+                                            .on_click(move |_, window, cx| {
+                                                let owner = rename_owner.clone();
+                                                window.defer(cx, move |window, cx| {
+                                                    let _ = owner.update(cx, |this, cx| {
+                                                        this.begin_tag_rename(tag_id, window, cx);
+                                                    });
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("Change color…")
+                                            .icon(Icon::default().data(PALETTE_ICON))
+                                            .on_click(move |_, window, cx| {
+                                                let owner = color_owner.clone();
+                                                window.defer(cx, move |window, cx| {
+                                                    let _ = owner.update(cx, |this, cx| {
+                                                        this.open_tag_color_picker(
+                                                            tag_id, window, cx,
+                                                        );
+                                                    });
+                                                });
+                                            }),
+                                    )
+                                    .separator()
+                                    .item(
+                                        PopupMenuItem::new("Delete")
+                                            .danger()
+                                            .icon(Icon::default().data(DELETE_ICON))
+                                            .on_click(move |_, _, cx| {
+                                                let _ = delete_owner.update(cx, |this, cx| {
+                                                    this.delete_tag(tag_id, cx);
+                                                });
+                                                if let Some(workspace) =
+                                                    delete_workspace.upgrade()
+                                                {
+                                                    workspace.update(cx, |workspace, cx| {
+                                                        workspace.prune_unused_tags(cx);
+                                                    });
+                                                }
+                                            }),
+                                    )
+                            }
+                        }),
+                )
+                .into_any_element()
+        });
+
+        let add_owner = owner.clone();
+        let reset_owner = owner.clone();
+        let catalog = self.tag_catalog.clone();
+        let attached = self.saved_tags();
+        let next_color = catalog.read(cx).next_default_color(&attached);
+        let creator_epoch = self.tag_creator_epoch;
+        let new_tag_popover = Popover::new(ElementId::Name(SharedString::from(format!(
+            "new-request-tag-popover-{tab_id}"
+        ))))
+        .anchor(Anchor::TopLeft)
+        .p_2()
+        .trigger(
+            Button::new(("new-request-tag", tab_id as usize))
+                .custom(header_button_style)
+                .cursor_pointer()
+                .with_size(Size::XSmall)
+                .rounded(ButtonRounded::Small)
+                .h(rems(1.375))
+                .px_1p5()
+                .gap_1()
+                .icon(
+                    Icon::default()
+                        .data(PLUS_ICON)
+                        .with_size(Size::XSmall)
+                        .text_color(foreground),
+                )
+                .label("New tag")
+                .accessibility_label("New tag"),
+        )
+        .on_open_change(move |open, _, cx| {
+            if !*open {
+                let _ = reset_owner.update(cx, |this, cx| {
+                    this.tag_creator_epoch = this.tag_creator_epoch.wrapping_add(1);
+                    cx.notify();
+                });
+            }
+        })
+        .content(move |_, window, cx| {
+            let popover = cx.weak_entity();
+            let owner = add_owner.clone();
+            let catalog = catalog.clone();
+            let attached = attached.clone();
+            let default_color = next_color.clone();
+            let state_key = ElementId::Name(SharedString::from(format!(
+                "tag-creator-{tab_id}-{creator_epoch}"
+            )));
+            window.use_keyed_state(state_key, cx, move |window, cx| {
+                TagCreator::new(
+                    catalog,
+                    attached,
+                    default_color,
+                    popover,
+                    move |tag, _, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.add_tag(tag, cx);
+                        });
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+
+        let tags_row = div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .mb_2()
+            .min_h(rems(1.375))
+            .children(tag_chips)
+            .child(new_tag_popover);
+
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .child(name_row)
+            .child(tags_row)
     }
 
     fn request_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2036,6 +3132,20 @@ impl HttpClient {
         .p_4()
     }
 
+    fn capture_body_shortcut<A: Action>(
+        pane: Stateful<Div>,
+        owner: WeakEntity<Self>,
+        response: bool,
+        action: BodyAction,
+    ) -> Stateful<Div> {
+        pane.capture_action(move |_: &A, window, cx| {
+            cx.stop_propagation();
+            let _ = owner.update(cx, |this, cx| {
+                this.run_body_action(response, action, window, cx);
+            });
+        })
+    }
+
     fn json_body_content(
         &self,
         response: bool,
@@ -2062,59 +3172,121 @@ impl HttpClient {
                     });
                 })
         };
-        let key_owner = owner.clone();
         let revert_owner = owner.clone();
         let search = body.search.clone();
+        let body_editor = body.editor.clone();
+        let next_search = search.clone();
+        let prev_search = search.clone();
         div()
             .id(if response {
                 "response-json-body"
             } else {
                 "request-json-body"
             })
+            .track_focus(&body.focus)
+            .key_context("JsonBodyEditor")
             .size_full()
             .min_h_0()
             .min_w_0()
             .flex()
             .flex_col()
-            .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                let key = event.keystroke.key.as_str();
-                let modifiers = event.keystroke.modifiers;
-                let handled = match key {
-                    "escape" => search.update(cx, |panel, cx| panel.dismiss(window, cx)),
-                    "f3" => {
-                        search.update(cx, |panel, cx| {
-                            panel.navigate_match(modifiers.shift, cx)
-                        });
-                        true
-                    }
-                    "b" if !response
-                        && (modifiers.control || modifiers.platform)
-                        && !modifiers.alt
-                        && !modifiers.shift =>
-                    {
-                        key_owner
-                            .update(cx, |this, cx| {
-                                this.run_body_action(false, Repair, window, cx);
-                            })
-                            .is_ok()
-                    }
-                    "i" if !response
-                        && (modifiers.control || modifiers.platform)
-                        && !modifiers.alt
-                        && !modifiers.shift =>
-                    {
-                        key_owner
-                            .update(cx, |this, cx| {
-                                this.run_body_action(false, Indent, window, cx);
-                            })
-                            .is_ok()
-                    }
-                    _ => false,
-                };
-                if handled {
-                    window.prevent_default();
+            .capture_action(move |_: &gpui_kit::base::input::Escape, window, cx| {
+                if search.update(cx, |panel, cx| panel.dismiss(window, cx)) {
                     cx.stop_propagation();
                 }
+            })
+            .map(|pane| {
+                Self::capture_body_shortcut::<gpui_kit::base::input::Search>(
+                    pane,
+                    owner.clone(),
+                    response,
+                    Search,
+                )
+            })
+            .capture_action(move |_: &NextBodySearchMatch, _, cx| {
+                cx.stop_propagation();
+                next_search.update(cx, |panel, cx| panel.navigate_match(false, cx));
+            })
+            .capture_action(move |_: &PreviousBodySearchMatch, _, cx| {
+                cx.stop_propagation();
+                prev_search.update(cx, |panel, cx| panel.navigate_match(true, cx));
+            })
+            .map(|pane| {
+                Self::capture_body_shortcut::<DownloadBodyFile>(
+                    pane,
+                    owner.clone(),
+                    response,
+                    Download,
+                )
+            })
+            .map(|pane| {
+                Self::capture_body_shortcut::<CollapseAllBodyScopes>(
+                    pane,
+                    owner.clone(),
+                    response,
+                    CollapseAll,
+                )
+            })
+            .map(|pane| {
+                Self::capture_body_shortcut::<ExpandAllBodyScopes>(
+                    pane,
+                    owner.clone(),
+                    response,
+                    ExpandAll,
+                )
+            })
+            .map(|pane| {
+                Self::capture_body_shortcut::<CollapseChildBodyScopes>(
+                    pane,
+                    owner.clone(),
+                    response,
+                    CollapseScope,
+                )
+            })
+            .map(|pane| {
+                Self::capture_body_shortcut::<ExpandChildBodyScopes>(
+                    pane,
+                    owner.clone(),
+                    response,
+                    ExpandScope,
+                )
+            })
+            .when(!response, |pane| {
+                pane.map(|pane| {
+                    Self::capture_body_shortcut::<OpenBodyReplace>(
+                        pane,
+                        owner.clone(),
+                        false,
+                        Replace,
+                    )
+                })
+                .map(|pane| {
+                    Self::capture_body_shortcut::<OpenBodyFile>(pane, owner.clone(), false, Open)
+                })
+                .map(|pane| {
+                    Self::capture_body_shortcut::<RepairBodyDocument>(
+                        pane,
+                        owner.clone(),
+                        false,
+                        Repair,
+                    )
+                })
+                .map(|pane| {
+                    Self::capture_body_shortcut::<IndentBodyDocument>(
+                        pane,
+                        owner.clone(),
+                        false,
+                        Indent,
+                    )
+                })
+                .map(|pane| {
+                    Self::capture_body_shortcut::<ConvertBodyToJson>(
+                        pane,
+                        owner.clone(),
+                        false,
+                        Convert,
+                    )
+                })
             })
             .child(
                 Toolbar::new(if response {
@@ -2176,7 +3348,42 @@ impl HttpClient {
                         .content(button(Indent))
                         .content(button(Convert))
                 })
-                .content(button(Download)),
+                .content(button(Download))
+                .when(!response, |toolbar| {
+                    let workspace = self.workspace.clone();
+                    toolbar.content(
+                        action_button("request-body-overflow", cx)
+                            .with_size(Size::Small)
+                            .custom(toolbar_button_style(cx))
+                            .icon(Icon::default().data(MORE_VERTICAL_ICON))
+                            .tooltip("More actions")
+                            .accessibility_label("More actions")
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+                                let workspace = workspace.clone();
+                                menu.with_size(Size::Small)
+                                    .min_w(window.rem_size() * 9.)
+                                    .item_colors(cx.theme().popover_foreground, cx.theme().selection)
+                                    .item(
+                                        info_menu_item(
+                                            include_bytes!("../../../assets/icons/keyboard.svg"),
+                                            "Keyboard Shortcuts",
+                                        )
+                                        .on_click(move |_, window, cx| {
+                                            let _ = workspace.update(cx, |_, cx| {
+                                                // Open after menu dismissal restores focus to its trigger.
+                                                cx.on_next_frame(window, move |workspace, window, cx| {
+                                                    workspace.open_info_dialog(
+                                                        InfoDialogPage::Shortcuts,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            });
+                                        }),
+                                    )
+                            }),
+                    )
+                }),
             )
             .child(body.search.clone())
             .when_some(body.error.clone(), |pane, error| {
@@ -2207,6 +3414,20 @@ impl HttpClient {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
+                    .when(!response, |pane| {
+                        pane.key_context("JsonBodyDocument").on_action(
+                            move |_: &DuplicateBodySelection, window, cx| {
+                                cx.stop_propagation();
+                                if !disabled {
+                                    body_editor.update(cx, |editor, cx| {
+                                        if editor.is_editable() {
+                                            editor.duplicate_selection(window, cx);
+                                        }
+                                    });
+                                }
+                            },
+                        )
+                    })
                     .child(body.render(response, loading, cx))
                     .when_some(busy_label, |pane, label| {
                         pane.child(editor_busy_spinner(label, palette, cx))
@@ -2607,6 +3828,7 @@ impl Render for HttpClient {
                     .flex_none()
                     .flex()
                     .flex_col()
+                    .child(self.request_header(cx))
                     .child(self.request_bar(cx))
                     .child(
                         self.editor_panel(false, cx)
@@ -2648,7 +3870,8 @@ impl Render for HttpClient {
                         window.prevent_default();
                         cx.stop_propagation();
                         this.resize_panes(this.request_fraction + delta, cx);
-                    })),
+                    }))
+                    .track_unfocused_cursor(),
             )
             .child(
                 div()
@@ -2713,7 +3936,6 @@ mod pane_split_tests {
 
 struct WorkspaceTab {
     id: u32,
-    name: Option<SharedString>,
     archive_id: Option<SharedString>,
     client: Entity<HttpClient>,
     archiving: bool,
@@ -2722,17 +3944,15 @@ struct WorkspaceTab {
 }
 
 impl WorkspaceTab {
-    fn display_name(&self) -> SharedString {
-        self.name
-            .clone()
-            .unwrap_or_else(|| default_tab_name(self.id))
+    fn display_name(&self, cx: &App) -> SharedString {
+        self.client.read(cx).display_name()
     }
 
     fn snapshot(&self, cx: &App) -> SavedTab {
         let client = self.client.read(cx);
         SavedTab {
             id: self.id,
-            name: self.name.clone(),
+            name: client.name.clone(),
             color: client.tab_color.index(),
             archive_id: self.archive_id.clone(),
             request: client.save_request(cx),
@@ -2776,16 +3996,23 @@ pub(super) struct Workspace {
     settings_dialog: Option<Entity<RequestDefaultsDialog>>,
     settings_previous_focus: Option<FocusHandle>,
     saved_requests: Option<Entity<SavedRequestsPane>>,
-    archive_icon: Arc<gpui_kit::Image>,
     saved_request_restore_in_progress: bool,
     saved_request_restore_tab: Option<u32>,
     saved_requests_previous_focus: Option<FocusHandle>,
-    tab_rename: Option<Entity<RenameTab>>,
-    rename_previous_focus: Option<FocusHandle>,
+    archive_confirm: Option<Entity<ArchiveConfirmDialog>>,
+    archive_confirm_previous_focus: Option<FocusHandle>,
+    tags_view: Option<Entity<TagsView>>,
+    tags_view_previous_focus: Option<FocusHandle>,
+    info_dialog: Option<Entity<InfoDialog>>,
+    info_previous_focus: Option<FocusHandle>,
+    sbom_url: SharedString,
+    notice_url: SharedString,
+    tag_catalog: Entity<TagCatalog>,
     colors_icon: Arc<gpui_kit::Image>,
 }
 
 impl Workspace {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2793,13 +4020,23 @@ impl Workspace {
         preview: Preview,
         defaults: RequestDefaults,
         persist_request_defaults: Function,
+        request_tags: String,
+        persist_request_tags: Function,
+        sbom_url: SharedString,
+        notice_url: SharedString,
     ) -> Self {
         let pane_layout = cx.new(|_| PaneLayout::Automatic);
+        let tag_catalog = cx.new(|_| TagCatalog::from_storage(&request_tags, persist_request_tags));
+        let workspace = cx.weak_entity();
+        let catalog = tag_catalog.clone();
         let first_tab = cx.new(|cx| {
             HttpClient::new(
                 window,
                 cx,
                 0,
+                workspace,
+                catalog,
+                None,
                 &callbacks,
                 RequestSource::Preview(preview),
                 &defaults,
@@ -2810,7 +4047,6 @@ impl Workspace {
         Self {
             tabs: vec![WorkspaceTab {
                 id: 0,
-                name: None,
                 archive_id: None,
                 _url_subscription: Self::subscribe_to_url(&first_tab, cx),
                 client: first_tab,
@@ -2829,15 +4065,18 @@ impl Workspace {
             settings_dialog: None,
             settings_previous_focus: None,
             saved_requests: None,
-            archive_icon: Arc::new(gpui_kit::Image::from_bytes(
-                gpui_kit::ImageFormat::Svg,
-                include_bytes!("../../../assets/icons/archive.svg").to_vec(),
-            )),
             saved_request_restore_in_progress: false,
             saved_request_restore_tab: None,
             saved_requests_previous_focus: None,
-            tab_rename: None,
-            rename_previous_focus: None,
+            archive_confirm: None,
+            archive_confirm_previous_focus: None,
+            tags_view: None,
+            tags_view_previous_focus: None,
+            info_dialog: None,
+            info_previous_focus: None,
+            sbom_url,
+            notice_url,
+            tag_catalog,
             colors_icon: Arc::new(gpui_kit::Image::from_bytes(
                 gpui_kit::ImageFormat::Svg,
                 include_bytes!("../../../assets/icons/colors.svg").to_vec(),
@@ -2897,47 +4136,10 @@ impl Workspace {
         cx.notify();
     }
 
-    fn open_tab_rename(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_dialog.is_some()
-            || self.saved_requests.is_some()
-            || self.tab_rename.is_some()
-        {
-            return;
-        }
-        let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
-            return;
-        };
-        let name = tab.display_name();
-        let owner = cx.weak_entity();
-        self.rename_previous_focus = window.focused(cx);
-        self.tab_rename = Some(cx.new(|cx| RenameTab::new(owner, id, name, window, cx)));
-        cx.notify();
-    }
-
-    pub(super) fn finish_tab_rename(
-        &mut self,
-        id: u32,
-        name: Option<SharedString>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(name) = name
-            && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
-        {
-            tab.name = (!name.is_empty() && name != default_tab_name(id)).then_some(name);
-        }
-        self.tab_rename = None;
-        if let Some(focus) = self.rename_previous_focus.take() {
-            focus.focus(window, cx);
-        }
-        cx.notify();
-    }
-
     fn tab_menu(
         owner: &WeakEntity<Self>,
         id: u32,
         menu: PopupMenu,
-        window: &mut Window,
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
         let Some(workspace) = owner.upgrade() else {
@@ -2949,56 +4151,14 @@ impl Workspace {
         };
         let archiving = tab.archiving;
         let client = tab.client.read(cx);
-        let archive_disabled = archiving || client.send_disabled();
         let duplicate_disabled = client.request_loading;
-        let current_color = client.tab_color;
         let any_archiving = tabs.iter().any(|tab| tab.archiving);
         let others_archiving = tabs.iter().any(|tab| tab.id != id && tab.archiving);
         let has_other_tabs = tabs.len() > 1;
         let (close_all, close_others) = (owner.clone(), owner.clone());
         let duplicate = owner.clone();
-        let (rename, colors, archive, close) =
-            (owner.clone(), owner.clone(), owner.clone(), owner.clone());
+        let close = owner.clone();
         menu.with_size(Size::Small)
-            .item(PopupMenuItem::new("Rename").disabled(archiving).on_click(
-                move |_, window, cx| {
-                    let owner = rename.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = owner.update(cx, |workspace, cx| {
-                            workspace.open_tab_rename(id, window, cx)
-                        });
-                    });
-                },
-            ))
-            .submenu("Change color", window, cx, move |menu, _, _| {
-                TabColor::all().fold(menu.with_size(Size::Small), |menu, color| {
-                    let owner = colors.clone();
-                    let option = PopupMenuItem::element(move |_, _| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().size_3().rounded_sm().bg(color.background()))
-                            .child(color.name())
-                    })
-                    .checked(color == current_color);
-                    let option = if color == current_color {
-                        option.icon(
-                            Icon::default().data(include_bytes!("../../../assets/icons/check.svg")),
-                        )
-                    } else {
-                        option
-                    };
-                    menu.item(option.on_click(move |_, _, cx| {
-                        let _ = owner.update(cx, |workspace, cx| {
-                            if let Some(tab) = workspace.tabs.iter().find(|tab| tab.id == id) {
-                                Self::set_tab_color(tab, color, cx);
-                                cx.notify();
-                            }
-                        });
-                    }))
-                })
-            })
             .item(
                 PopupMenuItem::new("Duplicate")
                     .disabled(duplicate_disabled)
@@ -3006,13 +4166,6 @@ impl Workspace {
                         let _ = duplicate.update(cx, |workspace, cx| {
                             workspace.duplicate_tab(id, window, cx);
                         });
-                    }),
-            )
-            .item(
-                PopupMenuItem::new("Archive")
-                    .disabled(archive_disabled)
-                    .on_click(move |_, _, cx| {
-                        let _ = archive.update(cx, |workspace, cx| workspace.archive_tab(id, cx));
                     }),
             )
             .item(
@@ -3070,8 +4223,38 @@ impl Workspace {
         }
     }
 
+    fn has_modal(&self) -> bool {
+        self.settings_dialog.is_some()
+            || self.saved_requests.is_some()
+            || self.archive_confirm.is_some()
+            || self.tags_view.is_some()
+            || self.info_dialog.is_some()
+    }
+
+    pub(super) fn handle_editor_shortcut(
+        &mut self,
+        key: &str,
+        shift: bool,
+        repeat: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.has_modal() {
+            return key == "f" && !shift;
+        }
+        self.tab(self.active_tab).is_some_and(|tab| {
+            tab.update(cx, |client, cx| {
+                client.handle_editor_shortcut(key, shift, repeat, window, cx)
+            })
+        })
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saved_requests.is_some() || self.tab_rename.is_some() {
+        if self.saved_requests.is_some()
+            || self.archive_confirm.is_some()
+            || self.tags_view.is_some()
+            || self.info_dialog.is_some()
+        {
             return;
         }
         if let Some(dialog) = &self.settings_dialog {
@@ -3099,7 +4282,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn saved_entries(&self, list: RequestList, cx: &App) -> Result<Vec<SavedRequestEntry>, String> {
+    fn stored_saved_entries(&self, list: RequestList) -> Result<Vec<SavedRequestEntry>, String> {
         let json = self
             .callbacks
             .list_saved_requests
@@ -3107,8 +4290,94 @@ impl Workspace {
             .map_err(|error| format!("Could not read saved requests: {error:?}"))?
             .as_string()
             .ok_or_else(|| "Could not read saved requests.".to_owned())?;
-        let mut stored: Vec<SavedRequestEntry> = serde_json::from_str(&json)
-            .map_err(|error| format!("Could not read saved requests: {error}"))?;
+        serde_json::from_str(&json)
+            .map_err(|error| format!("Could not read saved requests: {error}"))
+    }
+
+    fn open_tab_records(&self, cx: &App) -> Vec<OpenTabRecord> {
+        self.tabs
+            .iter()
+            .filter(|tab| Some(tab.id) != self.saved_request_restore_tab)
+            .map(|tab| {
+                let client = tab.client.read(cx);
+                OpenTabRecord {
+                    id: tab.id,
+                    archive_id: tab.archive_id.clone(),
+                    name: tab.display_name(cx),
+                    method: client.method.label().into(),
+                    url: client.url.read(cx).value().into(),
+                    color: client.tab_color.background(),
+                    tags: client.saved_tags(),
+                    dates: client.dates,
+                }
+            })
+            .collect()
+    }
+
+    fn prune_unused_tags_with(
+        &self,
+        open_tabs: &[OpenTabRecord],
+        archived: &[SavedRequestEntry],
+        closed_history: &[SavedRequestEntry],
+        cx: &mut App,
+    ) {
+        let used: HashSet<String> = open_tabs
+            .iter()
+            .flat_map(|tab| tab.tags.iter())
+            .chain(archived.iter().flat_map(|entry| entry.tags().iter()))
+            .chain(closed_history.iter().flat_map(|entry| entry.tags().iter()))
+            .filter_map(|tag| {
+                let key = tag.name.trim().to_ascii_lowercase();
+                (!key.is_empty()).then_some(key)
+            })
+            .collect();
+        self.tag_catalog.update(cx, |catalog, cx| {
+            catalog.retain_used(&used, cx);
+        });
+    }
+
+    fn prune_unused_tags(&self, cx: &mut App) {
+        let (Ok(archived), Ok(closed_history)) = (
+            self.stored_saved_entries(RequestList::Archive),
+            self.stored_saved_entries(RequestList::History),
+        ) else {
+            return;
+        };
+        let open_tabs = self.open_tab_records(cx);
+        self.prune_unused_tags_with(&open_tabs, &archived, &closed_history, cx);
+    }
+
+    pub(super) fn load_and_prune_tag_groups(
+        &mut self,
+        filter_tag: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<Vec<TagGroup>, String> {
+        let archived = self.stored_saved_entries(RequestList::Archive)?;
+        let closed_history = self.stored_saved_entries(RequestList::History)?;
+        self.remember_entry_tags(&archived, cx);
+        self.remember_entry_tags(&closed_history, cx);
+        let open_tabs = self.open_tab_records(cx);
+        self.prune_unused_tags_with(&open_tabs, &archived, &closed_history, cx);
+        let catalog = self.tag_catalog.read(cx).tags().to_vec();
+        Ok(build_tag_groups(
+            &catalog,
+            &open_tabs,
+            &archived,
+            &closed_history,
+            filter_tag,
+        ))
+    }
+
+    fn live_archive_ids(&self) -> HashSet<SharedString> {
+        self.stored_saved_entries(RequestList::Archive)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| entry.id().to_owned().into())
+            .collect()
+    }
+
+    fn saved_entries(&self, list: RequestList, cx: &App) -> Result<Vec<SavedRequestEntry>, String> {
+        let mut stored = self.stored_saved_entries(list)?;
         match list {
             RequestList::Archive => {
                 let mut open_tabs: std::collections::HashMap<_, _> = self
@@ -3140,6 +4409,7 @@ impl Workspace {
             }
             RequestList::Search => Ok(Vec::new()),
             RequestList::History => {
+                let live_archive_ids = self.live_archive_ids();
                 let mut entries = Vec::with_capacity(self.tabs.len() + stored.len());
                 entries.extend(
                     self.tabs
@@ -3147,15 +4417,26 @@ impl Workspace {
                         .filter(|tab| Some(tab.id) != self.saved_request_restore_tab)
                         .map(|tab| {
                             let client = tab.client.read(cx);
+                            let archive_id = tab
+                                .archive_id
+                                .as_ref()
+                                .filter(|id| live_archive_ids.contains(id.as_str()))
+                                .cloned();
                             SavedRequestEntry::open(
                                 tab.id,
                                 client.method.label(),
                                 client.url.read(cx).value().to_string(),
+                                Some(tab.display_name(cx)),
+                                archive_id,
+                                client.saved_tags(),
                                 client.tab_color.background(),
                                 client.dates,
                             )
                         }),
                 );
+                for entry in &mut stored {
+                    entry.retain_archive_id(|id| live_archive_ids.contains(id));
+                }
                 entries.extend(stored);
                 Ok(entries)
             }
@@ -3195,13 +4476,13 @@ impl Workspace {
     }
 
     pub(super) fn finish_request_search(
-        &self,
+        &mut self,
         id: u32,
         json: &str,
         error: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(pane) = &self.saved_requests else {
+        let Some(pane) = self.saved_requests.clone() else {
             return;
         };
         if !pane.read(cx).is_waiting_for_search(id) {
@@ -3212,10 +4493,25 @@ impl Workspace {
         } else {
             Err(error)
         };
+        if let Ok(ref entries) = result {
+            self.remember_entry_tags(entries, cx);
+        }
         pane.update(cx, |pane, cx| pane.finish_search(result, cx));
     }
 
+    fn remember_entry_tags(&self, entries: &[SavedRequestEntry], cx: &mut App) {
+        let tags: Vec<RequestTag> = entries
+            .iter()
+            .flat_map(|entry| entry.tags().iter().cloned())
+            .collect();
+        if !tags.is_empty() {
+            self.tag_catalog
+                .update(cx, |catalog, cx| catalog.merge(&tags, cx));
+        }
+    }
+
     fn search_results(&self, json: &str, cx: &App) -> Result<Vec<SavedRequestEntry>, String> {
+        let live_archive_ids = self.live_archive_ids();
         let mut entries: Vec<SavedRequestEntry> =
             serde_json::from_str(json).map_err(|error| error.to_string())?;
         for entry in &mut entries {
@@ -3233,6 +4529,9 @@ impl Workspace {
                 RequestList::Search => None,
             };
             let target = tab.map(|tab| (tab.id, tab.client.read(cx).tab_color.background()));
+            if list == RequestList::History {
+                entry.retain_archive_id(|archive_id| live_archive_ids.contains(archive_id));
+            }
             entry.set_open_tab(|_| target);
         }
         Ok(entries)
@@ -3244,10 +4543,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_dialog.is_some()
-            || self.saved_requests.is_some()
-            || self.tab_rename.is_some()
-        {
+        if self.has_modal() {
             return;
         }
         let owner = cx.weak_entity();
@@ -3256,9 +4552,15 @@ impl Workspace {
         } else {
             self.saved_entries(list, cx)
         };
+        if let Ok(ref loaded) = entries {
+            self.remember_entry_tags(loaded, cx);
+        }
+        self.prune_unused_tags(cx);
+        let tag_catalog = self.tag_catalog.clone();
         let archive = cx.new(|cx| {
             SavedRequestsPane::new(
                 owner,
+                tag_catalog,
                 list,
                 entries,
                 self.saved_request_restore_in_progress,
@@ -3283,6 +4585,98 @@ impl Workspace {
             previous.focus(window, cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn open_tags_view(
+        &mut self,
+        filter_tag: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_dialog.is_some()
+            || self.archive_confirm.is_some()
+            || self.info_dialog.is_some()
+        {
+            return;
+        }
+        if self.saved_requests.is_some() {
+            let _ = self
+                .callbacks
+                .list_saved_requests
+                .call1(&JsValue::UNDEFINED, &JsValue::from_str("cancel_search"));
+            self.saved_requests = None;
+            self.tags_view_previous_focus = self.saved_requests_previous_focus.take();
+        } else if self.tags_view.is_none() {
+            self.tags_view_previous_focus = window.focused(cx);
+        }
+        let groups = self.load_and_prune_tag_groups(filter_tag.as_deref(), cx);
+        let owner = cx.weak_entity();
+        let tag_catalog = self.tag_catalog.clone();
+        let restoring = self.saved_request_restore_in_progress;
+        let view = cx.new(|cx| {
+            TagsView::new(owner, tag_catalog, filter_tag, groups, restoring, cx)
+        });
+        let focus = view.read(cx).focus_handle(cx);
+        self.tags_view = Some(view);
+        window.on_next_frame(move |window, cx| focus.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn close_tags_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tags_view = None;
+        if let Some(previous) = self.tags_view_previous_focus.take() {
+            previous.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_info_dialog(
+        &mut self,
+        page: InfoDialogPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_dialog.is_some()
+            || self.saved_requests.is_some()
+            || self.archive_confirm.is_some()
+            || self.tags_view.is_some()
+        {
+            return;
+        }
+        if let Some(dialog) = &self.info_dialog {
+            dialog.update(cx, |dialog, cx| dialog.set_page(page, cx));
+            let focus = dialog.read(cx).focus_handle(cx);
+            window.on_next_frame(move |window, cx| focus.focus(window, cx));
+            return;
+        }
+        let owner = cx.weak_entity();
+        let dialog = InfoDialog::new(
+            page,
+            owner,
+            self.sbom_url.clone(),
+            self.notice_url.clone(),
+            cx,
+        );
+        self.info_previous_focus = window.focused(cx);
+        let focus = dialog.read(cx).focus_handle(cx);
+        self.info_dialog = Some(dialog);
+        window.on_next_frame(move |window, cx| focus.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn close_info_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.info_dialog = None;
+        if let Some(previous) = self.info_previous_focus.take() {
+            previous.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn focus_tag_tab(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab_index(id).is_some() {
+            self.close_tags_view(window, cx);
+            self.activate_request_tab(id, window, cx);
+        }
     }
 
     pub(super) fn restore_saved_request(
@@ -3330,7 +4724,12 @@ impl Workspace {
         id.parse().ok().filter(|id| self.tab_index(*id).is_some())
     }
 
-    pub(super) fn delete_saved_request(&self, list: RequestList, id: &str) -> Result<(), String> {
+    pub(super) fn delete_saved_request(
+        &mut self,
+        list: RequestList,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         if self.open_history_tab(list, id).is_some() {
             return Err("Close the tab before deleting it from history.".into());
         }
@@ -3342,7 +4741,16 @@ impl Workspace {
                 &JsValue::from_str(id),
             )
             .map(|_| ())
-            .map_err(|error| format!("Could not delete the saved request: {error:?}"))
+            .map_err(|error| format!("Could not delete the saved request: {error:?}"))?;
+        if list == RequestList::Archive {
+            for tab in &mut self.tabs {
+                if tab.archive_id.as_deref() == Some(id) {
+                    tab.archive_id = None;
+                }
+            }
+        }
+        self.prune_unused_tags(cx);
+        Ok(())
     }
 
     pub(super) fn preview_saved_request(
@@ -3389,9 +4797,13 @@ impl Workspace {
         if archived.request.timeout_ms > 999_000 || archived.request.timeout_ms % 1000 != 0 {
             return Err("The archived request has an invalid timeout.".into());
         }
+        let tags = archived.tags;
+        self.tag_catalog
+            .update(cx, |catalog, cx| catalog.merge(&tags, cx));
         let id = self.insert_tab(
             RequestSource::Archive {
                 request: archived.request,
+                tags,
                 text,
                 dates: archived.dates,
             },
@@ -3418,6 +4830,8 @@ impl Workspace {
         {
             return Err("The history entry cannot be reopened.".into());
         }
+        self.tag_catalog
+            .update(cx, |catalog, cx| catalog.merge(&saved.request.tags, cx));
         let id = saved.id;
         let tab = self.restore_saved_tab(saved, window, cx);
         self.tabs.insert(0, tab);
@@ -3436,7 +4850,12 @@ impl Workspace {
         self.saved_request_restore_in_progress = false;
         let tab_id = self.saved_request_restore_tab.take();
         if error.is_empty() {
-            self.close_saved_requests(window, cx);
+            if self.saved_requests.is_some() {
+                self.close_saved_requests(window, cx);
+            }
+            if self.tags_view.is_some() {
+                self.close_tags_view(window, cx);
+            }
             if let Some(id) = tab_id.filter(|id| self.tab(*id).is_some()) {
                 self.activate_request_tab(id, window, cx);
             }
@@ -3446,8 +4865,11 @@ impl Workspace {
             }
             if let Some(archive) = &self.saved_requests {
                 archive.update(cx, |archive, cx| {
-                    archive.set_restore_status(false, Some(error), cx)
+                    archive.set_restore_status(false, Some(error.clone()), cx)
                 });
+            }
+            if let Some(view) = &self.tags_view {
+                view.update(cx, |view, cx| view.set_restore_status(false, Some(error), cx));
             }
         }
     }
@@ -3460,10 +4882,7 @@ impl Workspace {
     }
 
     pub(super) fn selected_response_text(&self, window: &mut Window, cx: &mut App) -> String {
-        if self.settings_dialog.is_some()
-            || self.saved_requests.is_some()
-            || self.tab_rename.is_some()
-        {
+        if self.has_modal() {
             return String::new();
         }
         let client = self.tab(self.active_tab).expect("Active request tab");
@@ -3479,10 +4898,7 @@ impl Workspace {
     }
 
     pub(super) fn binary_drop_tab(&self, position: Point<Pixels>, cx: &App) -> Option<u32> {
-        if self.settings_dialog.is_some()
-            || self.saved_requests.is_some()
-            || self.tab_rename.is_some()
-        {
+        if self.has_modal() {
             return None;
         }
         let client = self.tab(self.active_tab)?;
@@ -3493,10 +4909,7 @@ impl Workspace {
     }
 
     pub(super) fn binary_paste_tab(&self, window: &Window, cx: &App) -> Option<u32> {
-        if self.settings_dialog.is_some()
-            || self.saved_requests.is_some()
-            || self.tab_rename.is_some()
-        {
+        if self.has_modal() {
             return None;
         }
         let client = self.tab(self.active_tab)?;
@@ -3676,11 +5089,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> WorkspaceTab {
+        let workspace = cx.weak_entity();
+        let catalog = self.tag_catalog.clone();
         let tab = cx.new(|cx| {
             HttpClient::new(
                 window,
                 cx,
                 id,
+                workspace,
+                catalog,
+                name,
                 &self.callbacks,
                 source,
                 &self.defaults,
@@ -3690,7 +5108,6 @@ impl Workspace {
         });
         WorkspaceTab {
             id,
-            name,
             archive_id: None,
             _url_subscription: Self::subscribe_to_url(&tab, cx),
             client: tab,
@@ -3748,22 +5165,26 @@ impl Workspace {
             .filter(|id| *id < u32::MAX - 1)
             .map_or(next_id, |id| id.max(next_id));
         self.next_tab_color = saved.next_tab_color();
+        let restored_tags: Vec<RequestTag> = saved
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.request.tags.iter().cloned())
+            .collect();
+        self.tag_catalog
+            .update(cx, |catalog, cx| catalog.merge(&restored_tags, cx));
         self.tabs = saved
             .tabs
             .into_iter()
             .map(|tab| self.restore_saved_tab(tab, window, cx))
             .collect();
         self.select_tab(saved.active_tab, cx);
+        self.prune_unused_tags(cx);
         true
     }
 
     fn activate_request_tab(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
         self.select_tab(id, cx);
-        if self.saved_requests.is_none()
-            && self.settings_dialog.is_none()
-            && self.tab_rename.is_none()
-            && let Some(tab) = self.tab(id)
-        {
+        if !self.has_modal() && let Some(tab) = self.tab(id) {
             tab.read(cx).url.read(cx).focus_handle(cx).focus(window, cx);
         }
     }
@@ -3799,8 +5220,8 @@ impl Workspace {
             return;
         }
         let name = duplicate_tab_name(
-            &tab.display_name(),
-            self.tabs.iter().map(WorkspaceTab::display_name),
+            &tab.display_name(cx),
+            self.tabs.iter().map(|tab| tab.display_name(cx)),
         );
         let mut request = client.save_request(cx);
         request.dates = RequestDates::new_request();
@@ -3843,6 +5264,7 @@ impl Workspace {
         } else if self.active_tab == id {
             self.select_tab(self.tabs[index.saturating_sub(1)].id, cx);
         }
+        self.prune_unused_tags(cx);
         cx.notify();
     }
 
@@ -3874,9 +5296,85 @@ impl Workspace {
         } else {
             self.add_tab(window, cx);
         }
+        self.prune_unused_tags(cx);
     }
 
-    fn archive_tab(&mut self, id: u32, cx: &mut Context<Self>) {
+    fn archived_entry_exists(&self, archive_id: &str) -> bool {
+        let Ok(value) = self
+            .callbacks
+            .list_saved_requests
+            .call1(&JsValue::UNDEFINED, &JsValue::from_str(RequestList::Archive.key()))
+        else {
+            return true;
+        };
+        let Some(json) = value.as_string() else {
+            return true;
+        };
+        let Ok(entries) = serde_json::from_str::<Vec<SavedRequestEntry>>(&json) else {
+            return true;
+        };
+        entries.iter().any(|entry| entry.id() == archive_id)
+    }
+
+    pub(super) fn request_archive_tab(
+        &mut self,
+        id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_modal() {
+            return;
+        }
+        let Some(index) = self.tab_index(id) else {
+            return;
+        };
+        if self.tabs[index].archiving || self.tabs[index].client.read(cx).send_disabled() {
+            return;
+        }
+        if let Some(archive_id) = self.tabs[index].archive_id.clone() {
+            if self.archived_entry_exists(&archive_id) {
+                let request_name = self.tabs[index].display_name(cx);
+                let owner = cx.weak_entity();
+                let dialog = cx.new(|cx| {
+                    ArchiveConfirmDialog::new(id, archive_id, request_name, owner, cx)
+                });
+                self.archive_confirm_previous_focus = window.focused(cx);
+                let focus = dialog.read(cx).focus_handle(cx);
+                self.archive_confirm = Some(dialog);
+                window.on_next_frame(move |window, cx| focus.focus(window, cx));
+                cx.notify();
+                return;
+            }
+            self.tabs[index].archive_id = None;
+        }
+        self.archive_tab(id, None, cx);
+    }
+
+    pub(super) fn close_archive_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.archive_confirm = None;
+        if let Some(previous) = self.archive_confirm_previous_focus.take() {
+            previous.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn confirm_archive_tab(
+        &mut self,
+        id: u32,
+        replace_id: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_archive_confirm(window, cx);
+        self.archive_tab(id, replace_id, cx);
+    }
+
+    pub(super) fn archive_tab(
+        &mut self,
+        id: u32,
+        replace_id: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
@@ -3886,7 +5384,8 @@ impl Workspace {
         let client = tab.client.read(cx);
         let payload = serde_json::to_string(&ArchivedRequest {
             request: client.request_snapshot(cx),
-            name: Some(tab.display_name()),
+            name: Some(client.display_name()),
+            tags: client.saved_tags(),
             dates: client.dates,
         })
         .expect("Serialize archived request");
@@ -3899,11 +5398,13 @@ impl Workspace {
             client.archiving = true;
             cx.notify();
         });
-        if let Err(error) = self.callbacks.archive_tab.call3(
+        let replace_arg = replace_id.as_deref().map_or(JsValue::UNDEFINED, JsValue::from_str);
+        if let Err(error) = self.callbacks.archive_tab.call4(
             &JsValue::UNDEFINED,
             &JsValue::from(id),
             &JsValue::from_str(&payload),
             &JsValue::from_str(&text),
+            &replace_arg,
         ) {
             tab.archiving = false;
             tab.client.update(cx, |client, cx| {
@@ -3933,6 +5434,11 @@ impl Workspace {
             {
                 let entries = self.saved_entries(archive.read(cx).list(), cx);
                 archive.update(cx, |archive, cx| archive.reload(entries, cx));
+            }
+            if let Some(view) = self.tags_view.clone() {
+                let filter = view.read(cx).filter_tag().map(ToOwned::to_owned);
+                let groups = self.load_and_prune_tag_groups(filter.as_deref(), cx);
+                view.update(cx, |view, cx| view.reload(groups, cx));
             }
         } else if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
             tab.archiving = false;
@@ -3989,10 +5495,18 @@ impl Render for Workspace {
                     .content(
                         action_button("http-client-archive", cx)
                             .with_size(Size::Small)
-                            .child(gpui_kit::img(self.archive_icon.clone()).size_4())
+                            .icon(Icon::default().data(ARCHIVE_ICON))
                             .tooltip("Archived requests")
                             .accessibility_label("Archived requests")
                             .on_click(cx.listener(|this, _, window, cx| this.open_saved_requests(RequestList::Archive, window, cx))),
+                    )
+                    .content(
+                        action_button("http-client-tags", cx)
+                            .with_size(Size::Small)
+                            .icon(Icon::default().data(include_bytes!("../../../assets/icons/hashtag.svg")))
+                            .tooltip("Tags")
+                            .accessibility_label("Tags")
+                            .on_click(cx.listener(|this, _, window, cx| this.open_tags_view(None, window, cx))),
                     )
                     .content(div().flex_1())
                     .content(self.pane_layout_button(window, cx))
@@ -4012,21 +5526,44 @@ impl Render for Workspace {
                             .accessibility_label("Settings")
                             .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
                     )
-                    .content(
+                    .content({
+                        let workspace = cx.weak_entity();
                         action_button("http-client-overflow", cx)
                             .with_size(Size::Small)
-                            .icon(
-                                Icon::default().data(include_bytes!(
-                                    "../../../assets/icons/more-vertical.svg"
-                                )),
-                            )
+                            .icon(Icon::default().data(MORE_VERTICAL_ICON))
                             .tooltip("More actions")
                             .accessibility_label("More actions")
-                            .dropdown_menu_with_anchor(Anchor::TopRight, |menu, _, _| {
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+                                let workspace = workspace.clone();
                                 menu.with_size(Size::Small)
-                                    .item(PopupMenuItem::new("No actions yet").disabled(true))
-                            }),
-                    ),
+                                    .min_w(window.rem_size() * 9.)
+                                    .item_colors(
+                                        cx.theme().popover_foreground,
+                                        cx.theme().selection,
+                                    )
+                                    .item(
+                                        info_menu_item(
+                                            include_bytes!("../../../assets/icons/help.svg"),
+                                            "About",
+                                        )
+                                        .on_click(move |_, window, cx| {
+                                            let _ = workspace.update(cx, |_, cx| {
+                                                // Open after menu dismissal restores focus to its trigger.
+                                                cx.on_next_frame(
+                                                    window,
+                                                    move |workspace, window, cx| {
+                                                        workspace.open_info_dialog(
+                                                            InfoDialogPage::About,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        }),
+                                    )
+                            })
+                    }),
             )
             .child(
                 div()
@@ -4082,10 +5619,10 @@ impl Render for Workspace {
                                 let client = tab.client.read(cx);
                                 let background = client.tab_color.background();
                                 let url = client.url.read(cx).value();
-                                let name = tab.display_name();
+                                let name = tab.display_name(cx);
                                 let owner = cx.weak_entity();
-                                let tab_menu = move |menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
-                                    Self::tab_menu(&owner, id, menu, window, cx)
+                                let tab_menu = move |menu: PopupMenu, _: &mut Window, cx: &mut Context<PopupMenu>| {
+                                    Self::tab_menu(&owner, id, menu, cx)
                                 };
                                 let header = div()
                                     .id(("request-workspace-tab-frame", index))
@@ -4181,8 +5718,22 @@ impl Render for Workspace {
             .child(self.tab(self.active_tab).expect("Active request tab"))
             .children(self.settings_dialog.clone())
             .children(self.saved_requests.clone())
-            .children(self.tab_rename.clone())
+            .children(self.archive_confirm.clone())
+            .children(self.tags_view.clone())
+            .children(self.info_dialog.clone())
     }
+}
+
+fn info_menu_item(icon: &'static [u8], label: &'static str) -> PopupMenuItem {
+    PopupMenuItem::element(move |_, _| {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .child(Icon::default().data(icon).size_4())
+            .child(label)
+    })
 }
 
 fn format_byte_size(bytes: u64) -> String {
@@ -4235,7 +5786,11 @@ fn detail(name: &str, value: &str) -> impl IntoElement + use<> {
         .child(div().min_w_0().flex_1().child(value.to_owned()))
 }
 
-fn timeline_row(label: Div, time: impl IntoElement, cumulative: impl IntoElement) -> Div {
+fn timeline_row(
+    label: Div,
+    time: impl IntoElement,
+    cumulative: impl IntoElement,
+) -> gpui_kit::base::UnfocusedCursorElement<Div> {
     div()
         .flex()
         .flex_none()
@@ -4264,4 +5819,5 @@ fn timeline_row(label: Div, time: impl IntoElement, cumulative: impl IntoElement
                 .text_left()
                 .child(div().min_w_0().child(cumulative)),
         )
+        .track_unfocused_cursor()
 }

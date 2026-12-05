@@ -1,11 +1,16 @@
 use gpui_kit::component::{
-    Icon, Selectable as _, Sizable as _, Size, checkbox::Checkbox, input::InputState,
+    Disableable as _, Icon, Selectable as _, Sizable as _, Size,
+    button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _},
+    checkbox::Checkbox,
+    input::InputState,
+    menu::{DropdownMenu as _, PopupMenuItem},
+    popover::Popover,
     scroll::ScrollableElement as _,
 };
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, rems,
+    Anchor, App, AppContext as _, Context, Div, ElementId, Entity, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, div, prelude::FluentBuilder as _, rems,
 };
 use serde::Serialize;
 
@@ -15,7 +20,12 @@ use crate::{
     palette,
     request_date::DateField,
     request_fields::param_field,
+    request_tags::{TagCatalog, TagPicker, default_tag_color_hex, parse_tag_color, tag_foreground},
 };
+
+const ADD_TAG_ICON: &[u8] = include_bytes!("../../../assets/icons/add-changelog.svg");
+const DELETE_ICON: &[u8] = include_bytes!("../../../assets/icons/delete.svg");
+const MORE_VERTICAL_ICON: &[u8] = include_bytes!("../../../assets/icons/more-vertical.svg");
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,6 +134,11 @@ enum FilterTarget {
     Body(usize),
 }
 
+struct TagFilter {
+    id: usize,
+    name: SharedString,
+}
+
 struct HeaderFilter {
     id: usize,
     name: Entity<InputState>,
@@ -138,6 +153,7 @@ struct DateRange {
 #[derive(Clone, Copy)]
 enum FilterSection {
     Name,
+    Tags,
     Created,
     LastSent,
     Url,
@@ -145,10 +161,17 @@ enum FilterSection {
     Body,
 }
 
+#[derive(Clone, Copy)]
+enum SearchCondition {
+    Header,
+    Body,
+}
+
 impl FilterSection {
     fn label(self) -> &'static str {
         match self {
             Self::Name => "Name",
+            Self::Tags => "Tags",
             Self::Created => "Creation date",
             Self::LastSent => "Last sent date",
             Self::Url => "URL",
@@ -189,10 +212,12 @@ struct SectionState {
 }
 
 pub(super) struct RequestSearch {
+    tag_catalog: Entity<TagCatalog>,
     sources: [bool; 3],
-    sections: [SectionState; 6],
+    sections: [SectionState; 7],
     expanded: bool,
     name: TextFilter,
+    tags: Vec<TagFilter>,
     created: DateRange,
     last_sent: DateRange,
     url: TextFilter,
@@ -202,6 +227,7 @@ pub(super) struct RequestSearch {
     body_kind: BodyKind,
     mime: Entity<InputState>,
     body: Vec<(usize, TextFilter)>,
+    tag_picker_epoch: u64,
     next_id: usize,
     scroll: ScrollHandle,
 }
@@ -211,12 +237,18 @@ impl RequestSearch {
         self.sources[0]
     }
 
-    pub(super) fn new(window: &mut Window, cx: &mut App) -> Self {
+    pub(super) fn new(
+        tag_catalog: Entity<TagCatalog>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
         Self {
+            tag_catalog,
             sources: [true; 3],
-            sections: [SectionState::default(); 6],
+            sections: [SectionState::default(); 7],
             expanded: true,
             name: TextFilter::new("Request name", window, cx),
+            tags: Vec::new(),
             created: DateRange::new("Creation date", window, cx),
             last_sent: DateRange::new("Last sent date", window, cx),
             url: TextFilter::new("URL or path", window, cx),
@@ -226,6 +258,7 @@ impl RequestSearch {
             body_kind: BodyKind::Any,
             mime: input("application/json", window, cx),
             body: Vec::new(),
+            tag_picker_epoch: 0,
             next_id: 0,
             scroll: ScrollHandle::new(),
         }
@@ -233,6 +266,12 @@ impl RequestSearch {
 
     pub(super) fn query(&self, cx: &App) -> String {
         use FilterSection::*;
+        let tags: Vec<SharedString> = self
+            .tags
+            .iter()
+            .filter(|_| self.enabled(Tags))
+            .map(|tag| tag.name.clone())
+            .collect();
         let url = self
             .enabled(Url)
             .then(|| self.url.query(cx))
@@ -264,6 +303,7 @@ impl RequestSearch {
         serde_json::json!({
             "sources": { "open": self.sources[0], "archive": self.sources[1], "history": self.sources[2] },
             "name": self.enabled(Name).then(|| self.name.query(cx)).flatten(),
+            "tags": tags,
             "created": self.enabled(Created).then(|| self.created.query(cx)),
             "last_sent": self.enabled(LastSent).then(|| self.last_sent.query(cx)),
             "url": url,
@@ -328,51 +368,74 @@ impl RequestSearch {
         }
     }
 
-    fn add(&mut self, header: bool, window: &mut Window, cx: &mut App) {
+    fn add_tag(&mut self, name: SharedString) {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || self
+                .tags
+                .iter()
+                .any(|tag| tag.name.eq_ignore_ascii_case(trimmed))
+        {
+            return;
+        }
         let id = self.next_id;
         self.next_id += 1;
-        if header {
-            self.headers.push(HeaderFilter {
+        self.tags.push(TagFilter {
+            id,
+            name: trimmed.to_owned().into(),
+        });
+    }
+
+    fn remove_tag(&mut self, id: usize) {
+        self.tags.retain(|tag| tag.id != id);
+    }
+
+    fn bump_tag_picker_epoch(&mut self) {
+        self.tag_picker_epoch = self.tag_picker_epoch.wrapping_add(1);
+    }
+
+    fn add(&mut self, condition: SearchCondition, window: &mut Window, cx: &mut App) {
+        let id = self.next_id;
+        self.next_id += 1;
+        match condition {
+            SearchCondition::Header => self.headers.push(HeaderFilter {
                 id,
                 name: input("Header name", window, cx),
                 value: TextFilter::new("Any value", window, cx),
-            });
-        } else {
-            self.body
-                .push((id, TextFilter::new("Body content", window, cx)));
+            }),
+            SearchCondition::Body => self
+                .body
+                .push((id, TextFilter::new("Body content", window, cx))),
         }
     }
 
-    fn add_button(header: bool, cx: &mut Context<SavedRequestsPane>) -> impl IntoElement + use<> {
-        let (label, icon) = if header {
-            (
+    fn add_button(
+        condition: SearchCondition,
+        cx: &mut Context<SavedRequestsPane>,
+    ) -> impl IntoElement + use<> {
+        let (id, label, icon) = match condition {
+            SearchCondition::Header => (
+                "add-search-header",
                 "Add header",
                 include_bytes!("../../../assets/icons/create-column.svg").as_slice(),
-            )
-        } else {
-            (
+            ),
+            SearchCondition::Body => (
+                "add-search-body",
                 "Add content condition",
                 include_bytes!("../../../assets/icons/add-clause.svg").as_slice(),
-            )
+            ),
         };
-        action_button(
-            if header {
-                "add-search-header"
-            } else {
-                "add-search-body"
-            },
-            cx,
-        )
-        .with_size(Size::Small)
-        .icon(Icon::default().data(icon))
-        .accessibility_label(label)
-        .tooltip(label)
-        .on_click(cx.listener(move |pane, _, window, cx| {
-            if let Some(search) = pane.search_mut() {
-                search.add(header, window, cx);
-                cx.notify();
-            }
-        }))
+        action_button(id, cx)
+            .with_size(Size::Small)
+            .icon(Icon::default().data(icon))
+            .accessibility_label(label)
+            .tooltip(label)
+            .on_click(cx.listener(move |pane, _, window, cx| {
+                if let Some(search) = pane.search_mut() {
+                    search.add(condition, window, cx);
+                    cx.notify();
+                }
+            }))
     }
 
     fn remove_button(
@@ -381,7 +444,7 @@ impl RequestSearch {
     ) -> impl IntoElement + use<> {
         action_button("remove-search-condition", cx)
             .with_size(Size::Small)
-            .icon(Icon::default().data(include_bytes!("../../../assets/icons/delete.svg")))
+            .icon(Icon::default().data(DELETE_ICON))
             .accessibility_label("Remove condition")
             .tooltip("Remove condition")
             .on_click(cx.listener(move |pane, _, _, cx| {
@@ -389,7 +452,7 @@ impl RequestSearch {
                     match target {
                         FilterTarget::Header(id) => search.headers.retain(|header| header.id != id),
                         FilterTarget::Body(id) => search.body.retain(|(key, _)| *key != id),
-                        _ => return,
+                        FilterTarget::Name | FilterTarget::Url => return,
                     }
                     cx.notify();
                 }
@@ -555,6 +618,217 @@ impl RequestSearch {
                             cx,
                         )))
                     }))
+                    .child(self.section(Tags, cx, |section, cx| {
+                        let pane = cx.weak_entity();
+                        let (tag_items, catalog_empty, has_available_tags) = {
+                            let catalog_read = self.tag_catalog.read(cx);
+                            let catalog_tags = catalog_read.tags();
+                            let catalog_empty = catalog_tags.is_empty();
+                            let has_available_tags = catalog_tags.iter().any(|catalog_tag| {
+                                !self.tags.iter().any(|selected| {
+                                    selected.name.eq_ignore_ascii_case(&catalog_tag.name)
+                                })
+                            });
+                            let items: Vec<(usize, SharedString, Hsla)> = self
+                                .tags
+                                .iter()
+                                .map(|tag| {
+                                    let hex = catalog_read
+                                        .color_for(&tag.name)
+                                        .unwrap_or_else(|| default_tag_color_hex(0));
+                                    (tag.id, tag.name.clone(), parse_tag_color(&hex))
+                                })
+                                .collect();
+                            (items, catalog_empty, has_available_tags)
+                        };
+                        let add_disabled = !has_available_tags;
+                        let excluded: Vec<SharedString> =
+                            tag_items.iter().map(|(_, name, _)| name.clone()).collect();
+                        let tag_chips = tag_items.into_iter().map(|(tag_id, tag_label, bg)| {
+                            let fg = tag_foreground(bg);
+                            let delete_pane = pane.clone();
+                            let open_pane = pane.clone();
+                            let open_tag = tag_label.clone();
+                            div()
+                                .id(("search-tag", tag_id))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_0p5()
+                                .h(rems(1.375))
+                                .pl_0p5()
+                                .pr_0p5()
+                                .rounded_sm()
+                                .bg(bg)
+                                .text_color(fg)
+                                .border_1()
+                                .border_color(fg.opacity(0.18))
+                                .child(
+                                    Button::new(("search-tag-open", tag_id))
+                                        .custom(
+                                            ButtonCustomVariant::new(cx)
+                                                .foreground(fg)
+                                                .hover(fg.opacity(0.12))
+                                                .active(fg.opacity(0.20)),
+                                        )
+                                        .cursor_pointer()
+                                        .with_size(Size::XSmall)
+                                        .rounded(ButtonRounded::Small)
+                                        .h_full()
+                                        .px_1p5()
+                                        .py_0()
+                                        .tooltip(format!("Show requests tagged {tag_label}"))
+                                        .accessibility_label(format!("View tag {tag_label}"))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .line_height(rems(1.0))
+                                                .max_w(rems(12.))
+                                                .truncate()
+                                                .child(tag_label.clone()),
+                                        )
+                                        .on_click(move |_, window, cx| {
+                                            let _ = open_pane.update(cx, |pane, cx| {
+                                                pane.open_tag_view(open_tag.clone(), window, cx);
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new(("search-tag-menu", tag_id))
+                                        .custom(
+                                            ButtonCustomVariant::new(cx)
+                                                .foreground(fg)
+                                                .hover(fg.opacity(0.16))
+                                                .active(fg.opacity(0.24)),
+                                        )
+                                        .cursor_pointer()
+                                        .with_size(Size::XSmall)
+                                        .rounded(ButtonRounded::Small)
+                                        .size_4()
+                                        .p_0()
+                                        .icon(
+                                            Icon::default()
+                                                .data(MORE_VERTICAL_ICON)
+                                                .with_size(Size::XSmall)
+                                                .text_color(fg),
+                                        )
+                                        .tooltip("Tag actions")
+                                        .accessibility_label(format!(
+                                            "Actions for tag {tag_label}"
+                                        ))
+                                        .dropdown_menu_with_anchor(
+                                            Anchor::TopRight,
+                                            move |menu, _, _| {
+                                                let delete_pane = delete_pane.clone();
+                                                menu.with_size(Size::Small).item(
+                                                    PopupMenuItem::new("Delete")
+                                                        .danger()
+                                                        .icon(Icon::default().data(DELETE_ICON))
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ =
+                                                                delete_pane.update(cx, |pane, cx| {
+                                                                    if let Some(search) =
+                                                                        pane.search_mut()
+                                                                    {
+                                                                        search.remove_tag(tag_id);
+                                                                    }
+                                                                    cx.notify();
+                                                                });
+                                                        }),
+                                                )
+                                            },
+                                        ),
+                                )
+                        });
+
+                        let (hover, active) = {
+                            let palette = palette::get(cx);
+                            (palette.hover, palette.active)
+                        };
+                        let close_pane = pane.clone();
+                        let pick_pane = pane.clone();
+                        let catalog = self.tag_catalog.clone();
+                        let picker_epoch = self.tag_picker_epoch;
+                        let add_trigger = Button::new("add-search-tag")
+                            .custom(ButtonCustomVariant::new(cx).hover(hover).active(active))
+                            .cursor_pointer()
+                            .with_size(Size::Small)
+                            .rounded(ButtonRounded::Small)
+                            .h(rems(1.375))
+                            .w(rems(1.375))
+                            .p_0()
+                            .disabled(add_disabled)
+                            .icon(Icon::default().data(ADD_TAG_ICON).with_size(Size::Small))
+                            .accessibility_label("Add tag")
+                            .tooltip(if !add_disabled {
+                                "Add tag"
+                            } else if catalog_empty {
+                                "No tags yet"
+                            } else {
+                                "All tags added"
+                            });
+                        let add_tag_control = if add_disabled {
+                            add_trigger.into_any_element()
+                        } else {
+                            Popover::new("search-add-tag-popover")
+                                .anchor(Anchor::TopLeft)
+                                .p_2()
+                                .trigger(add_trigger)
+                                .on_open_change(move |open, _, cx| {
+                                    if !*open {
+                                        let _ = close_pane.update(cx, |pane, cx| {
+                                            if let Some(search) = pane.search_mut() {
+                                                search.bump_tag_picker_epoch();
+                                            }
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .content(move |_, window, cx| {
+                                    let popover = cx.weak_entity();
+                                    let pane = pick_pane.clone();
+                                    let catalog = catalog.clone();
+                                    let excluded = excluded.clone();
+                                    window.use_keyed_state(
+                                        ElementId::Name(SharedString::from(format!(
+                                            "search-tag-picker-state-{picker_epoch}"
+                                        ))),
+                                        cx,
+                                        move |window, cx| {
+                                            TagPicker::new(
+                                                catalog,
+                                                excluded,
+                                                popover,
+                                                move |chosen, _, cx| {
+                                                    let _ = pane.update(cx, |pane, cx| {
+                                                        if let Some(search) = pane.search_mut() {
+                                                            search.add_tag(chosen);
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                },
+                                                window,
+                                                cx,
+                                            )
+                                        },
+                                    )
+                                })
+                                .into_any_element()
+                        };
+
+                        section.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .min_h(rems(1.375))
+                                .children(tag_chips)
+                                .child(add_tag_control),
+                        )
+                    }))
                     .children(
                         [(Created, &self.created), (LastSent, &self.last_sent)]
                             .into_iter()
@@ -621,7 +895,7 @@ impl RequestSearch {
                                 div()
                                     .flex()
                                     .justify_start()
-                                    .child(Self::add_button(true, cx)),
+                                    .child(Self::add_button(SearchCondition::Header, cx)),
                             )
                     }))
                     .child(self.section(Body, cx, |section, cx| {
@@ -669,7 +943,7 @@ impl RequestSearch {
                                     div()
                                         .flex()
                                         .justify_start()
-                                        .child(Self::add_button(false, cx)),
+                                        .child(Self::add_button(SearchCondition::Body, cx)),
                                 )
                             })
                     })),

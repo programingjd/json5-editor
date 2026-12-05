@@ -67,6 +67,9 @@ function dateRange(range, label) {
 
 export function compileRequestSearch(query) {
   const name = query.name && matcher(query.name, 'name');
+  const tags = (query.tags ?? [])
+    .map(tag => tag?.trim().toLowerCase())
+    .filter(Boolean);
   const created = dateRange(query.created, 'creation');
   const lastSent = dateRange(query.last_sent, 'last sent');
   const url = query.url && matcher(query.url, 'URL');
@@ -81,6 +84,12 @@ export function compileRequestSearch(query) {
   if (kind === 'mime' && !mimeFilter) throw new Error('Enter a MIME type.');
   return record => {
     if (name && !name(record.name)) return false;
+    if (tags.length) {
+      const recordTags = (record.tags ?? [])
+        .map(tag => tag?.name?.trim().toLowerCase())
+        .filter(Boolean);
+      if (!tags.every(wanted => recordTags.includes(wanted))) return false;
+    }
     if (created && !created(record.dates.created_at)) return false;
     if (lastSent && !lastSent(record.dates.last_run_at)) return false;
     if (url && !url(searchedUrl(record.url, query.url))) return false;
@@ -111,20 +120,26 @@ export function searchRequests(query, active, closed, archived) {
       json: tab.json_body, binary: tab.attachment, text: request.text,
       url_encoded: request.url_encoded, multi_part: request.multipart,
     })[request.body_format];
-    if (matches({ name, url: request.url, headers: request.headers, body, bodyFormat: request.body_format,
+    if (matches({ name, tags: request.tags, url: request.url, headers: request.headers, body, bodyFormat: request.body_format,
       dates: request })) {
-      list.push(summary(`history:${tab.id}`, name, request));
+      list.push(summary(`history:${tab.id}`, name, request, tab.archive_id));
     }
   }
   for (const { id, request } of sources.archive ? archived : []) {
     const name = request.name ?? 'Request';
-    if (matches({ name, url: request.url, headers: request.headers, body: () => request.body,
-      bodyFormat: request.body_format, dates: request })) list.push(summary(`archive:${id}`, name, request));
+    if (matches({ name, tags: request.tags, url: request.url, headers: request.headers, body: () => request.body,
+      bodyFormat: request.body_format, dates: request })) {
+      list.push(summary(`archive:${id}`, name, request, id));
+    }
   }
   return list;
 }
 
-function summary(id, name, request) {
-  const { method, url, created_at, last_run_at } = request;
-  return { id, name, method, url, created_at, last_run_at };
+function summary(id, name, request, archiveId) {
+  const { method, url, created_at, last_run_at, tags } = request;
+  return {
+    id, name, method, url, created_at, last_run_at,
+    ...(archiveId != null && { archive_id: archiveId }),
+    ...(Array.isArray(tags) && tags.length > 0 && { tags }),
+  };
 }

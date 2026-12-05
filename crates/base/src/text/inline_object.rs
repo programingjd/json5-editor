@@ -366,6 +366,7 @@ impl Element for InlineObject {
         }
         if let Some(link) = self.link.clone() {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+            crate::register_unfocused_cursor(CursorStyle::PointingHand, hitbox, window);
             let link_hitbox = hitbox.clone();
             let link_view = view.clone();
             let handler = self.link_click_handler.clone();
@@ -413,6 +414,7 @@ impl Element for InlineObject {
                     .is_some_and(|view| view.read(cx).shows_text_cursor())
             {
                 window.set_cursor_style(CursorStyle::IBeam, hitbox);
+                crate::register_unfocused_cursor(CursorStyle::IBeam, hitbox, window);
             }
             let visible = bounds.intersect(&window.content_mask().bounds);
             if visible.size.width > Pixels::ZERO && visible.size.height > Pixels::ZERO {
