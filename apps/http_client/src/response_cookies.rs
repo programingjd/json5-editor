@@ -20,6 +20,7 @@ use gpui_kit::{
 };
 
 use crate::{
+    DETAIL_PANE_MAX_WIDTH_REMS,
     body_toolbar::toolbar_button_style,
     buttons::{action_button, field_button, field_button_icon, modal_overlay, small_icon},
     palette,
@@ -441,6 +442,10 @@ impl CookieTableDelegate {
         (self.visible.len(), selected)
     }
 
+    fn visible_count(&self) -> usize {
+        self.visible.len()
+    }
+
     fn selected_count(&self) -> usize {
         self.cookies.iter().filter(|cookie| cookie.selected).count()
     }
@@ -682,7 +687,10 @@ impl TableDelegate for CookieTableDelegate {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
-        div().id(("response-cookie-row", row_ix)).text_sm()
+        div()
+            .id(("response-cookie-row", row_ix))
+            .text_sm()
+            .when(row_ix + 1 == self.visible.len(), |row| row.border_b_0())
     }
 
     fn render_td(
@@ -832,7 +840,10 @@ impl TableDelegate for CookieTableDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         div()
-            .p_3()
+            .size_full()
+            .px_3()
+            .flex()
+            .items_center()
             .text_sm()
             .text_color(cx.theme().muted_foreground)
             .child(if self.cookies.is_empty() {
@@ -1088,9 +1099,20 @@ impl Render for ResponseCookies {
         };
         let query_empty = self.query_input.read(cx).value().is_empty();
         let query_focus = self.query_input.read(cx).focus_handle(cx);
-        let can_copy = self.table.read(cx).delegate().selected_count() > 0;
+        let (can_copy, visible_rows) = {
+            let delegate = self.table.read(cx).delegate();
+            (delegate.selected_count() > 0, delegate.visible_count())
+        };
+        let table_size = Size::Small;
+        let row_height = table_size.table_row_height();
+        let table_body_height = if visible_rows == 0 {
+            (window.rem_size() * 2.75).max(px(44.0))
+        } else {
+            row_height * visible_rows as f32
+        };
+        // Header row + body rows (or empty state) + top/bottom 1px outer borders.
+        let table_max_height = row_height + table_body_height + px(2.0);
         let toolbar_bg = palette::get(cx).toolbar;
-        let toolbar_border = palette::get(cx).separator;
 
         div()
             .id("response-cookies")
@@ -1099,6 +1121,8 @@ impl Render for ResponseCookies {
             .size_full()
             .flex()
             .flex_col()
+            .max_w(rems(DETAIL_PANE_MAX_WIDTH_REMS * 1.5))
+            .mx_auto()
             .min_h_0()
             .font_family(cx.theme().font_family.clone())
             .capture_action({
@@ -1155,8 +1179,6 @@ impl Render for ResponseCookies {
                     .min_h_8()
                     .flex_wrap()
                     .bg(toolbar_bg)
-                    .border_b_1()
-                    .border_color(toolbar_border)
                     .content(self.toolbar_icon_button(
                         "copy-response-cookies-json",
                         "copy-response-cookies-cursor",
@@ -1172,10 +1194,11 @@ impl Render for ResponseCookies {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .max_h(table_max_height)
                     .child(
                         DataTable::new(&self.table)
-                            .with_size(Size::Small)
-                            .bordered(false)
+                            .with_size(table_size)
+                            .bordered(true)
                             .stripe(false),
                     )
                     .text_selection_scope(list_scope),

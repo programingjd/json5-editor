@@ -23,7 +23,7 @@ export function historyRequestPreview(tab) {
     binary: tab.attachment,
   }[body_format];
   return {
-    headers: headers.rows.filter(({ name }) => name.trim())
+    headers: headers.rows.filter(({ name, enabled = true }) => enabled && name.trim())
       .map(({ name, value }) => `${name}: ${value}`).join('\n'),
     body_format,
     body,

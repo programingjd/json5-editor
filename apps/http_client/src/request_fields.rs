@@ -5,8 +5,8 @@ use gpui_kit::base::{
     input::{InputEvent, Paste},
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, Size, input::InputState, menu::DropdownMenu as _,
-    popover::Popover, scroll::ScrollableElement as _,
+    ActiveTheme as _, Sizable as _, Size, checkbox::Checkbox, input::InputState,
+    menu::DropdownMenu as _, popover::Popover, scroll::ScrollableElement as _,
 };
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, CursorStyle, Div, Entity, EntityId,
@@ -65,6 +65,14 @@ struct HeaderDefaultsState {
     dismissed: Vec<DefaultHeaderId>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Deserialize, serde::Serialize)]
 pub(super) struct SavedHeaders {
     rows: Vec<SavedHeader>,
@@ -77,11 +85,24 @@ struct SavedHeader {
     value: String,
     default_index: Option<usize>,
     inherited: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    enabled: bool,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+pub(super) struct SavedField {
+    key: String,
+    value: String,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    has_value: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    enabled: bool,
 }
 
 struct ParamRow {
     id: usize,
     default_id: Option<DefaultHeaderId>,
+    enabled: bool,
     key: Entity<InputState>,
     value: Entity<InputState>,
     has_value: bool,
@@ -104,6 +125,8 @@ enum FieldMode {
         headers: Entity<RequestFields>,
         last_cookie_header: Option<String>,
     },
+    UrlEncoded,
+    MultiPart,
 }
 
 pub(super) struct RequestFields {
@@ -134,17 +157,37 @@ impl RequestFields {
         matches!(self.mode, FieldMode::Cookies { .. })
     }
 
+    fn is_form(&self) -> bool {
+        matches!(self.mode, FieldMode::UrlEncoded | FieldMode::MultiPart)
+    }
+
+    fn has_checkbox(&self) -> bool {
+        !matches!(
+            self.mode,
+            FieldMode::Headers {
+                assigns_default_ids: true,
+                ..
+            }
+        )
+    }
+
     fn defaults(&self) -> Option<&HeaderDefaultsState> {
         match &self.mode {
             FieldMode::Headers { defaults, .. } => defaults.as_ref(),
-            FieldMode::Query { .. } | FieldMode::Cookies { .. } => None,
+            FieldMode::Query { .. }
+            | FieldMode::Cookies { .. }
+            | FieldMode::UrlEncoded
+            | FieldMode::MultiPart => None,
         }
     }
 
     fn defaults_mut(&mut self) -> Option<&mut HeaderDefaultsState> {
         match &mut self.mode {
             FieldMode::Headers { defaults, .. } => defaults.as_mut(),
-            FieldMode::Query { .. } | FieldMode::Cookies { .. } => None,
+            FieldMode::Query { .. }
+            | FieldMode::Cookies { .. }
+            | FieldMode::UrlEncoded
+            | FieldMode::MultiPart => None,
         }
     }
 
@@ -171,6 +214,43 @@ impl RequestFields {
         params
     }
 
+    pub(super) fn restore_query(
+        url: Entity<InputState>,
+        saved: Vec<SavedField>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let subscription = cx.subscribe_in(&url, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.sync_from_url(window, cx);
+            }
+        });
+        let url_value = url.read(cx).value();
+        let last_query = split_url(&url_value).1.map(str::to_owned);
+        let mut params = Self::new(
+            FieldMode::Query { url, last_query },
+            Some(subscription),
+            cx,
+        );
+        for field in saved {
+            let value = field.has_value.then_some(field.value);
+            let original = encode_pair(&field.key, value.as_deref(), None);
+            let mut row = params.create_row(
+                None,
+                field.key,
+                value,
+                original,
+                RowInheritance::None,
+                window,
+                cx,
+            );
+            row.enabled = field.enabled;
+            params.rows.push(row);
+        }
+        params.ensure_empty_row(window, cx);
+        params
+    }
+
     pub(super) fn cookies(
         headers: Entity<RequestFields>,
         window: &mut Window,
@@ -190,6 +270,143 @@ impl RequestFields {
         cookies.sync_from_headers(window, cx);
         cookies.ensure_empty_row(window, cx);
         cookies
+    }
+
+    pub(super) fn restore_cookies(
+        headers: Entity<RequestFields>,
+        saved: Vec<SavedField>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let subscription = cx.observe_in(&headers, window, |this, _, window, cx| {
+            this.sync_from_headers(window, cx);
+        });
+        let last_cookie_header = headers.read(cx).cookie_header(cx);
+        let mut cookies = Self::new(
+            FieldMode::Cookies {
+                headers,
+                last_cookie_header,
+            },
+            Some(subscription),
+            cx,
+        );
+        for field in saved {
+            let mut row = cookies.new_cookie_row(&field.key, &field.value, window, cx);
+            row.enabled = field.enabled;
+            cookies.rows.push(row);
+        }
+        cookies.ensure_empty_row(window, cx);
+        cookies
+    }
+
+    pub(super) fn url_encoded(
+        text: &str,
+        saved: Vec<SavedField>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::form_fields(FieldMode::UrlEncoded, text, saved, window, cx)
+    }
+
+    pub(super) fn multipart(
+        text: &str,
+        saved: Vec<SavedField>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::form_fields(FieldMode::MultiPart, text, saved, window, cx)
+    }
+
+    fn form_fields(
+        mode: FieldMode,
+        text: &str,
+        saved: Vec<SavedField>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut fields = Self::new(mode, None, cx);
+        if saved.is_empty() {
+            fields.append_form_lines(text, window, cx);
+        } else {
+            for field in saved {
+                let mut row = fields.create_row(
+                    None,
+                    field.key,
+                    Some(field.value),
+                    None,
+                    RowInheritance::None,
+                    window,
+                    cx,
+                );
+                row.enabled = field.enabled;
+                fields.rows.push(row);
+            }
+        }
+        fields.ensure_empty_row(window, cx);
+        fields
+    }
+
+    fn append_form_lines(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        for (key, value) in parse_form_lines(text) {
+            let row = self.create_row(None, key, Some(value), None, RowInheritance::None, window, cx);
+            self.rows.push(row);
+        }
+    }
+
+    pub(super) fn set_form_text(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_form() {
+            return;
+        }
+        self.rows.clear();
+        self.append_form_lines(text, window, cx);
+        self.ensure_empty_row(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn form_text(&self, cx: &App) -> String {
+        self.rows
+            .iter()
+            .filter(|row| row.enabled)
+            .filter_map(|row| {
+                let key = row.key.read(cx).value();
+                let key = key.trim();
+                if key.is_empty() {
+                    return None;
+                }
+                let value = row.value.read(cx).value();
+                let clean = |text: &str| {
+                    text.chars()
+                        .filter(|&ch| !matches!(ch, '\r' | '\n'))
+                        .collect::<String>()
+                };
+                Some(format!("{}={}", clean(key), clean(&value)))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub(super) fn save_fields_if_disabled(&self, cx: &App) -> Vec<SavedField> {
+        if self.rows.iter().all(|row| row.enabled) {
+            return Vec::new();
+        }
+        self.rows
+            .iter()
+            .filter_map(|row| {
+                let key = row.key.read(cx).value().to_string();
+                let value = row.value.read(cx).value().to_string();
+                (!key.is_empty() || !value.is_empty() || !row.enabled).then_some(SavedField {
+                    key,
+                    value,
+                    has_value: row.has_value,
+                    enabled: row.enabled,
+                })
+            })
+            .collect()
     }
 
     pub(super) fn default_headers(
@@ -277,14 +494,14 @@ impl RequestFields {
                 let name = row.key.read(cx).value().to_string();
                 let value = row.value.read(cx).value().to_string();
                 let default_index = row.inheritance.default_id().and_then(default_index);
-                (!name.is_empty() || !value.is_empty() || default_index.is_some()).then_some(
-                    SavedHeader {
+                (!name.is_empty() || !value.is_empty() || default_index.is_some() || !row.enabled)
+                    .then_some(SavedHeader {
                         name,
                         value,
                         default_index,
                         inherited: matches!(row.inheritance, RowInheritance::Inherited(_)),
-                    },
-                )
+                        enabled: row.enabled,
+                    })
             })
             .collect();
         SavedHeaders {
@@ -330,7 +547,8 @@ impl RequestFields {
                 (Some(default), false) => RowInheritance::Overridden(default.id),
                 (None, _) => RowInheritance::None,
             };
-            let row = fields.new_header_row(&header.name, &header.value, inheritance, window, cx);
+            let mut row = fields.new_header_row(&header.name, &header.value, inheritance, window, cx);
+            row.enabled = header.enabled;
             fields.rows.push(row);
         }
         fields.ensure_empty_row(window, cx);
@@ -481,6 +699,7 @@ impl RequestFields {
                 continue;
             }
             if self.rows.len() == 1
+                && self.rows[0].enabled
                 && self.rows[0].inheritance == RowInheritance::None
                 && self.rows[0].key.read(cx).value().is_empty()
                 && self.rows[0].value.read(cx).value().is_empty()
@@ -554,6 +773,7 @@ impl RequestFields {
     pub(super) fn header_text(&self, cx: &App) -> String {
         self.rows
             .iter()
+            .filter(|row| row.enabled)
             .filter_map(|row| {
                 let key = row.key.read(cx).value();
                 let key = key.trim();
@@ -566,12 +786,13 @@ impl RequestFields {
     pub(super) fn cookie_header(&self, cx: &App) -> Option<String> {
         let mut combined = String::new();
         for row in &self.rows {
-            if !row
-                .key
-                .read(cx)
-                .value()
-                .trim()
-                .eq_ignore_ascii_case("Cookie")
+            if !row.enabled
+                || !row
+                    .key
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .eq_ignore_ascii_case("Cookie")
             {
                 continue;
             }
@@ -635,6 +856,7 @@ impl RequestFields {
         if let Some(value) = value {
             if let Some(existing_id) = existing {
                 if let Some(row) = self.rows.iter_mut().find(|row| row.id == existing_id) {
+                    row.enabled = true;
                     if let RowInheritance::Inherited(id) = row.inheritance {
                         row.inheritance = RowInheritance::Overridden(id);
                     }
@@ -657,7 +879,8 @@ impl RequestFields {
                 let inheritance =
                     unlinked_default_id.map_or(RowInheritance::None, RowInheritance::Overridden);
                 if let Some(row) = self.rows.iter_mut().find(|row| {
-                    row.inheritance == RowInheritance::None
+                    row.enabled
+                        && row.inheritance == RowInheritance::None
                         && row.key.read(cx).value().is_empty()
                         && row.value.read(cx).value().is_empty()
                 }) {
@@ -785,7 +1008,7 @@ impl RequestFields {
         let key_placeholder = match self.mode {
             FieldMode::Headers { .. } => "Header Name",
             FieldMode::Cookies { .. } => "Cookie Name",
-            FieldMode::Query { .. } => "Key",
+            FieldMode::Query { .. } | FieldMode::UrlEncoded | FieldMode::MultiPart => "Key",
         };
         let key = cx.new(|cx| {
             InputState::new(window, cx)
@@ -809,6 +1032,7 @@ impl RequestFields {
         ParamRow {
             id,
             default_id,
+            enabled: true,
             key,
             value,
             has_value,
@@ -817,6 +1041,30 @@ impl RequestFields {
             original,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn set_row_enabled(
+        &mut self,
+        id: usize,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let headers = self.is_headers();
+        let Some(row) = self.rows.iter_mut().find(|row| row.id == id) else {
+            return;
+        };
+        if row.enabled == enabled {
+            return;
+        }
+        row.enabled = enabled;
+        if headers
+            && !enabled
+            && let RowInheritance::Inherited(default_id) = row.inheritance
+        {
+            row.inheritance = RowInheritance::Overridden(default_id);
+        }
+        self.sync_to_target(window, cx);
     }
 
     fn mark_row_edited(&mut self, id: usize) {
@@ -874,6 +1122,7 @@ impl RequestFields {
             return;
         };
         row.editing_header = false;
+        row.enabled = true;
         row.inheritance = RowInheritance::Inherited(default_id);
         update_field(&row.key, name, window, cx);
         update_field(&row.value, value, window, cx);
@@ -907,15 +1156,23 @@ impl RequestFields {
         if let FieldMode::Query { last_query, .. } = &mut self.mode {
             *last_query = query.clone();
         }
-        let pairs = query
+        let pairs: Vec<_> = query
             .as_deref()
             .into_iter()
             .flat_map(|query| query.split('&'))
-            .filter(|pair| !pair.is_empty());
+            .filter(|pair| !pair.is_empty())
+            .collect();
+        let enabled_indices: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| row.enabled.then_some(index))
+            .collect();
         let mut count = 0;
-        for (index, pair) in pairs.enumerate() {
+        for (pair_index, pair) in pairs.into_iter().enumerate() {
             count += 1;
-            if let Some(row) = self.rows.get_mut(index) {
+            if let Some(&row_index) = enabled_indices.get(pair_index) {
+                let row = &mut self.rows[row_index];
                 if row.original.as_deref() == Some(pair) {
                     continue;
                 }
@@ -929,7 +1186,12 @@ impl RequestFields {
                 self.rows.push(row);
             }
         }
-        self.rows.truncate(count);
+        for &row_index in enabled_indices[count.min(enabled_indices.len())..]
+            .iter()
+            .rev()
+        {
+            self.rows.remove(row_index);
+        }
         self.ensure_empty_row(window, cx);
         cx.notify();
     }
@@ -959,8 +1221,15 @@ impl RequestFields {
             .as_deref()
             .map(parse_cookie_header)
             .unwrap_or_default();
-        for (index, (name, value)) in pairs.iter().enumerate() {
-            if let Some(row) = self.rows.get_mut(index) {
+        let enabled_indices: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| row.enabled.then_some(index))
+            .collect();
+        for (pair_index, (name, value)) in pairs.iter().enumerate() {
+            if let Some(&row_index) = enabled_indices.get(pair_index) {
+                let row = &mut self.rows[row_index];
                 update_field(&row.key, name.clone(), window, cx);
                 row.has_value = true;
                 update_field(&row.value, value.clone(), window, cx);
@@ -969,7 +1238,12 @@ impl RequestFields {
                 self.rows.push(row);
             }
         }
-        self.rows.truncate(pairs.len());
+        for &row_index in enabled_indices[pairs.len().min(enabled_indices.len())..]
+            .iter()
+            .rev()
+        {
+            self.rows.remove(row_index);
+        }
         self.ensure_empty_row(window, cx);
         cx.notify();
     }
@@ -983,7 +1257,7 @@ impl RequestFields {
 
     fn sync_to_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.mode {
-            FieldMode::Headers { .. } => cx.notify(),
+            FieldMode::Headers { .. } | FieldMode::UrlEncoded | FieldMode::MultiPart => cx.notify(),
             FieldMode::Query { url, .. } => {
                 let url_field = url.clone();
                 let mut query = String::new();
@@ -991,7 +1265,9 @@ impl RequestFields {
                     let key = row.key.read(cx).value();
                     let value = row.has_value.then(|| row.value.read(cx).value());
                     row.original = encode_pair(&key, value.as_deref(), row.original.as_deref());
-                    if let Some(pair) = &row.original {
+                    if row.enabled
+                        && let Some(pair) = &row.original
+                    {
                         if !query.is_empty() {
                             query.push('&');
                         }
@@ -1015,6 +1291,7 @@ impl RequestFields {
                     let entries: Vec<_> = self
                         .rows
                         .iter()
+                        .filter(|row| row.enabled)
                         .map(|row| (row.key.read(cx).value(), row.value.read(cx).value()))
                         .collect();
                     format_cookies(
@@ -1099,7 +1376,9 @@ impl RequestFields {
             .map(|(name, value)| self.new_cookie_row(&name, &value, window, cx))
             .collect();
         let is_blank_row = |row: &ParamRow, cx: &App| {
-            row.key.read(cx).value().trim().is_empty() && row.value.read(cx).value().trim().is_empty()
+            row.enabled
+                && row.key.read(cx).value().trim().is_empty()
+                && row.value.read(cx).value().trim().is_empty()
         };
         let mut removed_focused = false;
         if let Some(focused_idx) = focused_row_id.and_then(|id| {
@@ -1204,16 +1483,37 @@ impl RequestFields {
         let foreground = cx.theme().muted_foreground;
         let headers = self.is_headers();
         let cookies = self.is_cookies();
+        let form = self.is_form();
+        let has_checkbox = self.has_checkbox();
+        let enabled = row.enabled;
         let has_inheritance_column = self.defaults().is_some();
-        let (reorder_label, remove_label) = if headers {
-            ("Reorder header with Up or Down", "Remove header")
+        let (reorder_label, remove_label, toggle_label) = if headers {
+            (
+                "Reorder header with Up or Down",
+                "Remove header",
+                if enabled { "Disable header" } else { "Enable header" },
+            )
         } else if cookies {
-            ("Reorder cookie with Up or Down", "Remove cookie")
+            (
+                "Reorder cookie with Up or Down",
+                "Remove cookie",
+                if enabled { "Disable cookie" } else { "Enable cookie" },
+            )
+        } else if form {
+            (
+                "Reorder field with Up or Down",
+                "Remove field",
+                if enabled { "Disable field" } else { "Enable field" },
+            )
         } else {
-            ("Reorder parameter with Up or Down", "Remove parameter")
+            (
+                "Reorder parameter with Up or Down",
+                "Remove parameter",
+                if enabled { "Disable parameter" } else { "Enable parameter" },
+            )
         };
         let key = row.key.read(cx).value();
-        let draft = if headers || cookies {
+        let draft = if headers || cookies || form {
             key.is_empty()
         } else {
             row.original.is_none()
@@ -1224,12 +1524,15 @@ impl RequestFields {
             DragFieldStyle::Header
         } else if cookies {
             DragFieldStyle::Cookie
+        } else if form {
+            DragFieldStyle::Form
         } else {
             DragFieldStyle::Query
         };
         let drag = ParamDrag {
             list,
             id,
+            enabled: has_checkbox.then_some(enabled),
             key,
             value: row.has_value.then(|| row.value.read(cx).value()),
             style: drag_style,
@@ -1304,19 +1607,66 @@ impl RequestFields {
                     }))
                     .track_unfocused_cursor(),
             )
+            .when(has_checkbox, |view| {
+                view.child(
+                    div()
+                        .id(("field-toggle-cell", id))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .child(
+                            Checkbox::new(("field-enabled", id))
+                                .indicator_color(palette::get(cx).foreground)
+                                .with_size(Size::Small)
+                                .cursor_pointer()
+                                .checked(enabled)
+                                .tooltip(toggle_label)
+                                .accessibility_label(toggle_label)
+                                .on_change(cx.listener(move |this, checked: &bool, window, cx| {
+                                    this.set_row_enabled(id, *checked, window, cx);
+                                })),
+                        )
+                        .track_unfocused_cursor(),
+                )
+            })
             .map(|view| {
                 if headers {
                     view.child(self.header_key(row, draft, cx)).child(
-                        param_field(draft, cx).child(field_input(&row.value, "Header value")),
+                        param_field(draft, cx)
+                            .when(!enabled, |field| field.opacity(0.5))
+                            .child(field_input(&row.value, "Header value")),
                     )
                 } else if cookies {
                     view.child(
-                        param_field(draft, cx).child(field_input(&row.key, "Cookie name")),
+                        param_field(draft, cx)
+                            .when(!enabled, |field| field.opacity(0.5))
+                            .child(field_input(&row.key, "Cookie name")),
                     )
-                    .child(param_field(draft, cx).child(field_input(&row.value, "Cookie value")))
+                    .child(
+                        param_field(draft, cx)
+                            .when(!enabled, |field| field.opacity(0.5))
+                            .child(field_input(&row.value, "Cookie value")),
+                    )
+                } else if form {
+                    view.child(
+                        param_field(draft, cx)
+                            .when(!enabled, |field| field.opacity(0.5))
+                            .child(field_input(&row.key, "Field key")),
+                    )
+                    .child(
+                        param_field(draft, cx)
+                            .when(!enabled, |field| field.opacity(0.5))
+                            .child(field_input(&row.value, "Field value")),
+                    )
                 } else {
-                    view.child(param_field(draft, cx).child(field_input(&row.key, "Parameter key")))
-                        .child(self.value_field(row, cx))
+                    view.child(
+                        param_field(draft, cx)
+                            .when(!enabled, |field| field.opacity(0.5))
+                            .child(field_input(&row.key, "Parameter key")),
+                    )
+                    .child(self.value_field(row, cx))
                 }
             })
             .child(
@@ -1430,6 +1780,7 @@ impl RequestFields {
                 })
             });
         param_field(draft, cx)
+            .when(!row.enabled, |field| field.opacity(0.5))
             .when(!row.editing_header, |field| {
                 field.flex_col().items_stretch().justify_center()
             })
@@ -1501,6 +1852,7 @@ impl RequestFields {
                     })
             });
         param_field(row.original.is_none(), cx)
+            .when(!row.enabled, |field| field.opacity(0.5))
             .when(!has_value, |field| {
                 field.flex_col().items_stretch().justify_center()
             })
@@ -1523,7 +1875,9 @@ impl Render for RequestFields {
             FieldMode::Headers { .. } => "Add header",
             FieldMode::Cookies { .. } => "Add cookie",
             FieldMode::Query { .. } => "Add parameter",
+            FieldMode::UrlEncoded | FieldMode::MultiPart => "Add field",
         };
+        let has_checkbox = self.has_checkbox();
         let list = div()
             .id("query-parameter-scroll")
             .size_full()
@@ -1551,14 +1905,19 @@ impl Render for RequestFields {
                     .children(self.rows.iter().map(|row| self.row(row, cx))),
             )
             .child(
-                div().flex().flex_none().pl_8().child(
-                    action_button("add-query-param", cx)
-                        .with_size(Size::Small)
-                        .tooltip(add_label)
-                        .accessibility_label(add_label)
-                        .icon(small_icon(ADD_ICON, cx.theme().muted_foreground))
-                        .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
-                ),
+                div()
+                    .flex()
+                    .flex_none()
+                    .when(!has_checkbox, |el| el.pl_8())
+                    .when(has_checkbox, |el| el.pl(rems(3.375)))
+                    .child(
+                        action_button("add-query-param", cx)
+                            .with_size(Size::Small)
+                            .tooltip(add_label)
+                            .accessibility_label(add_label)
+                            .icon(small_icon(ADD_ICON, cx.theme().muted_foreground))
+                            .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
+                    ),
             );
         div()
             .id("query-parameters")
@@ -1590,12 +1949,14 @@ enum DragFieldStyle {
     Query,
     Header,
     Cookie,
+    Form,
 }
 
 #[derive(Clone)]
 struct ParamDrag {
     list: EntityId,
     id: usize,
+    enabled: Option<bool>,
     key: SharedString,
     value: Option<SharedString>,
     style: DragFieldStyle,
@@ -1608,6 +1969,7 @@ impl Render for ParamDrag {
         let muted = cx.theme().muted_foreground;
         let placeholder = param_placeholder_color(cx);
         let key_empty = self.key.is_empty();
+        let disabled = self.enabled == Some(false);
         let draft =
             key_empty && (self.style != DragFieldStyle::Query || self.value.is_none());
         div()
@@ -1629,8 +1991,17 @@ impl Render for ParamDrag {
                     .justify_center()
                     .child(small_icon(DRAG_ICON, muted)),
             )
+            .when_some(self.enabled, |view, enabled| {
+                view.child(
+                    Checkbox::new(("drag-field-enabled", self.id))
+                        .indicator_color(palette::get(cx).foreground)
+                        .with_size(Size::Small)
+                        .checked(enabled),
+                )
+            })
             .child(
                 param_field(draft, cx)
+                    .when(disabled, |field| field.opacity(0.5))
                     .px_2()
                     .justify_between()
                     .child(
@@ -1642,7 +2013,7 @@ impl Render for ParamDrag {
                                 match self.style {
                                     DragFieldStyle::Header => "Header Name".into(),
                                     DragFieldStyle::Cookie => "Cookie Name".into(),
-                                    DragFieldStyle::Query => "Key".into(),
+                                    DragFieldStyle::Query | DragFieldStyle::Form => "Key".into(),
                                 }
                             } else {
                                 self.key.clone()
@@ -1654,6 +2025,7 @@ impl Render for ParamDrag {
             )
             .child(
                 param_field(draft, cx)
+                    .when(disabled, |field| field.opacity(0.5))
                     .px_2()
                     .justify_between()
                     .child(
@@ -1722,6 +2094,19 @@ pub(super) fn param_placeholder_color(cx: &App) -> Hsla {
         .style
         .editor_line_number
         .unwrap_or(cx.theme().muted_foreground)
+}
+
+fn parse_form_lines(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| {
+            let (key, value) = match line.split_once('=') {
+                Some((key, value)) => (key.trim(), value),
+                None => (line.trim(), ""),
+            };
+            (!key.is_empty()).then(|| (key.to_owned(), value.to_owned()))
+        })
+        .collect()
 }
 
 fn update_field(field: &Entity<InputState>, text: String, window: &mut Window, cx: &mut App) {
@@ -1828,7 +2213,21 @@ fn parse_cookie_json(text: &str) -> Option<Vec<(String, String)>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_cookies, parse_cookie_header, parse_cookie_json};
+    use super::{format_cookies, parse_cookie_header, parse_cookie_json, parse_form_lines};
+
+    #[test]
+    fn parses_form_lines_preserving_values_and_equals() {
+        assert_eq!(parse_form_lines(""), Vec::new());
+        assert_eq!(parse_form_lines("  \n\r\n "), Vec::new());
+        assert_eq!(
+            parse_form_lines("  key = val \n token=a=b==\n  bare \n =no_key"),
+            vec![
+                ("key".into(), " val ".into()),
+                ("token".into(), "a=b==".into()),
+                ("bare".into(), String::new()),
+            ]
+        );
+    }
 
     #[test]
     fn parses_cookie_header_pairs_preserving_equals_in_values() {

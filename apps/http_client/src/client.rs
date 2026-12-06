@@ -60,7 +60,7 @@ use crate::{
         minimize_json_control, request_settings_controls, set_timeout_input, timeout_input,
         timeout_seconds,
     },
-    request_fields::{RequestFields, SavedHeaders},
+    request_fields::{RequestFields, SavedField, SavedHeaders},
     request_tags::{
         PopoverAnchor, RequestTag, TagCatalog, TagColorPicker, TagCreator, normalize_hex_color,
         parse_tag_color, tag_foreground,
@@ -438,7 +438,11 @@ struct SavedRequest {
     dates: RequestDates,
     method: HttpMethod,
     url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    params: Vec<SavedField>,
     headers: SavedHeaders,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cookies: Vec<SavedField>,
     body_format: BodyFormat,
     timeout_seconds: Option<u32>,
     timeout_inherited: bool,
@@ -451,7 +455,11 @@ struct SavedRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tags: Vec<RequestTag>,
     url_encoded: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    url_encoded_rows: Vec<SavedField>,
     multipart: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    multipart_rows: Vec<SavedField>,
     text: String,
     selected_panel: RequestTab,
 }
@@ -1093,8 +1101,8 @@ pub(super) struct HttpClient {
     url: Entity<InputState>,
     request: JsonBody,
     body_format: BodyFormat,
-    url_encoded_body: Entity<TextareaState>,
-    multipart_body: Entity<TextareaState>,
+    url_encoded_body: Entity<RequestFields>,
+    multipart_body: Entity<RequestFields>,
     text_body: Entity<TextareaState>,
     binary_file: Option<(SharedString, SharedString)>,
     binary_focus: FocusHandle,
@@ -1229,21 +1237,50 @@ impl HttpClient {
                 .placeholder("https://")
                 .default_value(url_text)
         });
-        let params = cx.new(|cx| RequestFields::query(url.clone(), window, cx));
         let drafts_loading = session.is_some();
-        let (saved_headers, timeout_inherited, follow_redirects_inherited, request_tab, drafts) =
-            session.map_or(
-                (None, !restored, !restored, RequestTab::Body, None),
-                |saved| {
-                    (
-                        Some(saved.headers),
-                        saved.timeout_inherited,
-                        saved.follow_redirects_inherited,
-                        saved.selected_panel,
-                        Some((saved.url_encoded, saved.multipart, saved.text)),
-                    )
-                },
-            );
+        let (
+            saved_params,
+            saved_headers,
+            saved_cookies,
+            saved_url_encoded_rows,
+            saved_multipart_rows,
+            timeout_inherited,
+            follow_redirects_inherited,
+            request_tab,
+            drafts,
+        ) = session.map_or(
+            (
+                Vec::new(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                !restored,
+                !restored,
+                RequestTab::Body,
+                None,
+            ),
+            |saved| {
+                (
+                    saved.params,
+                    Some(saved.headers),
+                    saved.cookies,
+                    saved.url_encoded_rows,
+                    saved.multipart_rows,
+                    saved.timeout_inherited,
+                    saved.follow_redirects_inherited,
+                    saved.selected_panel,
+                    Some((saved.url_encoded, saved.multipart, saved.text)),
+                )
+            },
+        );
+        let params = cx.new(|cx| {
+            if saved_params.is_empty() {
+                RequestFields::query(url.clone(), window, cx)
+            } else {
+                RequestFields::restore_query(url.clone(), saved_params, window, cx)
+            }
+        });
         let headers = cx.new(|cx| {
             if let Some(saved) = saved_headers {
                 RequestFields::restore_headers(defaults, saved, window, cx)
@@ -1253,7 +1290,13 @@ impl HttpClient {
                 RequestFields::request_headers(defaults, &header_text, window, cx)
             }
         });
-        let cookies = cx.new(|cx| RequestFields::cookies(headers.clone(), window, cx));
+        let cookies = cx.new(|cx| {
+            if saved_cookies.is_empty() {
+                RequestFields::cookies(headers.clone(), window, cx)
+            } else {
+                RequestFields::restore_cookies(headers.clone(), saved_cookies, window, cx)
+            }
+        });
         let timeout = cx.new(|cx| timeout_input(timeout_seconds, window, cx));
         let timeout_subscription = cx.subscribe(&timeout, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) && this.timeout_inherited {
@@ -1369,16 +1412,10 @@ impl HttpClient {
             url,
             request,
             body_format,
-            url_encoded_body: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("name=value")
-                    .default_value(url_encoded)
-            }),
-            multipart_body: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("name=value")
-                    .default_value(multipart)
-            }),
+            url_encoded_body: cx
+                .new(|cx| RequestFields::url_encoded(&url_encoded, saved_url_encoded_rows, window, cx)),
+            multipart_body: cx
+                .new(|cx| RequestFields::multipart(&multipart, saved_multipart_rows, window, cx)),
             text_body: cx.new(|cx| TextareaState::new(window, cx).default_value(plain_text)),
             binary_file: None,
             binary_focus: cx.focus_handle(),
@@ -1484,10 +1521,7 @@ impl HttpClient {
             return;
         }
         self.normalize_url(window, cx);
-        let text_body = self
-            .body_textarea()
-            .map(|field| field.read(cx).value())
-            .unwrap_or_default();
+        let text_body = self.body_text(cx);
         let request = self.request_snapshot(cx);
         self.sent_http_url = request
             .url
@@ -1549,7 +1583,9 @@ impl HttpClient {
             dates: self.dates,
             method: self.method,
             url: self.url.read(cx).value().to_string(),
+            params: self.params.read(cx).save_fields_if_disabled(cx),
             headers: self.headers.read(cx).save_headers(cx),
+            cookies: self.cookies.read(cx).save_fields_if_disabled(cx),
             body_format: self.body_format,
             timeout_seconds: timeout_seconds(&self.timeout, self.timeout_enabled, cx),
             timeout_inherited: self.timeout_inherited,
@@ -1558,8 +1594,10 @@ impl HttpClient {
             convert_json_on_send: self.convert_json_on_send,
             minimize_json_on_send: self.minimize_json_on_send,
             tags: self.saved_tags(),
-            url_encoded: self.url_encoded_body.read(cx).value().to_string(),
-            multipart: self.multipart_body.read(cx).value().to_string(),
+            url_encoded: self.url_encoded_body.read(cx).form_text(cx),
+            url_encoded_rows: self.url_encoded_body.read(cx).save_fields_if_disabled(cx),
+            multipart: self.multipart_body.read(cx).form_text(cx),
+            multipart_rows: self.multipart_body.read(cx).save_fields_if_disabled(cx),
             text: self.text_body.read(cx).value().to_string(),
             selected_panel: self.request_tab,
         }
@@ -1826,14 +1864,14 @@ impl HttpClient {
             SharedString::default()
         };
         let url_encoded_body = if self.body_format == BodyFormat::UrlEncoded {
-            self.url_encoded_body.read(cx).value()
+            self.url_encoded_body.read(cx).form_text(cx)
         } else {
-            SharedString::default()
+            String::new()
         };
         let multipart_body = if self.body_format == BodyFormat::MultiPart {
-            self.multipart_body.read(cx).value()
+            self.multipart_body.read(cx).form_text(cx)
         } else {
-            SharedString::default()
+            String::new()
         };
         let binary_name = self
             .binary_file
@@ -1870,9 +1908,21 @@ impl HttpClient {
     ) {
         self.method = request.method;
         self.body_format = request.body_format;
-        if let Some(field) = self.body_textarea() {
-            let body = request.body.clone();
-            field.update(cx, |field, cx| field.set_value(body, window, cx));
+        match self.body_format {
+            BodyFormat::UrlEncoded => {
+                self.url_encoded_body
+                    .update(cx, |fields, cx| fields.set_form_text(&request.body, window, cx));
+            }
+            BodyFormat::MultiPart => {
+                self.multipart_body
+                    .update(cx, |fields, cx| fields.set_form_text(&request.body, window, cx));
+            }
+            BodyFormat::Text => {
+                let body = request.body.clone();
+                self.text_body
+                    .update(cx, |field, cx| field.set_value(body, window, cx));
+            }
+            _ => {}
         }
         // Settings the command leaves out keep inheriting the request defaults.
         if let Some(seconds) = request.timeout_seconds {
@@ -1887,12 +1937,12 @@ impl HttpClient {
         cx.notify();
     }
 
-    fn body_textarea(&self) -> Option<&Entity<TextareaState>> {
+    fn body_text(&self, cx: &App) -> String {
         match self.body_format {
-            BodyFormat::UrlEncoded => Some(&self.url_encoded_body),
-            BodyFormat::MultiPart => Some(&self.multipart_body),
-            BodyFormat::Text => Some(&self.text_body),
-            _ => None,
+            BodyFormat::UrlEncoded => self.url_encoded_body.read(cx).form_text(cx),
+            BodyFormat::MultiPart => self.multipart_body.read(cx).form_text(cx),
+            BodyFormat::Text => self.text_body.read(cx).value().to_string(),
+            _ => String::new(),
         }
     }
 
@@ -3261,19 +3311,9 @@ impl HttpClient {
 
     fn request_content(&self, cx: &mut Context<Self>) -> AnyElement {
         match self.request_tab {
-            RequestTab::Params => self.params.clone().into_any_element(),
-            RequestTab::Headers => div()
-                .size_full()
-                .max_w(rems(DETAIL_PANE_MAX_WIDTH_REMS))
-                .mx_auto()
-                .child(self.headers.clone())
-                .into_any_element(),
-            RequestTab::Cookies => div()
-                .size_full()
-                .max_w(rems(DETAIL_PANE_MAX_WIDTH_REMS))
-                .mx_auto()
-                .child(self.cookies.clone())
-                .into_any_element(),
+            RequestTab::Params => detail_pane(self.params.clone()),
+            RequestTab::Headers => detail_pane(self.headers.clone()),
+            RequestTab::Cookies => detail_pane(self.cookies.clone()),
             RequestTab::Settings => self.request_settings(cx).into_any_element(),
             RequestTab::Body => self.request_body_content(cx),
         }
@@ -3662,20 +3702,16 @@ impl HttpClient {
     }
 
     fn request_body_content(&self, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(field) = self.body_textarea() {
-            return Textarea::new(field)
+        match self.body_format {
+            BodyFormat::Json => self.json_body_content(false, cx).into_any_element(),
+            BodyFormat::UrlEncoded => detail_pane(self.url_encoded_body.clone()),
+            BodyFormat::MultiPart => detail_pane(self.multipart_body.clone()),
+            BodyFormat::Text => Textarea::new(&self.text_body)
                 .appearance(false)
                 .size_full()
                 .font_family(cx.theme().mono_font_family.clone())
-                .aria_label(if self.body_format == BodyFormat::Text {
-                    "Text request body"
-                } else {
-                    "Request body fields, one name=value per line"
-                })
-                .into_any_element();
-        }
-        match self.body_format {
-            BodyFormat::Json => self.json_body_content(false, cx).into_any_element(),
+                .aria_label("Text request body")
+                .into_any_element(),
             BodyFormat::Binary => {
                 let icon_color = cx.theme().muted_foreground;
                 let highlight = palette::get(cx).selection;
@@ -5755,10 +5791,7 @@ impl Workspace {
             dates: client.dates,
         })
         .expect("Serialize archived request");
-        let text = client
-            .body_textarea()
-            .map(|field| field.read(cx).value())
-            .unwrap_or_default();
+        let text = client.body_text(cx);
         tab.archiving = true;
         tab.client.update(cx, |client, cx| {
             client.archiving = true;
@@ -6119,6 +6152,15 @@ fn format_byte_size(bytes: u64) -> String {
 
 fn exchange_header() -> Div {
     div().flex_none().flex().items_center().h(px(30.)).mb_2()
+}
+
+fn detail_pane(content: impl IntoElement) -> AnyElement {
+    div()
+        .size_full()
+        .max_w(rems(DETAIL_PANE_MAX_WIDTH_REMS))
+        .mx_auto()
+        .child(content)
+        .into_any_element()
 }
 
 fn segment_button(id: impl Into<ElementId>, selected: bool, cx: &App) -> Button {

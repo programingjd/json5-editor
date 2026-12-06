@@ -54,6 +54,7 @@ test('combines name, URL path, headers, MIME type and all body conditions', () =
   const headers = [
     { name: 'X-Tag', value: 'release-42' },
     { name: 'X-Flag', value: '' },
+    { name: 'X-Disabled', value: 'secret', enabled: false },
     { name: 'Content-Type', value: 'Application/JSON; charset=utf-8' },
   ];
   const body = '{"status":"ok","version":42}';
@@ -73,6 +74,7 @@ test('combines name, URL path, headers, MIME type and all body conditions', () =
     },
   });
   assert.deepEqual(searchRequests(filters, active, [], []).map(result => result.id), ['history:1']);
+  assert.deepEqual(searchRequests(search({ headers: [{ name: 'X-Disabled' }] }), active, [], []), []);
   filters.url.include_query = true;
   assert.deepEqual(searchRequests(filters, active, [], []), []);
   filters.url.value = '/api?trace=true';

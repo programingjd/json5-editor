@@ -150,7 +150,7 @@ pub fn run(
 }
 
 const WORKSPACE_TAB_FOREGROUND: u32 = 0x2b2b2b;
-const DETAIL_PANE_MAX_WIDTH_REMS: f32 = 39.0;
+const DETAIL_PANE_MAX_WIDTH_REMS: f32 = 58.5;
 const TIMELINE_REQUEST_FOREGROUND: u32 = 0xfd86ff;
 const TIMELINE_RESPONSE_FOREGROUND: u32 = 0x9d65ff;
 
@@ -170,8 +170,8 @@ fn apply_theme(dark: bool, cx: &mut App) {
     Theme::update(cx, |theme| {
         theme.colors.tab_active = rgb(0x553d66).into();
         theme.colors.tab_active_foreground = rgb(0xa9b7c6).into();
-        theme.colors.table = palette.background;
-        theme.colors.table_head = palette.background;
+        theme.colors.table = palette.toolbar;
+        theme.colors.table_head = palette.toolbar;
         theme.colors.table_head_foreground = palette.icon;
         theme.colors.table_hover = palette.hover;
         theme.colors.table_row_border = palette.border.opacity(0.5);

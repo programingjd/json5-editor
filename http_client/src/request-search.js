@@ -25,7 +25,7 @@ function searchedUrl(raw, { include_query, path_only }) {
 }
 
 function headerRows(headers) {
-  if (typeof headers !== 'string') return headers?.rows ?? [];
+  if (typeof headers !== 'string') return (headers?.rows ?? []).filter(({ enabled = true }) => enabled);
   return headers.split(/\r?\n/).filter(line => line.trim()).map(line => {
     const colon = line.indexOf(':');
     return colon < 0 ? { name: line.trim(), value: '' }

@@ -11,7 +11,13 @@ test('the history preview uses the selected body format and the saved header row
   const tab = {
     json_body: '{"draft":true}',
     request: {
-      headers: { rows: [{ name: 'Accept', value: '*/*' }, { name: '', value: 'ignored' }] },
+      headers: {
+        rows: [
+          { name: 'Accept', value: '*/*' },
+          { name: 'X-Disabled', value: 'skip', enabled: false },
+          { name: '', value: 'ignored' },
+        ],
+      },
       body_format: 'multi_part',
       multipart: 'field=value',
     },
