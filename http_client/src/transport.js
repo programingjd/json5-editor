@@ -65,6 +65,12 @@ export function prepareRequestBody(format, text, binaryFile) {
   throw new Error(`Unsupported request body format: ${format}`);
 }
 
+export function isHtmlResponse(headers) {
+  const value = headers?.find(([name]) => name.toLowerCase() === 'content-type')?.[1] ?? '';
+  const mime = value.split(';', 1)[0].trim().toLowerCase();
+  return mime === 'text/html' || mime === 'application/xhtml+xml';
+}
+
 /**
  * A transport accepts a request with method, URL (including query), headers, body,
  * timeout_ms (zero disables the timeout), and follow_redirects.

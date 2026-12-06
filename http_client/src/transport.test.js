@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { extractBinaryFile, prepareRequestBody } from './transport.js';
+import { extractBinaryFile, isHtmlResponse, prepareRequestBody } from './transport.js';
 
 test('form bodies preserve repeated fields and equals signs in values', () => {
   const fields = 'tag=one\r\ntag=two=three\n\n';
@@ -41,4 +41,14 @@ test('extractBinaryFile accepts dropped files, unnamed blobs, and plain text', a
   assert.equal(await pastedText.text(), 'hello');
 
   assert.equal(extractBinaryFile({ files: [], getData: () => '' }, 'pasted'), undefined);
+});
+
+test('isHtmlResponse detects HTML and XHTML Content-Type headers', () => {
+  assert.equal(isHtmlResponse([['Content-Type', 'text/html']]), true);
+  assert.equal(isHtmlResponse([['content-type', 'TEXT/HTML; charset=UTF-8']]), true);
+  assert.equal(isHtmlResponse([['Content-Type', 'application/xhtml+xml; charset=utf-8']]), true);
+  assert.equal(isHtmlResponse([['Content-Type', 'text/plain; charset=utf-8']]), false);
+  assert.equal(isHtmlResponse([['Content-Type', 'application/json']]), false);
+  assert.equal(isHtmlResponse([]), false);
+  assert.equal(isHtmlResponse(undefined), false);
 });

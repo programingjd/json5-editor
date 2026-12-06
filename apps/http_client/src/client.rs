@@ -84,6 +84,8 @@ const MORE_VERTICAL_ICON: &[u8] = include_bytes!("../../../assets/icons/more-ver
 const PLUS_ICON: &[u8] = include_bytes!("../../../assets/icons/plus.svg");
 const DELETE_ICON: &[u8] = include_bytes!("../../../assets/icons/delete.svg");
 const CHECK_ICON: &[u8] = include_bytes!("../../../assets/icons/check.svg");
+const OPEN_NEW_TAB_ICON: &[u8] = include_bytes!("../../../assets/icons/open-new-tab.svg");
+const EXTERNAL_LINK_ICON: &[u8] = include_bytes!("../../../assets/icons/external-link.svg");
 
 const RESPONSE_TABS: &[&str] = &["Response", "Headers", "Cookies", "Timeline"];
 const DEFAULT_REQUEST_FRACTION: f32 = 0.515;
@@ -479,7 +481,8 @@ pub(super) struct SavedTab {
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct OpenTabs {
-    active_tab: u32,
+    #[serde(default)]
+    active_tab: Option<u32>,
     #[serde(default)]
     next_tab_color: Option<usize>,
     #[serde(default)]
@@ -505,13 +508,21 @@ impl OpenTabs {
 #[test]
 fn saved_tab_color_cursor_is_optional_and_round_trips() {
     let mut saved: OpenTabs = serde_json::from_str(r#"{"active_tab":0,"tabs":[]}"#).unwrap();
+    assert_eq!(saved.active_tab, Some(0));
     assert_eq!(saved.next_tab_color(), TabColor::sequence(0));
     saved.next_tab_color = Some(7);
     let restored: OpenTabs = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+    assert_eq!(restored.active_tab, Some(0));
     assert_eq!(restored.next_tab_color(), TabColor::sequence(7));
+
+    let empty: OpenTabs = serde_json::from_str(r#"{"active_tab":null,"tabs":[]}"#).unwrap();
+    assert_eq!(empty.active_tab, None);
+    let empty_restored: OpenTabs =
+        serde_json::from_str(&serde_json::to_string(&empty).unwrap()).unwrap();
+    assert_eq!(empty_restored.active_tab, None);
 }
 
-fn next_open_tab_id(active_tab: u32, ids: impl IntoIterator<Item = u32>) -> Option<u32> {
+fn next_open_tab_id(active_tab: Option<u32>, ids: impl IntoIterator<Item = u32>) -> Option<u32> {
     let mut seen = std::collections::HashSet::new();
     let mut max = 0;
     for id in ids {
@@ -520,17 +531,22 @@ fn next_open_tab_id(active_tab: u32, ids: impl IntoIterator<Item = u32>) -> Opti
         }
         max = max.max(id);
     }
-    seen.contains(&active_tab).then_some(max + 1)
+    if seen.is_empty() {
+        return active_tab.is_none().then_some(0);
+    }
+    active_tab.filter(|id| seen.contains(id)).map(|_| max + 1)
 }
 
 #[cfg(test)]
 #[test]
 fn restored_tabs_allocate_after_the_largest_id_and_require_a_valid_selection() {
-    assert_eq!(next_open_tab_id(2, [7, 2, 4]), Some(8));
-    assert_eq!(next_open_tab_id(3, [7, 2, 4]), None);
-    assert_eq!(next_open_tab_id(2, [7, 2, 7]), None);
-    assert_eq!(next_open_tab_id(0, []), None);
-    assert_eq!(next_open_tab_id(u32::MAX, [u32::MAX]), None);
+    assert_eq!(next_open_tab_id(Some(2), [7, 2, 4]), Some(8));
+    assert_eq!(next_open_tab_id(Some(3), [7, 2, 4]), None);
+    assert_eq!(next_open_tab_id(Some(2), [7, 2, 7]), None);
+    assert_eq!(next_open_tab_id(Some(0), []), None);
+    assert_eq!(next_open_tab_id(None, []), Some(0));
+    assert_eq!(next_open_tab_id(None, [0]), None);
+    assert_eq!(next_open_tab_id(Some(u32::MAX), [u32::MAX]), None);
 }
 
 #[derive(Default, Deserialize)]
@@ -867,6 +883,44 @@ struct Response {
     format: ResponseFormat,
     #[serde(default)]
     timeline: Vec<TimelineEvent>,
+}
+
+impl Response {
+    fn is_html(&self) -> bool {
+        is_html_content_type(&self.headers)
+    }
+}
+
+fn is_html_content_type(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .is_some_and(|(_, value)| {
+            let mime = value.split(';').next().unwrap_or("").trim();
+            mime.eq_ignore_ascii_case("text/html")
+                || mime.eq_ignore_ascii_case("application/xhtml+xml")
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn detects_html_and_xhtml_response_headers() {
+    let header = |name: &str, value: &str| vec![(name.to_owned(), value.to_owned())];
+    assert!(is_html_content_type(&header("Content-Type", "text/html")));
+    assert!(is_html_content_type(&header(
+        "content-type",
+        "TEXT/HTML; charset=UTF-8"
+    )));
+    assert!(is_html_content_type(&header(
+        "Content-Type",
+        "application/xhtml+xml; charset=utf-8"
+    )));
+    assert!(!is_html_content_type(&header("Content-Type", "text/plain")));
+    assert!(!is_html_content_type(&header(
+        "Content-Type",
+        "application/json"
+    )));
+    assert!(!is_html_content_type(&[]));
 }
 
 struct JsonBody {
@@ -3825,35 +3879,93 @@ impl HttpClient {
                 .response
                 .as_ref()
                 .filter(|response| !self.response_loading && response.bytes > 0)
-                .map(|response| &response.format)
             {
-                Some(ResponseFormat::Json) => self.json_body_content(true, cx).into_any_element(),
-                Some(ResponseFormat::Text) => Textarea::new(&self.response_text)
-                    .appearance(false)
-                    .readonly(true)
-                    .size_full()
-                    .aria_label("Response text")
-                    .into_any_element(),
-                Some(ResponseFormat::Binary) => {
-                    let download = self.download_response.clone();
-                    let id = self.tab_id;
-                    div()
-                        .p_3()
-                        .child(
-                            Button::new("download-response")
-                                .with_size(Size::Small)
-                                .cursor_pointer()
-                                .icon(
-                                    Icon::default()
-                                        .data(include_bytes!("../../../assets/icons/download.svg")),
-                                )
-                                .label("Download response")
-                                .on_click(move |_, _, _| {
-                                    let _ = download.call1(&JsValue::UNDEFINED, &JsValue::from(id));
-                                }),
-                        )
-                        .into_any_element()
-                }
+                Some(response) => match response.format {
+                    ResponseFormat::Json => self.json_body_content(true, cx).into_any_element(),
+                    ResponseFormat::Text => {
+                        let textarea = Textarea::new(&self.response_text)
+                            .appearance(false)
+                            .readonly(true)
+                            .size_full()
+                            .aria_label("Response text");
+                        if !response.is_html() {
+                            return textarea.into_any_element();
+                        }
+                        let (toolbar_bg, separator) = {
+                            let palette = palette::get(cx);
+                            (palette.toolbar, palette.separator)
+                        };
+                        let body_action = self.body_action.clone();
+                        let tab_id = self.tab_id;
+                        div()
+                            .id("response-html-body")
+                            .size_full()
+                            .min_h_0()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                Toolbar::new("response-html-toolbar")
+                                    .h_auto()
+                                    .min_h_8()
+                                    .flex_wrap()
+                                    .bg(toolbar_bg)
+                                    .border_b_1()
+                                    .border_color(separator)
+                                    .content(
+                                        div()
+                                            .id("open-html-response-cursor")
+                                            .cursor_pointer()
+                                            .child(
+                                                action_button("open-html-response", cx)
+                                                    .with_size(Size::Small)
+                                                    .custom(toolbar_button_style(cx))
+                                                    .icon(Icon::default().data(EXTERNAL_LINK_ICON))
+                                                    .tooltip("Open in new tab")
+                                                    .accessibility_label("Open in new tab")
+                                                    .on_click(move |_, _, _| {
+                                                        let _ = body_action.call3(
+                                                            &JsValue::UNDEFINED,
+                                                            &JsValue::from(tab_id),
+                                                            &JsValue::from(true),
+                                                            &JsValue::from_str("open_html"),
+                                                        );
+                                                    }),
+                                            )
+                                            .track_unfocused_cursor(),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(textarea),
+                            )
+                            .into_any_element()
+                    }
+                    ResponseFormat::Binary => {
+                        let download = self.download_response.clone();
+                        let id = self.tab_id;
+                        div()
+                            .p_3()
+                            .child(
+                                Button::new("download-response")
+                                    .with_size(Size::Small)
+                                    .cursor_pointer()
+                                    .icon(
+                                        Icon::default()
+                                            .data(include_bytes!("../../../assets/icons/download.svg")),
+                                    )
+                                    .label("Download response")
+                                    .on_click(move |_, _, _| {
+                                        let _ = download.call1(&JsValue::UNDEFINED, &JsValue::from(id));
+                                    }),
+                            )
+                            .into_any_element()
+                    }
+                },
                 None => div().into_any_element(),
             },
             1 => self.response_headers.clone().into_any_element(),
@@ -4248,7 +4360,7 @@ pub(super) struct Workspace {
     tabs: Vec<WorkspaceTab>,
     next_tab_id: u32,
     next_tab_color: TabColor,
-    active_tab: u32,
+    active_tab: Option<u32>,
     tab_drag: Option<WorkspaceTabDrag>,
     raised_tab: Option<u32>,
     callbacks: ClientCallbacks,
@@ -4281,7 +4393,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
         callbacks: ClientCallbacks,
-        preview: Preview,
+        preview: Option<Preview>,
         defaults: RequestDefaults,
         persist_request_defaults: Function,
         request_tags: String,
@@ -4291,35 +4403,46 @@ impl Workspace {
     ) -> Self {
         let pane_layout = cx.new(|_| PaneLayout::Automatic);
         let tag_catalog = cx.new(|_| TagCatalog::from_storage(&request_tags, persist_request_tags));
-        let workspace = cx.weak_entity();
-        let catalog = tag_catalog.clone();
-        let first_tab = cx.new(|cx| {
-            HttpClient::new(
-                window,
-                cx,
-                0,
-                workspace,
-                catalog,
-                None,
-                &callbacks,
-                RequestSource::Preview(preview),
-                &defaults,
-                pane_layout.clone(),
-                TabColor::sequence(0),
-            )
-        });
+        let (tabs, next_tab_id, next_tab_color, active_tab) = match preview {
+            Some(preview) => {
+                let workspace = cx.weak_entity();
+                let catalog = tag_catalog.clone();
+                let first_tab = cx.new(|cx| {
+                    HttpClient::new(
+                        window,
+                        cx,
+                        0,
+                        workspace,
+                        catalog,
+                        None,
+                        &callbacks,
+                        RequestSource::Preview(preview),
+                        &defaults,
+                        pane_layout.clone(),
+                        TabColor::sequence(0),
+                    )
+                });
+                (
+                    vec![WorkspaceTab {
+                        id: 0,
+                        archive_id: None,
+                        _url_subscription: Self::subscribe_to_url(&first_tab, cx),
+                        client: first_tab,
+                        archiving: false,
+                        displayed_left: Cell::new(px(0.)),
+                    }],
+                    1,
+                    TabColor::sequence(1),
+                    Some(0),
+                )
+            }
+            None => (Vec::new(), 0, TabColor::sequence(0), None),
+        };
         Self {
-            tabs: vec![WorkspaceTab {
-                id: 0,
-                archive_id: None,
-                _url_subscription: Self::subscribe_to_url(&first_tab, cx),
-                client: first_tab,
-                archiving: false,
-                displayed_left: Cell::new(px(0.)),
-            }],
-            next_tab_id: 1,
-            next_tab_color: TabColor::sequence(1),
-            active_tab: 0,
+            tabs,
+            next_tab_id,
+            next_tab_color,
+            active_tab,
             tab_drag: None,
             raised_tab: None,
             callbacks,
@@ -4470,9 +4593,8 @@ impl Workspace {
             .item(
                 PopupMenuItem::new("Close")
                     .disabled(archiving)
-                    .on_click(move |_, window, cx| {
-                        let _ =
-                            close.update(cx, |workspace, cx| workspace.close_tab(id, window, cx));
+                    .on_click(move |_, _, cx| {
+                        let _ = close.update(cx, |workspace, cx| workspace.close_tab(id, cx));
                     }),
             )
             .item(
@@ -4541,7 +4663,7 @@ impl Workspace {
         if self.has_modal() {
             return key == "f" && !shift;
         }
-        self.tab(self.active_tab).is_some_and(|tab| {
+        self.active_client().is_some_and(|tab| {
             tab.update(cx, |client, cx| {
                 client.handle_editor_shortcut(key, shift, repeat, window, cx)
             })
@@ -4692,7 +4814,8 @@ impl Workspace {
                     })
                     .collect();
                 if let Some(tab) = self
-                    .tab_index(self.active_tab)
+                    .active_tab
+                    .and_then(|id| self.tab_index(id))
                     .map(|index| &self.tabs[index])
                     && let Some(id) = &tab.archive_id
                 {
@@ -4820,7 +4943,7 @@ impl Workspace {
                     .tabs
                     .iter()
                     .filter(|tab| tab.archive_id.as_deref() == Some(id))
-                    .max_by_key(|tab| tab.id == self.active_tab),
+                    .max_by_key(|tab| Some(tab.id) == self.active_tab),
                 RequestList::History => self
                     .open_history_tab(list, id)
                     .and_then(|id| self.tab_index(id))
@@ -5160,7 +5283,7 @@ impl Workspace {
             }
         } else {
             if let Some(id) = tab_id {
-                self.remove_tab(id, false, window, cx);
+                self.remove_tab(id, false, cx);
             }
             if let Some(archive) = &self.saved_requests {
                 archive.update(cx, |archive, cx| {
@@ -5180,11 +5303,17 @@ impl Workspace {
             .map(|tab| tab.client.clone())
     }
 
+    fn active_client(&self) -> Option<Entity<HttpClient>> {
+        self.active_tab.and_then(|id| self.tab(id))
+    }
+
     pub(super) fn selected_response_text(&self, window: &mut Window, cx: &mut App) -> String {
         if self.has_modal() {
             return String::new();
         }
-        let client = self.tab(self.active_tab).expect("Active request tab");
+        let Some(client) = self.active_client() else {
+            return String::new();
+        };
         let (response_tab, headers, cookies) = {
             let tab = client.read(cx);
             (
@@ -5205,22 +5334,24 @@ impl Workspace {
         if self.has_modal() {
             return None;
         }
-        let client = self.tab(self.active_tab)?;
+        let id = self.active_tab?;
+        let client = self.tab(id)?;
         client
             .read(cx)
             .accepts_binary_drop(position, cx)
-            .then_some(self.active_tab)
+            .then_some(id)
     }
 
     pub(super) fn binary_paste_tab(&self, window: &Window, cx: &App) -> Option<u32> {
         if self.has_modal() {
             return None;
         }
-        let client = self.tab(self.active_tab)?;
+        let id = self.active_tab?;
+        let client = self.tab(id)?;
         client
             .read(cx)
             .accepts_binary_paste(window, cx)
-            .then_some(self.active_tab)
+            .then_some(id)
     }
 
     pub(super) fn paste_request_cookies(
@@ -5232,7 +5363,7 @@ impl Workspace {
         if self.has_modal() {
             return false;
         }
-        self.tab(self.active_tab).is_some_and(|client| {
+        self.active_client().is_some_and(|client| {
             client.update(cx, |client, cx| {
                 client.paste_request_cookies(text, window, cx)
             })
@@ -5260,7 +5391,7 @@ impl Workspace {
         if self.tab_index(id).is_none() {
             return;
         }
-        self.active_tab = id;
+        self.active_tab = Some(id);
         cx.notify();
     }
 
@@ -5273,7 +5404,9 @@ impl Workspace {
             window.viewport_size().width,
             window.rem_size(),
             self.tabs.len(),
-            self.tab_index(self.active_tab).unwrap_or(0),
+            self.active_tab
+                .and_then(|id| self.tab_index(id))
+                .unwrap_or(0),
         )
     }
 
@@ -5463,7 +5596,7 @@ impl Workspace {
                 .tabs
                 .iter()
                 .filter(|tab| {
-                    Some(tab.id) != self.saved_request_restore_tab || tab.id == self.active_tab
+                    Some(tab.id) != self.saved_request_restore_tab || Some(tab.id) == self.active_tab
                 })
                 .map(|tab| tab.snapshot(cx))
                 .collect(),
@@ -5497,7 +5630,14 @@ impl Workspace {
             .into_iter()
             .map(|tab| self.restore_saved_tab(tab, window, cx))
             .collect();
-        self.select_tab(saved.active_tab, cx);
+        self.tab_drag = None;
+        self.raised_tab = None;
+        if let Some(active_tab) = saved.active_tab {
+            self.select_tab(active_tab, cx);
+        } else {
+            self.active_tab = None;
+            cx.notify();
+        }
         self.prune_unused_tags(cx);
         true
     }
@@ -5570,7 +5710,7 @@ impl Workspace {
     }
 
     fn report_curl_import_error(&mut self, error: &str, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tab(self.active_tab) {
+        if let Some(tab) = self.active_client() {
             tab.update(cx, |tab, cx| {
                 tab.error = Some(format!("Could not import cURL: {error}"));
                 cx.notify();
@@ -5650,11 +5790,11 @@ impl Workspace {
         }
     }
 
-    fn close_tab(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
-        self.remove_tab(id, true, window, cx);
+    fn close_tab(&mut self, id: u32, cx: &mut Context<Self>) {
+        self.remove_tab(id, true, cx);
     }
 
-    fn remove_tab(&mut self, id: u32, remember: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn remove_tab(&mut self, id: u32, remember: bool, cx: &mut Context<Self>) {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
@@ -5662,8 +5802,10 @@ impl Workspace {
             .remove(index)
             .notify_closed(&self.callbacks.close_tab, remember, cx);
         if self.tabs.is_empty() {
-            self.add_tab(window, cx);
-        } else if self.active_tab == id {
+            self.active_tab = None;
+            self.tab_drag = None;
+            self.raised_tab = None;
+        } else if self.active_tab == Some(id) {
             self.select_tab(self.tabs[index.saturating_sub(1)].id, cx);
         }
         self.prune_unused_tags(cx);
@@ -5696,7 +5838,10 @@ impl Workspace {
         if let Some(tab) = self.tabs.first() {
             self.activate_request_tab(tab.id, window, cx);
         } else {
-            self.add_tab(window, cx);
+            self.active_tab = None;
+            self.tab_drag = None;
+            self.raised_tab = None;
+            cx.notify();
         }
         self.prune_unused_tags(cx);
     }
@@ -5820,14 +5965,13 @@ impl Workspace {
         id: u32,
         error: String,
         archive_id: String,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if error.is_empty() {
             if let Some(index) = self.tab_index(id) {
                 self.tabs[index].archive_id = Some(archive_id.into());
             }
-            self.close_tab(id, window, cx);
+            self.close_tab(id, cx);
             if let Some(archive) = &self.saved_requests
                 && archive.read(cx).list() != RequestList::Search
             {
@@ -5849,18 +5993,115 @@ impl Workspace {
             cx.notify();
         }
     }
+
+    pub(super) fn sync_shared_storage(&mut self, cx: &mut Context<Self>) {
+        let live_archive_ids = self.live_archive_ids();
+        let mut tabs_changed = false;
+        for tab in &mut self.tabs {
+            if tab
+                .archive_id
+                .as_deref()
+                .is_some_and(|id| !live_archive_ids.contains(id))
+            {
+                tab.archive_id = None;
+                tabs_changed = true;
+            }
+        }
+        if let Some(archive) = self.saved_requests.clone()
+            && archive.read(cx).list() != RequestList::Search
+        {
+            let entries = self.saved_entries(archive.read(cx).list(), cx);
+            if let Ok(ref loaded) = entries {
+                self.remember_entry_tags(loaded, cx);
+            }
+            archive.update(cx, |archive, cx| archive.reload(entries, cx));
+        }
+        if let Some(view) = self.tags_view.clone() {
+            let filter = view.read(cx).filter_tag().map(ToOwned::to_owned);
+            let groups = self.load_and_prune_tag_groups(filter.as_deref(), cx);
+            view.update(cx, |view, cx| view.reload(groups, cx));
+        }
+        if tabs_changed {
+            cx.notify();
+        }
+    }
+
+    fn empty_placeholder(&self, cx: &Context<Self>) -> impl IntoElement {
+        let (background, icon_color) = {
+            let palette = palette::get(cx);
+            (palette.background, palette.icon)
+        };
+        div()
+            .id("http-client-empty-placeholder")
+            .flex_1()
+            .min_h_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .bg(background)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_family("Asap Sharp")
+                            .italic()
+                            .font_weight(gpui_kit::FontWeight::BOLD)
+                            .text_size(rems(2.25))
+                            .line_height(rems(2.5))
+                            .text_color(icon_color)
+                            .child("HTTP Client"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(icon_color.opacity(0.75))
+                            .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("empty-new-request-tab-cursor")
+                    .cursor_pointer()
+                    .child(
+                        action_button("empty-new-request-tab", cx)
+                            .size_12()
+                            .p_0()
+                            .child(
+                                Icon::default()
+                                    .data(OPEN_NEW_TAB_ICON)
+                                    .with_size(Size::Size(px(32.0)))
+                                    .text_color(icon_color),
+                            )
+                            .tooltip("New request tab")
+                            .accessibility_label("New request tab")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.add_tab(window, cx)),
+                            ),
+                    )
+                    .track_unfocused_cursor(),
+            )
+    }
 }
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = palette::get(cx);
-        let chrome = palette.toolbar;
-        let border = palette.separator;
-        let radius = cx.theme().radius;
-        let foreground = workspace_tab_foreground();
-        let tab_style = ButtonCustomVariant::new(cx).foreground(foreground);
-        let url_font = cx.theme().mono_font_family.clone();
-        let tab_slots = self.tab_slots(window);
+        let (chrome, border, text_color, icon_color) = {
+            let palette = palette::get(cx);
+            (
+                palette.toolbar,
+                palette.separator,
+                palette.foreground,
+                palette.icon,
+            )
+        };
+        let active_client = self.active_client();
         div()
             .relative()
             .size_full()
@@ -5868,7 +6109,7 @@ impl Render for Workspace {
             .flex_col()
             .overflow_hidden()
             .font_family(cx.theme().font_family.clone())
-            .text_color(palette.foreground)
+            .text_color(text_color)
             .child(self.tab_drag_events(cx))
             .child(
                 Toolbar::new("http-client-toolbar")
@@ -5965,157 +6206,170 @@ impl Render for Workspace {
                             })
                     }),
             )
-            .child(
-                div()
-                    .id("http-client-tabs")
-                    .flex()
-                    .items_end()
-                    .flex_none()
-                    .h_9()
-                    .px(rems(TAB_STRIP_PADDING))
-                    .gap(rems(TAB_STRIP_PADDING))
-                    .bg(chrome)
-                    .child(
-                        action_button("new-request-tab", cx)
-                            .with_size(Size::Small)
-                            .flex_none()
-                            .w(rems(NEW_TAB_WIDTH))
-                            .mb_1()
-                            .icon(
-                                Icon::default()
-                                    .data(include_bytes!("../../../assets/icons/open-new-tab.svg"))
-                                    .text_color(palette.icon),
-                            )
-                            .tooltip("New request tab")
-                            .accessibility_label("New request tab")
-                            .on_click(cx.listener(|this, _, window, cx| this.add_tab(window, cx))),
-                    )
-                    .child(
-                        div()
-                            .id("request-workspace-tabs")
-                            .role(Role::TabList)
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .gap(rems(TAB_GAP))
-                            .children(tab_slots.into_iter().map(|slot| {
-                                let tab = &self.tabs[slot.index];
-                                let id = tab.id;
-                                let index = id as usize;
-                                let slot_left = slot.left;
-                                let compact = slot.width < window.rem_size() * 3.5;
-                                let drag = self.tab_drag.as_ref().filter(|drag| drag.moved && drag.id == id);
-                                let position = transition_with_status(
-                                    ElementId::from(("workspace-tab-position", index)),
-                                    drag.map_or(slot_left, |drag| drag.left),
-                                    Transition::new(if drag.is_some() { Duration::ZERO } else { WORKSPACE_TAB_SLIDE }),
-                                    window,
-                                    cx,
-                                );
-                                tab.displayed_left.set(position.value);
-                                let raised = drag.is_some()
-                                    || (self.raised_tab == Some(id) && position.status == MotionStatus::Running);
-                                let selected = self.active_tab == id;
-                                let client = tab.client.read(cx);
-                                let background = client.tab_color.background();
-                                let url = client.url.read(cx).value();
-                                let name = tab.display_name(cx);
-                                let owner = cx.weak_entity();
-                                let tab_menu = move |menu: PopupMenu, _: &mut Window, cx: &mut Context<PopupMenu>| {
-                                    Self::tab_menu(&owner, id, menu, cx)
-                                };
-                                let header = div()
-                                    .id(("request-workspace-tab-frame", index))
-                                    .relative()
-                                    .size_full()
-                                    .left(position.value - slot_left)
-                                    .rounded_tl(radius)
-                                    .rounded_tr(radius)
-                                    .bg(background)
-                                    .child(Button::new(("request-workspace-tab", index))
-                                    .custom(
-                                        tab_style.hover(background.opacity(0.8)).active(background),
-                                    )
-                                    .rounded(ButtonRounded::None)
-                                    .rounded_tl(radius)
-                                    .rounded_tr(radius)
-                                    .h_8()
-                                    .w_full()
-                                    .px_2()
-                                    .when(compact, |button| button.p_0().tooltip(name.clone()))
-                                    .when(!compact, |button| button.pr_6())
-                                    .cursor(if drag.is_some() { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
-                                    .role(Role::Tab)
-                                    .selected(selected)
-                                    .accessibility_label(if url.is_empty() {
-                                        name.to_string()
-                                    } else {
-                                        format!("{name}, {url}")
-                                    })
-                                    .when(!compact, |button| button.child(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .line_height(rems(0.75))
-                                            .child(
-                                                div()
-                                                    .h_3()
-                                                    .text_size(rems(0.625))
-                                                    .truncate()
-                                                    .when(selected, |title| title.font_semibold())
-                                                    .child(name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .h_3()
-                                                    .font_family(url_font.clone())
-                                                    .text_size(rems(0.5625))
-                                                    .whitespace_nowrap()
-                                                    .overflow_hidden()
-                                                    .text_ellipsis_start()
-                                                    .child(url),
-                                            ),
-                                    ))
-                                    .on_click(
-                                        cx.listener(move |this, _, _, cx| this.select_tab(id, cx)),
-                                    )
-                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, _| {
-                                        this.start_tab_drag(id, event.position);
-                                    })))
-                                    .child(
-                                        div().absolute().right_0().top_1().child(
-                                            Button::new(("request-tab-menu", index))
-                                                .custom(tab_style.hover(foreground.opacity(0.12)))
-                                                .h_6().w_5().p_0()
-                                                .when(compact, |button| button.w(rems(0.875)))
-                                                .cursor_pointer()
-                                                .icon(
-                                                    Icon::default()
-                                                        .data(include_bytes!("../../../assets/icons/more-vertical.svg"))
-                                                        .with_size(Size::Size(px(11.0))),
+            .when(active_client.is_some(), |this| {
+                let radius = cx.theme().radius;
+                let foreground = workspace_tab_foreground();
+                let tab_style = ButtonCustomVariant::new(cx).foreground(foreground);
+                let url_font = cx.theme().mono_font_family.clone();
+                let tab_slots = self.tab_slots(window);
+                this.child(
+                    div()
+                        .id("http-client-tabs")
+                        .flex()
+                        .items_end()
+                        .flex_none()
+                        .h_9()
+                        .px(rems(TAB_STRIP_PADDING))
+                        .gap(rems(TAB_STRIP_PADDING))
+                        .bg(chrome)
+                        .child(
+                            action_button("new-request-tab", cx)
+                                .with_size(Size::Small)
+                                .flex_none()
+                                .w(rems(NEW_TAB_WIDTH))
+                                .mb_1()
+                                .icon(
+                                    Icon::default()
+                                        .data(OPEN_NEW_TAB_ICON)
+                                        .text_color(icon_color),
+                                )
+                                .tooltip("New request tab")
+                                .accessibility_label("New request tab")
+                                .on_click(cx.listener(|this, _, window, cx| this.add_tab(window, cx))),
+                        )
+                        .child(
+                            div()
+                                .id("request-workspace-tabs")
+                                .role(Role::TabList)
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .gap(rems(TAB_GAP))
+                                .children(tab_slots.into_iter().map(|slot| {
+                                    let tab = &self.tabs[slot.index];
+                                    let id = tab.id;
+                                    let index = id as usize;
+                                    let slot_left = slot.left;
+                                    let compact = slot.width < window.rem_size() * 3.5;
+                                    let drag = self.tab_drag.as_ref().filter(|drag| drag.moved && drag.id == id);
+                                    let position = transition_with_status(
+                                        ElementId::from(("workspace-tab-position", index)),
+                                        drag.map_or(slot_left, |drag| drag.left),
+                                        Transition::new(if drag.is_some() { Duration::ZERO } else { WORKSPACE_TAB_SLIDE }),
+                                        window,
+                                        cx,
+                                    );
+                                    tab.displayed_left.set(position.value);
+                                    let raised = drag.is_some()
+                                        || (self.raised_tab == Some(id) && position.status == MotionStatus::Running);
+                                    let selected = self.active_tab == Some(id);
+                                    let client = tab.client.read(cx);
+                                    let background = client.tab_color.background();
+                                    let url = client.url.read(cx).value();
+                                    let name = tab.display_name(cx);
+                                    let owner = cx.weak_entity();
+                                    let tab_menu = move |menu: PopupMenu, _: &mut Window, cx: &mut Context<PopupMenu>| {
+                                        Self::tab_menu(&owner, id, menu, cx)
+                                    };
+                                    let header = div()
+                                        .id(("request-workspace-tab-frame", index))
+                                        .relative()
+                                        .size_full()
+                                        .left(position.value - slot_left)
+                                        .rounded_tl(radius)
+                                        .rounded_tr(radius)
+                                        .bg(background)
+                                        .child(Button::new(("request-workspace-tab", index))
+                                        .custom(
+                                            tab_style.hover(background.opacity(0.8)).active(background),
+                                        )
+                                        .rounded(ButtonRounded::None)
+                                        .rounded_tl(radius)
+                                        .rounded_tr(radius)
+                                        .h_8()
+                                        .w_full()
+                                        .px_2()
+                                        .when(compact, |button| button.p_0().tooltip(name.clone()))
+                                        .when(!compact, |button| button.pr_6())
+                                        .cursor(if drag.is_some() { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
+                                        .role(Role::Tab)
+                                        .selected(selected)
+                                        .accessibility_label(if url.is_empty() {
+                                            name.to_string()
+                                        } else {
+                                            format!("{name}, {url}")
+                                        })
+                                        .when(!compact, |button| button.child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .line_height(rems(0.75))
+                                                .child(
+                                                    div()
+                                                        .h_3()
+                                                        .text_size(rems(0.625))
+                                                        .truncate()
+                                                        .when(selected, |title| title.font_semibold())
+                                                        .child(name),
                                                 )
-                                                .tooltip("Tab actions")
-                                                .accessibility_label("Tab actions")
-                                                .dropdown_menu_with_anchor(Anchor::TopRight, tab_menu.clone()),
-                                        ),
-                                    )
-                                    .context_menu(tab_menu);
-                                div()
-                                    .relative()
-                                    .flex_none()
-                                    .w(slot.width)
-                                    .h_8()
-                                    .child(if raised {
-                                        deferred(header).into_any_element()
-                                    } else {
-                                        header.into_any_element()
-                                    })
-                            })),
-                    ),
-            )
-            .child(self.tab(self.active_tab).expect("Active request tab"))
+                                                .child(
+                                                    div()
+                                                        .h_3()
+                                                        .font_family(url_font.clone())
+                                                        .text_size(rems(0.5625))
+                                                        .whitespace_nowrap()
+                                                        .overflow_hidden()
+                                                        .text_ellipsis_start()
+                                                        .child(url),
+                                                ),
+                                        ))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| this.select_tab(id, cx)),
+                                        )
+                                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, _| {
+                                            this.start_tab_drag(id, event.position);
+                                        })))
+                                        .child(
+                                            div().absolute().right_0().top_1().child(
+                                                Button::new(("request-tab-menu", index))
+                                                    .custom(tab_style.hover(foreground.opacity(0.12)))
+                                                    .h_6().w_5().p_0()
+                                                    .when(compact, |button| button.w(rems(0.875)))
+                                                    .cursor_pointer()
+                                                    .icon(
+                                                        Icon::default()
+                                                            .data(include_bytes!("../../../assets/icons/more-vertical.svg"))
+                                                            .with_size(Size::Size(px(11.0))),
+                                                    )
+                                                    .tooltip("Tab actions")
+                                                    .accessibility_label("Tab actions")
+                                                    .dropdown_menu_with_anchor(Anchor::TopRight, tab_menu.clone()),
+                                            ),
+                                        )
+                                        .context_menu(tab_menu);
+                                    div()
+                                        .relative()
+                                        .flex_none()
+                                        .w(slot.width)
+                                        .h_8()
+                                        .child(if raised {
+                                            deferred(header).into_any_element()
+                                        } else {
+                                            header.into_any_element()
+                                        })
+                                })),
+                        ),
+                )
+            })
+            .map(|this| {
+                if let Some(client) = active_client {
+                    this.child(client)
+                } else {
+                    this.child(self.empty_placeholder(cx))
+                }
+            })
             .children(self.settings_dialog.clone())
             .children(self.saved_requests.clone())
             .children(self.archive_confirm.clone())

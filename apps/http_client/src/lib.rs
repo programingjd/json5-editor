@@ -63,6 +63,7 @@ pub fn run(
     inter: Vec<u8>,
     mono: Vec<u8>,
     inter_italic: Vec<u8>,
+    asap_sharp: Vec<u8>,
     send: Function,
     queue_edit: Function,
     load_request: Function,
@@ -92,9 +93,13 @@ pub fn run(
         web_support::decode_font("Inter", &inter)?,
         web_support::decode_font("Inter Italic", &inter_italic)?,
         web_support::decode_font("CommitMono", &mono)?,
+        web_support::decode_font("Asap Sharp", &asap_sharp)?,
     ];
-    let preview =
-        serde_json::from_str(&preview).map_err(|error| JsValue::from_str(&error.to_string()))?;
+    let preview = if preview.is_empty() {
+        None
+    } else {
+        serde_json::from_str(&preview).map_err(|error| JsValue::from_str(&error.to_string()))?
+    };
     gpui_kit::web::init_logging();
     let app = web_support::web_application().run_embedded(move |cx| {
         gpui_kit::init(cx);
@@ -295,9 +300,7 @@ pub fn consume_custom_context_menu() -> bool {
 
 #[wasm_bindgen]
 pub fn finish_archive(tab_id: u32, error: String, archive_id: String) {
-    update_workspace_in_window(|view, window, cx| {
-        view.finish_archive(tab_id, error, archive_id, window, cx)
-    });
+    update_workspace_in_window(|view, _, cx| view.finish_archive(tab_id, error, archive_id, cx));
 }
 
 #[wasm_bindgen]
@@ -329,6 +332,11 @@ pub fn finish_saved_request_restore(error: String) {
     update_workspace_in_window(|view, window, cx| {
         view.finish_saved_request_restore(error, window, cx)
     });
+}
+
+#[wasm_bindgen]
+pub fn sync_shared_storage() {
+    update_workspace_in_window(|view, _, cx| view.sync_shared_storage(cx));
 }
 
 #[wasm_bindgen]

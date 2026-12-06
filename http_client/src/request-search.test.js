@@ -150,3 +150,20 @@ test('includes archive_id on archived search results and restored history tabs',
     ],
   );
 });
+
+test('shared closed history uses uuid history_id without colliding with open tab id 0', () => {
+  const activeTab = createTab(0, undefined, 'https://example.com/active', '{}');
+  const closedFromOtherTab = {
+    ...createTab(0, 'From other tab', 'https://example.com/other', '{}'),
+    history_id: 'hist-uuid-0',
+    closed_at: 1000,
+  };
+  const results = searchRequests(search(), [activeTab], [closedFromOtherTab], []);
+  assert.deepEqual(
+    results.map(({ id, name }) => ({ id, name })),
+    [
+      { id: 'history:0', name: 'Request' },
+      { id: 'history:hist-uuid-0', name: 'From other tab' },
+    ],
+  );
+});

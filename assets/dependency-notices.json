@@ -31,6 +31,13 @@
       "license": "OFL-1.1",
       "repository": "https://github.com/eigilnikolajsen/commit-mono",
       "license_url": "https://github.com/eigilnikolajsen/commit-mono/blob/main/LICENSE-FONT"
+    },
+    {
+      "name": "Asap Sharp",
+      "website": "https://omnibus-type.com/",
+      "license": "OFL-1.1",
+      "repository": "https://github.com/Omnibus-Type/Asap_Sharp",
+      "license_url": "https://github.com/Omnibus-Type/Asap_Sharp/blob/main/OFL.txt"
     }
   ],
   "libraries": [

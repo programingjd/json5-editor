@@ -1,7 +1,7 @@
-const archiveKey = 'json5-http-client.archived-requests';
+export const ARCHIVE_KEY = 'json5-http-client.archived-requests';
 
 export function readArchive() {
-  const entries = JSON.parse(localStorage.getItem(archiveKey) ?? '[]');
+  const entries = JSON.parse(localStorage.getItem(ARCHIVE_KEY) ?? '[]');
   if (!Array.isArray(entries)) throw new Error('Invalid archived requests storage');
   return entries;
 }
@@ -14,13 +14,13 @@ export function archiveRequest(request, replaceId) {
     if (index !== -1) {
       entries.splice(index, 1);
       entries.push({ id: replaceId, archived_at, request });
-      localStorage.setItem(archiveKey, JSON.stringify(entries));
+      localStorage.setItem(ARCHIVE_KEY, JSON.stringify(entries));
       return replaceId;
     }
   }
   const id = crypto.randomUUID();
   entries.push({ id, archived_at, request });
-  localStorage.setItem(archiveKey, JSON.stringify(entries));
+  localStorage.setItem(ARCHIVE_KEY, JSON.stringify(entries));
   return id;
 }
 
@@ -58,7 +58,7 @@ export function requestPreview({ headers = '', body_format: format, body }) {
 
 export function removeArchivedRequest(id) {
   const entries = readArchive().filter(entry => entry.id !== id);
-  localStorage.setItem(archiveKey, JSON.stringify(entries));
+  localStorage.setItem(ARCHIVE_KEY, JSON.stringify(entries));
 }
 
 export async function serializeBinaryFile(file) {

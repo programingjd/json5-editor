@@ -122,7 +122,7 @@ export function searchRequests(query, active, closed, archived) {
     })[request.body_format];
     if (matches({ name, tags: request.tags, url: request.url, headers: request.headers, body, bodyFormat: request.body_format,
       dates: request })) {
-      list.push(summary(`history:${tab.id}`, name, request, tab.archive_id));
+      list.push(summary(`history:${tab.history_id ?? tab.id}`, name, request, tab.archive_id));
     }
   }
   for (const { id, request } of sources.archive ? archived : []) {
