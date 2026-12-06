@@ -50,18 +50,22 @@ use crate::{
         ARCHIVE_ICON, action_button, checked_menu_item, field_button, field_button_icon,
         field_button_label, small_icon,
     },
+    curl::{CurlBody, CurlRequest, CurlShell, format_curl},
+    curl_import::{ParsedCurlRequest, parse_curl},
     info_dialogs::{InfoDialog, InfoDialogPage, is_mac_platform},
     palette,
     query::url_with_default_scheme,
     request_defaults::{
         RequestDefaults, RequestDefaultsDialog, SettingInheritance, convert_json_control,
-        request_settings_controls, set_timeout_input, timeout_input, timeout_seconds,
+        minimize_json_control, request_settings_controls, set_timeout_input, timeout_input,
+        timeout_seconds,
     },
     request_fields::{RequestFields, SavedHeaders},
     request_tags::{
         PopoverAnchor, RequestTag, TagCatalog, TagColorPicker, TagCreator, normalize_hex_color,
         parse_tag_color, tag_foreground,
     },
+    response_cookies::ResponseCookies,
     response_headers::ResponseHeaders,
     search_panel::EditorSearchPanel,
     tags_view::{OpenTabRecord, TagGroup, TagsView, build_tag_groups},
@@ -151,6 +155,8 @@ pub(super) fn bind_keys(cx: &mut App) {
     accelerator(cx, "c", Copy, "Input");
     accelerator(cx, "x", Cut, "Input");
     accelerator(cx, "v", Paste, "Input");
+    accelerator(cx, "v", Paste, "RequestCookies");
+    accelerator(cx, "u", Paste, "RequestCookies");
     accelerator(cx, "z", Undo, "Input");
     accelerator(cx, "y", Redo, "Input");
     accelerator(cx, "shift-z", Redo, "Input");
@@ -259,12 +265,13 @@ enum RequestTab {
     Params,
     Body,
     Headers,
+    Cookies,
     Settings,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum BodyFormat {
+pub(super) enum BodyFormat {
     Json,
     UrlEncoded,
     MultiPart,
@@ -294,7 +301,7 @@ impl BodyFormat {
         }
     }
 
-    fn content_type(self) -> Option<&'static str> {
+    pub(super) fn content_type(self) -> Option<&'static str> {
         match self {
             Self::Json => Some("application/json"),
             Self::UrlEncoded => Some("application/x-www-form-urlencoded"),
@@ -324,6 +331,7 @@ pub(super) struct ClientCallbacks {
     pub(super) close_tab: Function,
     pub(super) archive_tab: Function,
     pub(super) duplicate_tab: Function,
+    pub(super) import_curl: Function,
     pub(super) list_saved_requests: Function,
     pub(super) restore_saved_request: Function,
     pub(super) delete_saved_request: Function,
@@ -340,11 +348,13 @@ pub(super) struct Request {
     follow_redirects: bool,
     #[serde(default)]
     convert_json_on_send: Option<bool>,
+    #[serde(default)]
+    minimize_json_on_send: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
-enum HttpMethod {
+pub(super) enum HttpMethod {
     Get,
     Post,
     Put,
@@ -365,7 +375,7 @@ impl HttpMethod {
         Self::Options,
     ];
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Get => "GET",
             Self::Post => "POST",
@@ -436,6 +446,8 @@ struct SavedRequest {
     follow_redirects_inherited: bool,
     #[serde(default)]
     convert_json_on_send: Option<bool>,
+    #[serde(default)]
+    minimize_json_on_send: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tags: Vec<RequestTag>,
     url_encoded: String,
@@ -1092,6 +1104,7 @@ pub(super) struct HttpClient {
     clear_binary: Function,
     params: Entity<RequestFields>,
     headers: Entity<RequestFields>,
+    cookies: Entity<RequestFields>,
     defaults: RequestDefaults,
     timeout: Entity<InputState>,
     timeout_enabled: bool,
@@ -1099,8 +1112,10 @@ pub(super) struct HttpClient {
     follow_redirects: bool,
     follow_redirects_inherited: bool,
     convert_json_on_send: Option<bool>,
+    minimize_json_on_send: Option<bool>,
     response_body: JsonBody,
     response_headers: Entity<ResponseHeaders>,
+    response_cookies: Entity<ResponseCookies>,
     response_text: Entity<TextareaState>,
     download_response: Function,
     body_action: Function,
@@ -1143,6 +1158,7 @@ impl HttpClient {
     ) -> Self {
         let mut session = None;
         let mut convert_json_on_send = None;
+        let mut minimize_json_on_send = None;
         let mut initial_tags = Vec::new();
         let restored = !matches!(source, RequestSource::Preview(_));
         let dates = match &source {
@@ -1179,6 +1195,7 @@ impl HttpClient {
                     ..
                 } => {
                     convert_json_on_send = request.convert_json_on_send;
+                    minimize_json_on_send = request.minimize_json_on_send;
                     initial_tags = tags;
                     (
                         request.method,
@@ -1192,6 +1209,7 @@ impl HttpClient {
                 }
                 RequestSource::Session(saved) => {
                     convert_json_on_send = saved.convert_json_on_send;
+                    minimize_json_on_send = saved.minimize_json_on_send;
                     initial_tags = saved.tags.clone();
                     let initial = (
                         saved.method,
@@ -1235,6 +1253,7 @@ impl HttpClient {
                 RequestFields::request_headers(defaults, &header_text, window, cx)
             }
         });
+        let cookies = cx.new(|cx| RequestFields::cookies(headers.clone(), window, cx));
         let timeout = cx.new(|cx| timeout_input(timeout_seconds, window, cx));
         let timeout_subscription = cx.subscribe(&timeout, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) && this.timeout_inherited {
@@ -1243,6 +1262,7 @@ impl HttpClient {
             }
         });
         let response_headers = cx.new(|cx| ResponseHeaders::new(&[], window, cx));
+        let response_cookies = cx.new(|cx| ResponseCookies::new(&[], window, cx));
         let url_subscription = cx.subscribe_in(&url, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::Blur) {
                 this.normalize_url(window, cx);
@@ -1368,6 +1388,7 @@ impl HttpClient {
             clear_binary: callbacks.clear_binary.clone(),
             params,
             headers,
+            cookies,
             defaults: defaults.clone(),
             timeout,
             timeout_enabled: timeout_seconds.is_some(),
@@ -1375,9 +1396,11 @@ impl HttpClient {
             follow_redirects,
             follow_redirects_inherited,
             convert_json_on_send,
+            minimize_json_on_send,
             dates,
             response_body,
             response_headers,
+            response_cookies,
             response_text: cx.new(|cx| {
                 window.with_text_style(Some(response_font), |window| TextareaState::new(window, cx))
             }),
@@ -1507,12 +1530,18 @@ impl HttpClient {
             ) * 1000,
             follow_redirects: self.follow_redirects,
             convert_json_on_send: Some(self.converts_json_on_send()),
+            minimize_json_on_send: Some(self.minimizes_json_on_send()),
         }
     }
 
     fn converts_json_on_send(&self) -> bool {
         self.convert_json_on_send
             .unwrap_or(self.defaults.convert_json_on_send)
+    }
+
+    fn minimizes_json_on_send(&self) -> bool {
+        self.minimize_json_on_send
+            .unwrap_or(self.defaults.minimize_json_on_send)
     }
 
     fn save_request(&self, cx: &App) -> SavedRequest {
@@ -1527,6 +1556,7 @@ impl HttpClient {
             follow_redirects: self.follow_redirects,
             follow_redirects_inherited: self.follow_redirects_inherited,
             convert_json_on_send: self.convert_json_on_send,
+            minimize_json_on_send: self.minimize_json_on_send,
             tags: self.saved_tags(),
             url_encoded: self.url_encoded_body.read(cx).value().to_string(),
             multipart: self.multipart_body.read(cx).value().to_string(),
@@ -1774,6 +1804,89 @@ impl HttpClient {
                 && (self.request_loading || self.request.converting))
     }
 
+    fn curl_disabled(&self) -> bool {
+        self.body_format == BodyFormat::Json && (self.request_loading || self.request.converting)
+    }
+
+    fn copy_as_curl(&self, shell: CurlShell, cx: &mut Context<Self>) {
+        if self.curl_disabled() {
+            return;
+        }
+        let url = self.url.read(cx).value();
+        let headers = self.headers.read(cx).header_text(cx);
+        let timeout_seconds = timeout_seconds(&self.timeout, self.timeout_enabled, cx);
+        let json_text = if self.body_format == BodyFormat::Json {
+            self.request.editor.read(cx).text().to_string()
+        } else {
+            String::new()
+        };
+        let text_body = if self.body_format == BodyFormat::Text {
+            self.text_body.read(cx).value()
+        } else {
+            SharedString::default()
+        };
+        let url_encoded_body = if self.body_format == BodyFormat::UrlEncoded {
+            self.url_encoded_body.read(cx).value()
+        } else {
+            SharedString::default()
+        };
+        let multipart_body = if self.body_format == BodyFormat::MultiPart {
+            self.multipart_body.read(cx).value()
+        } else {
+            SharedString::default()
+        };
+        let binary_name = self
+            .binary_file
+            .as_ref()
+            .map(|(name, _)| name.as_ref());
+        let command = format_curl(
+            &CurlRequest {
+                method: self.method,
+                url: url.as_str(),
+                headers: headers.as_str(),
+                follow_redirects: self.follow_redirects,
+                timeout_seconds,
+                body: CurlBody::from_format(
+                    self.body_format,
+                    &json_text,
+                    self.converts_json_on_send(),
+                    &text_body,
+                    &url_encoded_body,
+                    &multipart_body,
+                    binary_name,
+                ),
+            },
+            shell,
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(command));
+    }
+
+    /// Applies the parts of an imported cURL command the tab constructor cannot take.
+    fn apply_curl_request(
+        &mut self,
+        request: &ParsedCurlRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.method = request.method;
+        self.body_format = request.body_format;
+        if let Some(field) = self.body_textarea() {
+            let body = request.body.clone();
+            field.update(cx, |field, cx| field.set_value(body, window, cx));
+        }
+        // Settings the command leaves out keep inheriting the request defaults.
+        if let Some(seconds) = request.timeout_seconds {
+            self.timeout_enabled = true;
+            self.timeout_inherited = false;
+            set_timeout_input(&self.timeout, Some(seconds), window, cx);
+        }
+        if let Some(follow_redirects) = request.follow_redirects {
+            self.follow_redirects = follow_redirects;
+            self.follow_redirects_inherited = false;
+        }
+        cx.notify();
+    }
+
     fn body_textarea(&self) -> Option<&Entity<TextareaState>> {
         match self.body_format {
             BodyFormat::UrlEncoded => Some(&self.url_encoded_body),
@@ -1800,6 +1913,7 @@ impl HttpClient {
         self.request_tab == RequestTab::Body
             && self.body_format == BodyFormat::Binary
             && !self.response_headers.read(cx).has_modal_open()
+            && !self.response_cookies.read(cx).has_modal_open()
             && self
                 .binary_drop_bounds
                 .get()
@@ -1810,7 +1924,23 @@ impl HttpClient {
         self.request_tab == RequestTab::Body
             && self.body_format == BodyFormat::Binary
             && !self.response_headers.read(cx).has_modal_open()
+            && !self.response_cookies.read(cx).has_modal_open()
             && self.binary_focus.contains_focused(window, cx)
+    }
+
+    fn paste_request_cookies(
+        &self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.request_tab == RequestTab::Cookies
+            && !self.response_headers.read(cx).has_modal_open()
+            && !self.response_cookies.read(cx).has_modal_open()
+            && self.cookies.read(cx).focus_handle().contains_focused(window, cx)
+            && self
+                .cookies
+                .update(cx, |cookies, cx| cookies.paste_cookie_json(text, window, cx))
     }
 
     fn clear_binary_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2096,6 +2226,9 @@ impl HttpClient {
         self.response_headers.update(cx, |headers, cx| {
             headers.set_headers(&response.headers, window, cx)
         });
+        self.response_cookies.update(cx, |cookies, cx| {
+            cookies.set_headers(&response.headers, window, cx)
+        });
         self.response = Some(response);
         self.sync_timeline(true, window, cx);
         self.pending = false;
@@ -2284,6 +2417,7 @@ impl HttpClient {
         let current_color = self.tab_color;
         let archive_disabled = self.archiving || self.send_disabled();
         let rename_disabled = self.archiving;
+        let curl_disabled = self.curl_disabled();
 
         let name_control = if let Some(edit) = &self.name_edit {
             div()
@@ -2441,6 +2575,61 @@ impl HttpClient {
                                 })
                             }),
                     )
+                    .child({
+                        let curl_owner = owner.clone();
+                        let trigger = Button::new(("request-curl-action", tab_id as usize))
+                            .custom(header_button_style)
+                            .with_size(Size::Small)
+                            .rounded(ButtonRounded::Small)
+                            .h_6()
+                            .px_1p5()
+                            .disabled(curl_disabled)
+                            .when(!curl_disabled, |button| button.cursor_pointer())
+                            .when(curl_disabled, |button| button.cursor_default())
+                            .child(
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(rems(0.5625))
+                                    .font_weight(gpui_kit::FontWeight::NORMAL)
+                                    .when(curl_disabled, |label| {
+                                        label.text_color(foreground.opacity(0.45))
+                                    })
+                                    .child("CURL"),
+                            )
+                            .tooltip("Copy as cURL")
+                            .accessibility_label("Copy as cURL");
+                        let trigger = if curl_disabled {
+                            trigger.into_any_element()
+                        } else {
+                            trigger
+                                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                                    let bash_owner = curl_owner.clone();
+                                    let cmd_owner = curl_owner.clone();
+                                    menu.with_size(Size::Small)
+                                        .item(PopupMenuItem::new("Bash").on_click(
+                                            move |_, _, cx| {
+                                                let _ = bash_owner.update(cx, |this, cx| {
+                                                    this.copy_as_curl(CurlShell::Bash, cx);
+                                                });
+                                            },
+                                        ))
+                                        .item(PopupMenuItem::new("cmd").on_click(
+                                            move |_, _, cx| {
+                                                let _ = cmd_owner.update(cx, |this, cx| {
+                                                    this.copy_as_curl(CurlShell::Cmd, cx);
+                                                });
+                                            },
+                                        ))
+                                })
+                                .into_any_element()
+                        };
+                        div()
+                            .id(("request-curl-cursor", tab_id as usize))
+                            .when(!curl_disabled, |el| el.cursor_pointer())
+                            .when(curl_disabled, |el| el.cursor_default())
+                            .child(trigger)
+                            .track_unfocused_cursor()
+                    })
                     .child(
                         Button::new(("request-archive-action", tab_id as usize))
                             .custom(header_button_style)
@@ -2957,8 +3146,14 @@ impl HttpClient {
                             let request_tab = |id, label, tab| {
                                 segment_button(id, self.request_tab == tab, cx)
                                     .label(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.request_tab = tab;
+                                        if tab == RequestTab::Cookies {
+                                            let focus = this.cookies.read(cx).focus_handle();
+                                            window.on_next_frame(move |window, cx| {
+                                                focus.focus(window, cx)
+                                            });
+                                        }
                                         cx.notify();
                                     }))
                             };
@@ -2988,6 +3183,11 @@ impl HttpClient {
                                             "request-headers",
                                             "Headers",
                                             RequestTab::Headers,
+                                        ))
+                                        .child(request_tab(
+                                            "request-cookies",
+                                            "Cookies",
+                                            RequestTab::Cookies,
                                         ))
                                         .child(request_tab(
                                             "request-settings",
@@ -3068,6 +3268,12 @@ impl HttpClient {
                 .mx_auto()
                 .child(self.headers.clone())
                 .into_any_element(),
+            RequestTab::Cookies => div()
+                .size_full()
+                .max_w(rems(DETAIL_PANE_MAX_WIDTH_REMS))
+                .mx_auto()
+                .child(self.cookies.clone())
+                .into_any_element(),
             RequestTab::Settings => self.request_settings(cx).into_any_element(),
             RequestTab::Body => self.request_body_content(cx),
         }
@@ -3076,6 +3282,7 @@ impl HttpClient {
     fn request_settings(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let owner = cx.weak_entity();
         let convert_json = self.converts_json_on_send();
+        let minimize_json = self.minimizes_json_on_send();
         request_settings_controls(
             &self.timeout,
             self.timeout_enabled,
@@ -3119,6 +3326,25 @@ impl HttpClient {
                 on_click: Box::new(cx.listener(|this, _, _, cx| {
                     this.convert_json_on_send = if this.convert_json_on_send.is_none() {
                         Some(this.converts_json_on_send())
+                    } else {
+                        None
+                    };
+                    cx.notify();
+                })),
+            }),
+            cx,
+        ))
+        .child(minimize_json_control(
+            minimize_json,
+            cx.listener(|this, _, _, cx| {
+                this.minimize_json_on_send = Some(!this.minimizes_json_on_send());
+                cx.notify();
+            }),
+            Some(SettingInheritance {
+                inherited: self.minimize_json_on_send.is_none(),
+                on_click: Box::new(cx.listener(|this, _, _, cx| {
+                    this.minimize_json_on_send = if this.minimize_json_on_send.is_none() {
+                        Some(this.minimizes_json_on_send())
                     } else {
                         None
                     };
@@ -3595,7 +3821,7 @@ impl HttpClient {
                 None => div().into_any_element(),
             },
             1 => self.response_headers.clone().into_any_element(),
-            2 => detail("Cookies", "No response cookies").into_any_element(),
+            2 => self.response_cookies.clone().into_any_element(),
             _ => self.response_timeline(cx).into_any_element(),
         }
     }
@@ -4009,6 +4235,8 @@ pub(super) struct Workspace {
     notice_url: SharedString,
     tag_catalog: Entity<TagCatalog>,
     colors_icon: Arc<gpui_kit::Image>,
+    clipboard_curl: bool,
+    curl_import_pending: bool,
 }
 
 impl Workspace {
@@ -4081,7 +4309,42 @@ impl Workspace {
                 gpui_kit::ImageFormat::Svg,
                 include_bytes!("../../../assets/icons/colors.svg").to_vec(),
             )),
+            clipboard_curl: false,
+            curl_import_pending: false,
         }
+    }
+
+    fn import_curl_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let enabled = self.import_curl_enabled();
+        let label = "Import cURL";
+        let muted = palette::get(cx).icon.opacity(0.45);
+        let mono_font = cx.theme().mono_font_family.clone();
+        let workspace = cx.weak_entity();
+        div()
+            .id("http-client-import-curl-cursor")
+            .when(enabled, |el| el.cursor_pointer())
+            .when(!enabled, |el| el.cursor_default())
+            .child(
+                action_button("http-client-import-curl", cx)
+                    .with_size(Size::Small)
+                    .custom(toolbar_button_style(cx))
+                    .disabled(!enabled)
+                    .when(enabled, |button| button.cursor_pointer())
+                    .when(!enabled, |button| button.cursor_default())
+                    .child(
+                        div()
+                            .font_family(mono_font)
+                            .text_size(rems(0.5625))
+                            .when(!enabled, |label| label.text_color(muted))
+                            .child("CURL"),
+                    )
+                    .tooltip(label)
+                    .accessibility_label(label)
+                    .on_click(move |_, _, cx| {
+                        let _ = workspace.update(cx, |this, cx| this.request_curl_import(cx));
+                    }),
+            )
+            .track_unfocused_cursor()
     }
 
     fn pane_layout_button(&self, window: &Window, cx: &App) -> impl IntoElement + use<> {
@@ -4886,12 +5149,17 @@ impl Workspace {
             return String::new();
         }
         let client = self.tab(self.active_tab).expect("Active request tab");
-        let (response_tab, headers) = {
+        let (response_tab, headers, cookies) = {
             let tab = client.read(cx);
-            (tab.response_tab, tab.response_headers.clone())
+            (
+                tab.response_tab,
+                tab.response_headers.clone(),
+                tab.response_cookies.clone(),
+            )
         };
         match response_tab {
             1 => headers.update(cx, |headers, cx| headers.selected_text(window, cx)),
+            2 => cookies.update(cx, |cookies, cx| cookies.selected_text(window, cx)),
             3 => client.update(cx, |tab, cx| tab.timeline.selected_text(window, cx)),
             _ => String::new(),
         }
@@ -4917,6 +5185,22 @@ impl Workspace {
             .read(cx)
             .accepts_binary_paste(window, cx)
             .then_some(self.active_tab)
+    }
+
+    pub(super) fn paste_request_cookies(
+        &self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        if self.has_modal() {
+            return false;
+        }
+        self.tab(self.active_tab).is_some_and(|client| {
+            client.update(cx, |client, cx| {
+                client.paste_request_cookies(text, window, cx)
+            })
+        })
     }
 
     pub(super) fn set_binary_drag_over(&mut self, target: Option<u32>, cx: &mut Context<Self>) {
@@ -5192,10 +5476,21 @@ impl Workspace {
     fn add_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.insert_tab(RequestSource::Preview(Preview::default()), None, window, cx);
         self.activate_request_tab(id, window, cx);
+        self.load_request_body(id, "", window, cx);
+    }
+
+    /// Hands a new tab its JSON editor body. JS defers the load until the caller unwinds.
+    fn load_request_body(
+        &mut self,
+        id: u32,
+        body: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Err(error) = self.callbacks.load_request.call2(
             &JsValue::UNDEFINED,
             &JsValue::from(id),
-            &JsValue::from_str(""),
+            &JsValue::from_str(body),
         ) {
             self.tab(id)
                 .expect("New request tab")
@@ -5210,6 +5505,77 @@ impl Workspace {
                 });
         }
     }
+
+    pub(super) fn set_clipboard_curl(&mut self, available: bool, cx: &mut Context<Self>) -> bool {
+        if self.clipboard_curl != available {
+            self.clipboard_curl = available;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn import_curl_enabled(&self) -> bool {
+        self.clipboard_curl && !self.curl_import_pending
+    }
+
+    /// Asks JS for the clipboard text. It answers through `import_curl`.
+    fn request_curl_import(&mut self, cx: &mut Context<Self>) {
+        if !self.import_curl_enabled() {
+            return;
+        }
+        self.curl_import_pending = true;
+        if let Err(error) = self.callbacks.import_curl.call0(&JsValue::UNDEFINED) {
+            self.curl_import_pending = false;
+            self.report_curl_import_error(&format!("Could not read the clipboard: {error:?}"), cx);
+        }
+        cx.notify();
+    }
+
+    fn report_curl_import_error(&mut self, error: &str, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tab(self.active_tab) {
+            tab.update(cx, |tab, cx| {
+                tab.error = Some(format!("Could not import cURL: {error}"));
+                cx.notify();
+            });
+        }
+    }
+
+    pub(super) fn import_curl(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<u32, String> {
+        self.curl_import_pending = false;
+        cx.notify();
+        let request = parse_curl(text).inspect_err(|error| {
+            self.report_curl_import_error(error, cx);
+        })?;
+        let id = self.insert_tab(
+            RequestSource::Preview(Preview {
+                url: request.url.clone(),
+                headers: request.header_text(),
+                response: None,
+            }),
+            None,
+            window,
+            cx,
+        );
+        if let Some(tab) = self.tab(id) {
+            tab.update(cx, |tab, cx| tab.apply_curl_request(&request, window, cx));
+        }
+        self.activate_request_tab(id, window, cx);
+        let body = if request.body_format == BodyFormat::Json {
+            request.body.as_str()
+        } else {
+            ""
+        };
+        self.load_request_body(id, body, window, cx);
+        Ok(id)
+    }
+
 
     fn duplicate_tab(&mut self, source: u32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.iter().find(|tab| tab.id == source) else {
@@ -5508,6 +5874,7 @@ impl Render for Workspace {
                             .accessibility_label("Tags")
                             .on_click(cx.listener(|this, _, window, cx| this.open_tags_view(None, window, cx))),
                     )
+                    .content(self.import_curl_button(cx))
                     .content(div().flex_1())
                     .content(self.pane_layout_button(window, cx))
                     .content(
@@ -5773,17 +6140,6 @@ fn segment_button(id: impl Into<ElementId>, selected: bool, cx: &App) -> Button 
         .rounded(ButtonRounded::Small)
         .role(Role::Tab)
         .selected(selected)
-}
-
-fn detail(name: &str, value: &str) -> impl IntoElement + use<> {
-    div()
-        .flex()
-        .gap_4()
-        .px_3()
-        .py_2()
-        .text_sm()
-        .child(div().flex_none().w_32().child(name.to_owned()))
-        .child(div().min_w_0().flex_1().child(value.to_owned()))
 }
 
 fn timeline_row(

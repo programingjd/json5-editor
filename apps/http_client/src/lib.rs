@@ -11,6 +11,8 @@ mod archive;
 mod body_toolbar;
 mod buttons;
 mod client;
+mod curl;
+mod curl_import;
 #[path = "../../editor/src/cursor_preservation.rs"]
 mod cursor_preservation;
 mod header_picker;
@@ -29,6 +31,7 @@ mod request_defaults;
 mod request_fields;
 mod request_search;
 mod request_tags;
+mod response_cookies;
 mod response_headers;
 #[path = "../../editor/src/search_panel.rs"]
 mod search_panel;
@@ -70,6 +73,7 @@ pub fn run(
     close_tab: Function,
     archive_tab: Function,
     duplicate_tab: Function,
+    import_curl: Function,
     ready: Function,
     preview: String,
     request_defaults: String,
@@ -95,6 +99,7 @@ pub fn run(
     let app = web_support::web_application().run_embedded(move |cx| {
         gpui_kit::init(cx);
         client::bind_keys(cx);
+        response_cookies::bind_keys(cx);
         response_headers::bind_keys(cx);
         cx.text_system()
             .add_fonts(fonts)
@@ -114,6 +119,7 @@ pub fn run(
                 close_tab,
                 archive_tab,
                 duplicate_tab,
+                import_curl,
                 list_saved_requests,
                 restore_saved_request,
                 delete_saved_request,
@@ -160,10 +166,15 @@ fn workspace_tab_foreground() -> Hsla {
 }
 
 fn apply_theme(dark: bool, cx: &mut App) {
-    palette::apply_theme(dark, cx);
+    let palette = palette::apply_theme(dark, cx);
     Theme::update(cx, |theme| {
         theme.colors.tab_active = rgb(0x553d66).into();
         theme.colors.tab_active_foreground = rgb(0xa9b7c6).into();
+        theme.colors.table = palette.background;
+        theme.colors.table_head = palette.background;
+        theme.colors.table_head_foreground = palette.icon;
+        theme.colors.table_hover = palette.hover;
+        theme.colors.table_row_border = palette.border.opacity(0.5);
         if dark {
             let current_line = Hsla::from(rgb(0x524b5a)).opacity(0.5);
             Arc::make_mut(&mut theme.highlight_theme)
@@ -344,6 +355,35 @@ pub fn binary_drop_tab(x: f32, y: f32) -> i32 {
 pub fn binary_paste_tab() -> i32 {
     update_workspace_in_window(|view, window, cx| view.binary_paste_tab(window, cx))
         .flatten()
+        .map_or(-1, |id| id as i32)
+}
+
+#[wasm_bindgen]
+pub fn paste_request_cookies(text: &str) -> bool {
+    update_workspace_in_window(|view, window, cx| view.paste_request_cookies(text, window, cx))
+        .unwrap_or(false)
+}
+
+/// Reports whether clipboard text is a cURL command without touching the workspace.
+#[wasm_bindgen]
+pub fn looks_like_curl(text: &str) -> bool {
+    curl_import::looks_like_curl(text)
+}
+
+#[wasm_bindgen]
+pub fn set_clipboard_curl(available: bool) {
+    update_workspace_in_window(|view, window, cx| {
+        if view.set_clipboard_curl(available, cx) {
+            window.refresh();
+        }
+    });
+}
+
+/// Opens the cURL command in `text` as a new request tab. Returns the tab or -1.
+#[wasm_bindgen]
+pub fn import_curl(text: &str) -> i32 {
+    update_workspace_in_window(|view, window, cx| view.import_curl(text, window, cx))
+        .and_then(Result::ok)
         .map_or(-1, |id| id as i32)
 }
 

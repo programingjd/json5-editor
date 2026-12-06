@@ -1,17 +1,24 @@
 use std::{cell::Cell, rc::Rc};
 
-use gpui_kit::base::{UnfocusedCursorExt as _, input::InputEvent};
+use gpui_kit::base::{
+    UnfocusedCursorExt as _,
+    input::{InputEvent, Paste},
+};
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, Size, input::InputState, menu::DropdownMenu as _,
     popover::Popover, scroll::ScrollableElement as _,
 };
 use gpui_kit::{
-    App, AppContext as _, Context, CursorStyle, Div, Entity, EntityId, Focusable as _, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    accesskit::Role, div, prelude::FluentBuilder as _, rems,
+    App, AppContext as _, ClipboardItem, Context, CursorStyle, Div, Entity, EntityId,
+    FocusHandle, Focusable as _, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, accesskit::Role, div,
+    prelude::FluentBuilder as _, rems,
 };
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize,
+    de::{self, MapAccess, Visitor},
+};
 
 use crate::{
     buttons::{
@@ -58,13 +65,13 @@ struct HeaderDefaultsState {
     dismissed: Vec<DefaultHeaderId>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, serde::Serialize)]
 pub(super) struct SavedHeaders {
     rows: Vec<SavedHeader>,
     dismissed: Vec<usize>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, serde::Serialize)]
 struct SavedHeader {
     name: String,
     value: String,
@@ -84,20 +91,63 @@ struct ParamRow {
     _subscriptions: [Subscription; 2],
 }
 
+enum FieldMode {
+    Query {
+        url: Entity<InputState>,
+        last_query: Option<String>,
+    },
+    Headers {
+        assigns_default_ids: bool,
+        defaults: Option<HeaderDefaultsState>,
+    },
+    Cookies {
+        headers: Entity<RequestFields>,
+        last_cookie_header: Option<String>,
+    },
+}
+
 pub(super) struct RequestFields {
-    url: Option<Entity<InputState>>,
-    assigns_default_ids: bool,
-    defaults: Option<HeaderDefaultsState>,
-    last_query: Option<String>,
+    mode: FieldMode,
     rows: Vec<ParamRow>,
     next_id: usize,
     row_width: Rc<Cell<Pixels>>,
     dragged_row: Rc<Cell<Option<usize>>>,
     scroll: ScrollHandle,
-    _url_subscription: Option<Subscription>,
+    focus: FocusHandle,
+    paste_epoch: u64,
+    _source_subscription: Option<Subscription>,
 }
 
 impl RequestFields {
+    pub(super) fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+    fn is_query(&self) -> bool {
+        matches!(self.mode, FieldMode::Query { .. })
+    }
+
+    fn is_headers(&self) -> bool {
+        matches!(self.mode, FieldMode::Headers { .. })
+    }
+
+    fn is_cookies(&self) -> bool {
+        matches!(self.mode, FieldMode::Cookies { .. })
+    }
+
+    fn defaults(&self) -> Option<&HeaderDefaultsState> {
+        match &self.mode {
+            FieldMode::Headers { defaults, .. } => defaults.as_ref(),
+            FieldMode::Query { .. } | FieldMode::Cookies { .. } => None,
+        }
+    }
+
+    fn defaults_mut(&mut self) -> Option<&mut HeaderDefaultsState> {
+        match &mut self.mode {
+            FieldMode::Headers { defaults, .. } => defaults.as_mut(),
+            FieldMode::Query { .. } | FieldMode::Cookies { .. } => None,
+        }
+    }
+
     pub(super) fn query(
         url: Entity<InputState>,
         window: &mut Window,
@@ -108,11 +158,38 @@ impl RequestFields {
                 this.sync_from_url(window, cx);
             }
         });
-        let mut params = Self::new(Some(url), false, None);
-        params._url_subscription = Some(subscription);
+        let mut params = Self::new(
+            FieldMode::Query {
+                url,
+                last_query: None,
+            },
+            Some(subscription),
+            cx,
+        );
         params.sync_from_url(window, cx);
         params.ensure_empty_row(window, cx);
         params
+    }
+
+    pub(super) fn cookies(
+        headers: Entity<RequestFields>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let subscription = cx.observe_in(&headers, window, |this, _, window, cx| {
+            this.sync_from_headers(window, cx);
+        });
+        let mut cookies = Self::new(
+            FieldMode::Cookies {
+                headers,
+                last_cookie_header: None,
+            },
+            Some(subscription),
+            cx,
+        );
+        cookies.sync_from_headers(window, cx);
+        cookies.ensure_empty_row(window, cx);
+        cookies
     }
 
     pub(super) fn default_headers(
@@ -120,7 +197,14 @@ impl RequestFields {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut fields = Self::new(None, true, None);
+        let mut fields = Self::new(
+            FieldMode::Headers {
+                assigns_default_ids: true,
+                defaults: None,
+            },
+            None,
+            cx,
+        );
         for header in headers {
             let row = fields.create_row(
                 Some(header.id),
@@ -184,7 +268,7 @@ impl RequestFields {
     }
 
     pub(super) fn save_headers(&self, cx: &App) -> SavedHeaders {
-        let state = self.defaults.as_ref().expect("Request header defaults");
+        let state = self.defaults().expect("Request header defaults");
         let default_index = |id| state.defaults.iter().position(|entry| entry.id == id);
         let rows = self
             .rows
@@ -222,16 +306,19 @@ impl RequestFields {
     ) -> Self {
         let defaults = defaults.default_headers();
         let mut fields = Self::new(
+            FieldMode::Headers {
+                assigns_default_ids: false,
+                defaults: Some(HeaderDefaultsState {
+                    defaults: defaults.to_vec(),
+                    dismissed: saved
+                        .dismissed
+                        .into_iter()
+                        .filter_map(|index| defaults.get(index).map(|header| header.id))
+                        .collect(),
+                }),
+            },
             None,
-            false,
-            Some(HeaderDefaultsState {
-                defaults: defaults.to_vec(),
-                dismissed: saved
-                    .dismissed
-                    .into_iter()
-                    .filter_map(|index| defaults.get(index).map(|header| header.id))
-                    .collect(),
-            }),
+            cx,
         );
         for header in saved.rows {
             let default = header
@@ -279,20 +366,25 @@ impl RequestFields {
             .collect();
 
         let mut fields = Self::new(
+            FieldMode::Headers {
+                assigns_default_ids: false,
+                defaults: Some(HeaderDefaultsState {
+                    defaults: default_headers.to_vec(),
+                    dismissed: if restoring {
+                        default_headers
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, header)| {
+                                (!used_defaults[index]).then_some(header.id)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                }),
+            },
             None,
-            false,
-            Some(HeaderDefaultsState {
-                defaults: default_headers.to_vec(),
-                dismissed: if restoring {
-                    default_headers
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, header)| (!used_defaults[index]).then_some(header.id))
-                        .collect()
-                } else {
-                    Vec::new()
-                },
-            }),
+            cx,
         );
         for (index, default) in default_headers.iter().enumerate() {
             if !restoring && !used_defaults[index] {
@@ -320,7 +412,7 @@ impl RequestFields {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.defaults.is_none() {
+        if self.defaults().is_none() {
             return;
         }
         let next_defaults = defaults.default_headers();
@@ -357,7 +449,7 @@ impl RequestFields {
             }
         }
 
-        if let Some(state) = &mut self.defaults {
+        if let Some(state) = self.defaults_mut() {
             state.dismissed.retain(|id| defaults.is_header_id_live(*id));
         }
 
@@ -371,8 +463,7 @@ impl RequestFields {
                 continue;
             }
             let dismissed = self
-                .defaults
-                .as_ref()
+                .defaults()
                 .is_some_and(|state| state.dismissed.contains(&default.id));
             if dismissed {
                 continue;
@@ -453,7 +544,7 @@ impl RequestFields {
             }
         }
 
-        if let Some(state) = &mut self.defaults {
+        if let Some(state) = self.defaults_mut() {
             state.defaults = next_defaults.to_vec();
         }
         self.ensure_empty_row(window, cx);
@@ -472,9 +563,53 @@ impl RequestFields {
             .join("\n")
     }
 
+    pub(super) fn cookie_header(&self, cx: &App) -> Option<String> {
+        let mut combined = String::new();
+        for row in &self.rows {
+            if !row
+                .key
+                .read(cx)
+                .value()
+                .trim()
+                .eq_ignore_ascii_case("Cookie")
+            {
+                continue;
+            }
+            let value = row.value.read(cx).value();
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            if !combined.is_empty() {
+                combined.push_str("; ");
+            }
+            combined.push_str(value);
+        }
+        (!combined.is_empty()).then_some(combined)
+    }
+
     pub(super) fn set_content_type(
         &mut self,
         content_type: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_named_header("Content-Type", content_type, window, cx);
+    }
+
+    pub(super) fn set_cookie_header(
+        &mut self,
+        value: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_named_header("Cookie", value, window, cx);
+    }
+
+    fn set_named_header(
+        &mut self,
+        header_name: &str,
+        value: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -482,10 +617,10 @@ impl RequestFields {
         let mut removed_ids = Vec::new();
         self.rows.retain(|row| {
             let name = row.key.read(cx).value();
-            if !name.trim().eq_ignore_ascii_case("Content-Type") {
+            if !name.trim().eq_ignore_ascii_case(header_name) {
                 return true;
             }
-            if content_type.is_none() || existing.is_some() {
+            if value.is_none() || existing.is_some() {
                 if let Some(id) = row.inheritance.default_id() {
                     removed_ids.push(id);
                 }
@@ -497,21 +632,21 @@ impl RequestFields {
         for id in removed_ids {
             self.record_dismissed_default(id);
         }
-        if let Some(content_type) = content_type {
+        if let Some(value) = value {
             if let Some(existing_id) = existing {
                 if let Some(row) = self.rows.iter_mut().find(|row| row.id == existing_id) {
                     if let RowInheritance::Inherited(id) = row.inheritance {
                         row.inheritance = RowInheritance::Overridden(id);
                     }
-                    update_field(&row.value, content_type.to_owned(), window, cx);
+                    update_field(&row.value, value.to_owned(), window, cx);
                 }
             } else {
-                let unlinked_default_id = self.defaults.as_ref().and_then(|state| {
+                let unlinked_default_id = self.defaults().and_then(|state| {
                     state
                         .defaults
                         .iter()
                         .find(|entry| {
-                            entry.name.eq_ignore_ascii_case("Content-Type")
+                            entry.name.eq_ignore_ascii_case(header_name)
                                 && !self
                                     .rows
                                     .iter()
@@ -528,14 +663,13 @@ impl RequestFields {
                 }) {
                     row.editing_header = false;
                     row.inheritance = inheritance;
-                    update_field(&row.key, "Content-Type".to_owned(), window, cx);
-                    update_field(&row.value, content_type.to_owned(), window, cx);
+                    update_field(&row.key, header_name.to_owned(), window, cx);
+                    update_field(&row.value, value.to_owned(), window, cx);
                 } else {
-                    let row =
-                        self.new_header_row("Content-Type", content_type, inheritance, window, cx);
+                    let row = self.new_header_row(header_name, value, inheritance, window, cx);
                     self.rows.push(row);
                 }
-                if let (Some(id), Some(state)) = (unlinked_default_id, &mut self.defaults) {
+                if let (Some(id), Some(state)) = (unlinked_default_id, self.defaults_mut()) {
                     state.dismissed.retain(|dismissed| *dismissed != id);
                 }
             }
@@ -545,22 +679,39 @@ impl RequestFields {
     }
 
     fn new(
-        url: Option<Entity<InputState>>,
-        assigns_default_ids: bool,
-        defaults: Option<HeaderDefaultsState>,
+        mode: FieldMode,
+        source_subscription: Option<Subscription>,
+        cx: &mut Context<Self>,
     ) -> Self {
         Self {
-            url,
-            assigns_default_ids,
-            defaults,
-            last_query: None,
+            mode,
             rows: Vec::new(),
             next_id: 0,
             row_width: Rc::default(),
             dragged_row: Rc::default(),
             scroll: ScrollHandle::new(),
-            _url_subscription: None,
+            focus: cx.focus_handle(),
+            paste_epoch: 0,
+            _source_subscription: source_subscription,
         }
+    }
+
+    fn new_cookie_row(
+        &mut self,
+        name: &str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ParamRow {
+        self.create_row(
+            None,
+            name.to_owned(),
+            Some(value.to_owned()),
+            None,
+            RowInheritance::None,
+            window,
+            cx,
+        )
     }
 
     fn new_header_row(
@@ -589,7 +740,7 @@ impl RequestFields {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ParamRow {
-        let headers = self.url.is_none();
+        let headers = self.is_headers();
         let (key_text, value_text) = pair
             .map(|pair| {
                 if headers {
@@ -600,7 +751,13 @@ impl RequestFields {
                 }
             })
             .unwrap_or_default();
-        let default_id = self.assigns_default_ids.then(DefaultHeaderId::next);
+        let default_id = match &self.mode {
+            FieldMode::Headers {
+                assigns_default_ids: true,
+                ..
+            } => Some(DefaultHeaderId::next()),
+            _ => None,
+        };
         self.create_row(
             default_id,
             key_text,
@@ -625,13 +782,17 @@ impl RequestFields {
     ) -> ParamRow {
         let id = self.next_id;
         self.next_id += 1;
-        let headers = self.url.is_none();
+        let key_placeholder = match self.mode {
+            FieldMode::Headers { .. } => "Header Name",
+            FieldMode::Cookies { .. } => "Cookie Name",
+            FieldMode::Query { .. } => "Key",
+        };
         let key = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(if headers { "Header Name" } else { "Key" })
+                .placeholder(key_placeholder)
                 .default_value(key_text)
         });
-        let has_value = headers || value_text.is_some();
+        let has_value = !self.is_query() || value_text.is_some();
         let value = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Value")
@@ -641,7 +802,7 @@ impl RequestFields {
             cx.subscribe_in(field, window, move |this, _, event, window, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.mark_row_edited(id);
-                    this.sync_to_url(window, cx);
+                    this.sync_to_target(window, cx);
                 }
             })
         });
@@ -667,11 +828,12 @@ impl RequestFields {
     }
 
     fn record_dismissed_default(&mut self, id: DefaultHeaderId) {
-        if let Some(defaults) = &mut self.defaults
-            && !self
-                .rows
-                .iter()
-                .any(|row| row.inheritance.default_id() == Some(id))
+        let still_present = self
+            .rows
+            .iter()
+            .any(|row| row.inheritance.default_id() == Some(id));
+        if !still_present
+            && let Some(defaults) = self.defaults_mut()
             && !defaults.dismissed.contains(&id)
         {
             defaults.dismissed.push(id);
@@ -684,26 +846,33 @@ impl RequestFields {
     }
 
     fn reset_row(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(defaults) = &self.defaults else {
-            return;
+        let default_id = match self
+            .rows
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| row.inheritance)
+        {
+            Some(RowInheritance::Overridden(default_id)) => default_id,
+            _ => return,
         };
+        if self.defaults().is_none() {
+            return;
+        }
+        let replacement = self.defaults().and_then(|defaults| {
+            defaults
+                .defaults
+                .iter()
+                .find(|entry| entry.id == default_id)
+                .map(|entry| (entry.name.clone(), entry.value.clone()))
+        });
         let Some(row) = self.rows.iter_mut().find(|row| row.id == id) else {
             return;
         };
-        let RowInheritance::Overridden(default_id) = row.inheritance else {
-            return;
-        };
-        let Some(default) = defaults
-            .defaults
-            .iter()
-            .find(|entry| entry.id == default_id)
-        else {
+        let Some((name, value)) = replacement else {
             row.inheritance = RowInheritance::None;
             cx.notify();
             return;
         };
-        let name = default.name.clone();
-        let value = default.value.clone();
         row.editing_header = false;
         row.inheritance = RowInheritance::Inherited(default_id);
         update_field(&row.key, name, window, cx);
@@ -722,20 +891,24 @@ impl RequestFields {
             self.record_dismissed_default(default_id);
         }
         self.ensure_empty_row(window, cx);
-        self.sync_to_url(window, cx);
+        self.sync_to_target(window, cx);
     }
 
     fn sync_from_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(url) = &self.url else {
+        let FieldMode::Query { url, last_query } = &self.mode else {
             return;
         };
-        let url = url.read(cx).value();
-        let (_, query, _) = split_url(&url);
-        if self.last_query.as_deref() == query {
+        let url_value = url.read(cx).value();
+        let (_, query, _) = split_url(&url_value);
+        if last_query.as_deref() == query {
             return;
         }
-        self.last_query = query.map(str::to_owned);
+        let query = query.map(str::to_owned);
+        if let FieldMode::Query { last_query, .. } = &mut self.mode {
+            *last_query = query.clone();
+        }
         let pairs = query
+            .as_deref()
             .into_iter()
             .flat_map(|query| query.split('&'))
             .filter(|pair| !pair.is_empty());
@@ -761,6 +934,46 @@ impl RequestFields {
         cx.notify();
     }
 
+    fn sync_from_headers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cookie_header = {
+            let FieldMode::Cookies {
+                headers,
+                last_cookie_header,
+            } = &self.mode
+            else {
+                return;
+            };
+            let cookie_header = headers.read(cx).cookie_header(cx);
+            if *last_cookie_header == cookie_header {
+                return;
+            }
+            cookie_header
+        };
+        if let FieldMode::Cookies {
+            last_cookie_header, ..
+        } = &mut self.mode
+        {
+            *last_cookie_header = cookie_header.clone();
+        }
+        let pairs = cookie_header
+            .as_deref()
+            .map(parse_cookie_header)
+            .unwrap_or_default();
+        for (index, (name, value)) in pairs.iter().enumerate() {
+            if let Some(row) = self.rows.get_mut(index) {
+                update_field(&row.key, name.clone(), window, cx);
+                row.has_value = true;
+                update_field(&row.value, value.clone(), window, cx);
+            } else {
+                let row = self.new_cookie_row(name, value, window, cx);
+                self.rows.push(row);
+            }
+        }
+        self.rows.truncate(pairs.len());
+        self.ensure_empty_row(window, cx);
+        cx.notify();
+    }
+
     fn ensure_empty_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.rows.is_empty() {
             let row = self.new_row(None, RowInheritance::None, window, cx);
@@ -768,41 +981,206 @@ impl RequestFields {
         }
     }
 
-    fn sync_to_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(url_field) = &self.url else {
-            cx.notify();
-            return;
-        };
-        let mut query = String::new();
-        for row in &mut self.rows {
-            let key = row.key.read(cx).value();
-            let value = row.has_value.then(|| row.value.read(cx).value());
-            row.original = encode_pair(&key, value.as_deref(), row.original.as_deref());
-            if let Some(pair) = &row.original {
-                if !query.is_empty() {
-                    query.push('&');
+    fn sync_to_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.mode {
+            FieldMode::Headers { .. } => cx.notify(),
+            FieldMode::Query { url, .. } => {
+                let url_field = url.clone();
+                let mut query = String::new();
+                for row in &mut self.rows {
+                    let key = row.key.read(cx).value();
+                    let value = row.has_value.then(|| row.value.read(cx).value());
+                    row.original = encode_pair(&key, value.as_deref(), row.original.as_deref());
+                    if let Some(pair) = &row.original {
+                        if !query.is_empty() {
+                            query.push('&');
+                        }
+                        query.push_str(pair);
+                    }
                 }
-                query.push_str(pair);
+                let url = url_field.read(cx).value();
+                let query = (!query.is_empty()).then_some(query);
+                let next_url = with_query(&url, query.as_deref());
+                if let FieldMode::Query { last_query, .. } = &mut self.mode {
+                    *last_query = query;
+                }
+                if next_url != url.as_str() {
+                    url_field.update(cx, |state, cx| state.replace_all(next_url, window, cx));
+                }
+                cx.notify();
+            }
+            FieldMode::Cookies { headers, .. } => {
+                let headers = headers.clone();
+                let next = {
+                    let entries: Vec<_> = self
+                        .rows
+                        .iter()
+                        .map(|row| (row.key.read(cx).value(), row.value.read(cx).value()))
+                        .collect();
+                    format_cookies(
+                        entries
+                            .iter()
+                            .map(|(name, value)| (name.as_ref(), value.as_ref())),
+                    )
+                };
+                let changed = if let FieldMode::Cookies {
+                    last_cookie_header, ..
+                } = &mut self.mode
+                {
+                    if *last_cookie_header == next {
+                        false
+                    } else {
+                        *last_cookie_header = next.clone();
+                        true
+                    }
+                } else {
+                    false
+                };
+                if changed {
+                    headers.update(cx, |headers, cx| {
+                        headers.set_cookie_header(next.as_deref(), window, cx);
+                    });
+                }
+                cx.notify();
             }
         }
-        let url = url_field.read(cx).value();
-        let query = (!query.is_empty()).then_some(query);
-        let next_url = with_query(&url, query.as_deref());
-        self.last_query = query;
-        if next_url != url.as_str() {
-            url_field.update(cx, |state, cx| state.replace_all(next_url, window, cx));
-        }
-        cx.notify();
     }
 
     fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let row = self.new_row(None, RowInheritance::None, window, cx);
-        if self.url.is_some() {
+        if !self.is_headers() {
             row.key.read(cx).focus_handle(cx).focus(window, cx);
         }
         self.rows.push(row);
         self.scroll.scroll_to_bottom();
         cx.notify();
+    }
+
+    pub(super) fn paste_cookie_json(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_cookies() {
+            return false;
+        }
+        let Some(pairs) = parse_cookie_json(text) else {
+            return false;
+        };
+        // Supersede any clipboard read already started from keydown.
+        self.paste_epoch = self.paste_epoch.wrapping_add(1);
+        let focused_row_id = self.focused_input(window, cx).map(|(row_id, _)| row_id);
+        self.add_cookie_pairs(pairs, focused_row_id, window, cx);
+        true
+    }
+
+    fn focused_input(&self, window: &Window, cx: &App) -> Option<(usize, Entity<InputState>)> {
+        self.rows.iter().find_map(|row| {
+            if row.key.read(cx).focus_handle(cx).is_focused(window) {
+                Some((row.id, row.key.clone()))
+            } else if row.value.read(cx).focus_handle(cx).is_focused(window) {
+                Some((row.id, row.value.clone()))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn add_cookie_pairs(
+        &mut self,
+        pairs: Vec<(String, String)>,
+        focused_row_id: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let new_rows: Vec<_> = pairs
+            .into_iter()
+            .map(|(name, value)| self.new_cookie_row(&name, &value, window, cx))
+            .collect();
+        let is_blank_row = |row: &ParamRow, cx: &App| {
+            row.key.read(cx).value().trim().is_empty() && row.value.read(cx).value().trim().is_empty()
+        };
+        let mut removed_focused = false;
+        if let Some(focused_idx) = focused_row_id.and_then(|id| {
+            self.rows
+                .iter()
+                .position(|row| row.id == id && is_blank_row(row, cx))
+        }) {
+            self.rows.splice(focused_idx..=focused_idx, new_rows);
+            removed_focused = true;
+        } else if self.rows.iter().all(|row| is_blank_row(row, cx)) {
+            removed_focused = focused_row_id.is_some();
+            self.rows = new_rows;
+        } else {
+            while self
+                .rows
+                .last()
+                .is_some_and(|row| is_blank_row(row, cx))
+            {
+                let removed = self.rows.pop().expect("Last blank row exists");
+                if focused_row_id == Some(removed.id) {
+                    removed_focused = true;
+                }
+            }
+            self.rows.extend(new_rows);
+        }
+        if removed_focused {
+            self.focus.focus(window, cx);
+        }
+        self.ensure_empty_row(window, cx);
+        self.sync_to_target(window, cx);
+        self.scroll.scroll_to_bottom();
+    }
+
+    fn handle_cookie_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_cookies() {
+            return;
+        }
+        cx.stop_propagation();
+        let focused = self.focused_input(window, cx);
+        self.paste_epoch = self.paste_epoch.wrapping_add(1);
+        let epoch = self.paste_epoch;
+        if let Some(clipboard) = cx.read_from_clipboard() {
+            self.apply_cookie_paste(clipboard, focused, window, cx);
+            return;
+        }
+        let read = cx.read_from_clipboard_async();
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Some(clipboard)) = read.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.paste_epoch == epoch && this.focus.contains_focused(window, cx) {
+                        this.apply_cookie_paste(clipboard, focused, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn apply_cookie_paste(
+        &mut self,
+        clipboard: ClipboardItem,
+        focused: Option<(usize, Entity<InputState>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(text) = clipboard.text().filter(|text| !text.is_empty()) else {
+            return;
+        };
+        if let Some(pairs) = parse_cookie_json(&text) {
+            self.add_cookie_pairs(pairs, focused.map(|(row_id, _)| row_id), window, cx);
+            return;
+        }
+        if let Some((_, input)) = focused
+            && input.read(cx).focus_handle(cx).is_focused(window)
+        {
+            input.update(cx, |state, cx| {
+                if state.is_editable() {
+                    state.replace(text, window, cx);
+                }
+            });
+        }
     }
 
     fn move_row(
@@ -815,7 +1193,7 @@ impl RequestFields {
         if source != target {
             let row = self.rows.remove(source);
             self.rows.insert(target, row);
-            self.sync_to_url(window, cx);
+            self.sync_to_target(window, cx);
         }
     }
 
@@ -824,32 +1202,37 @@ impl RequestFields {
         let list = cx.entity_id();
         let hover = palette::get(cx).hover;
         let foreground = cx.theme().muted_foreground;
-        let headers = self.url.is_none();
-        let has_inheritance_column = self.defaults.is_some();
-        let reorder_label = if headers {
-            "Reorder header with Up or Down"
+        let headers = self.is_headers();
+        let cookies = self.is_cookies();
+        let has_inheritance_column = self.defaults().is_some();
+        let (reorder_label, remove_label) = if headers {
+            ("Reorder header with Up or Down", "Remove header")
+        } else if cookies {
+            ("Reorder cookie with Up or Down", "Remove cookie")
         } else {
-            "Reorder parameter with Up or Down"
-        };
-        let remove_label = if headers {
-            "Remove header"
-        } else {
-            "Remove parameter"
+            ("Reorder parameter with Up or Down", "Remove parameter")
         };
         let key = row.key.read(cx).value();
-        let draft = if headers {
+        let draft = if headers || cookies {
             key.is_empty()
         } else {
             row.original.is_none()
         };
         let row_width = self.row_width.clone();
         let dragged_row = self.dragged_row.clone();
+        let drag_style = if headers {
+            DragFieldStyle::Header
+        } else if cookies {
+            DragFieldStyle::Cookie
+        } else {
+            DragFieldStyle::Query
+        };
         let drag = ParamDrag {
             list,
             id,
             key,
             value: row.has_value.then(|| row.value.read(cx).value()),
-            headers,
+            style: drag_style,
             inheritance_slot: has_inheritance_column.then(|| row.inheritance.as_drag_badge()),
             width: Pixels::ZERO,
         };
@@ -926,6 +1309,11 @@ impl RequestFields {
                     view.child(self.header_key(row, draft, cx)).child(
                         param_field(draft, cx).child(field_input(&row.value, "Header value")),
                     )
+                } else if cookies {
+                    view.child(
+                        param_field(draft, cx).child(field_input(&row.key, "Cookie name")),
+                    )
+                    .child(param_field(draft, cx).child(field_input(&row.value, "Cookie value")))
                 } else {
                     view.child(param_field(draft, cx).child(field_input(&row.key, "Parameter key")))
                         .child(self.value_field(row, cx))
@@ -1106,7 +1494,7 @@ impl RequestFields {
                                             focus.focus(window, cx)
                                         });
                                     }
-                                    this.sync_to_url(window, cx);
+                                    this.sync_to_target(window, cx);
                                 }
                             });
                         }))
@@ -1131,10 +1519,10 @@ impl RequestFields {
 impl Render for RequestFields {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let row_width = self.row_width.clone();
-        let add_label = if self.url.is_none() {
-            "Add header"
-        } else {
-            "Add parameter"
+        let add_label = match self.mode {
+            FieldMode::Headers { .. } => "Add header",
+            FieldMode::Cookies { .. } => "Add cookie",
+            FieldMode::Query { .. } => "Add parameter",
         };
         let list = div()
             .id("query-parameter-scroll")
@@ -1177,9 +1565,31 @@ impl Render for RequestFields {
             .size_full()
             .min_h_0()
             .relative()
+            .when(self.is_cookies(), |pane| {
+                pane.key_context("RequestCookies")
+                    .track_focus(&self.focus)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            if !this.focus.contains_focused(window, cx) {
+                                this.focus.focus(window, cx);
+                            }
+                        }),
+                    )
+                    .capture_action(cx.listener(|this, _: &Paste, window, cx| {
+                        this.handle_cookie_paste(window, cx);
+                    }))
+            })
             .child(list)
             .vertical_scrollbar(&self.scroll)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragFieldStyle {
+    Query,
+    Header,
+    Cookie,
 }
 
 #[derive(Clone)]
@@ -1188,7 +1598,7 @@ struct ParamDrag {
     id: usize,
     key: SharedString,
     value: Option<SharedString>,
-    headers: bool,
+    style: DragFieldStyle,
     inheritance_slot: Option<Option<bool>>,
     width: Pixels,
 }
@@ -1198,7 +1608,8 @@ impl Render for ParamDrag {
         let muted = cx.theme().muted_foreground;
         let placeholder = param_placeholder_color(cx);
         let key_empty = self.key.is_empty();
-        let draft = key_empty && (self.headers || self.value.is_none());
+        let draft =
+            key_empty && (self.style != DragFieldStyle::Query || self.value.is_none());
         div()
             .w(self.width)
             .flex()
@@ -1228,16 +1639,16 @@ impl Render for ParamDrag {
                             .truncate()
                             .when(key_empty, |text| text.text_color(placeholder))
                             .child(if key_empty {
-                                if self.headers {
-                                    "Header Name".into()
-                                } else {
-                                    "Key".into()
+                                match self.style {
+                                    DragFieldStyle::Header => "Header Name".into(),
+                                    DragFieldStyle::Cookie => "Cookie Name".into(),
+                                    DragFieldStyle::Query => "Key".into(),
                                 }
                             } else {
                                 self.key.clone()
                             }),
                     )
-                    .when(self.headers, |field| {
+                    .when(self.style == DragFieldStyle::Header, |field| {
                         field.child(small_icon(CHEVRON_ICON, muted).with_size(Size::XSmall))
                     }),
             )
@@ -1259,7 +1670,7 @@ impl Render for ParamDrag {
                                 Some(value) => value.clone(),
                             }),
                     )
-                    .when(!self.headers, |field| {
+                    .when(self.style == DragFieldStyle::Query, |field| {
                         field.child(small_icon(CHEVRON_ICON, muted).with_size(Size::XSmall))
                     }),
             )
@@ -1316,5 +1727,156 @@ pub(super) fn param_placeholder_color(cx: &App) -> Hsla {
 fn update_field(field: &Entity<InputState>, text: String, window: &mut Window, cx: &mut App) {
     if field.read(cx).value().as_str() != text {
         field.update(cx, |state, cx| state.set_value(text, window, cx));
+    }
+}
+
+fn parse_cookie_header(value: &str) -> Vec<(String, String)> {
+    value
+        .split(';')
+        .filter_map(|segment| {
+            let segment = segment.trim();
+            if segment.is_empty() {
+                return None;
+            }
+            let (name, value) = match segment.split_once('=') {
+                Some((name, value)) => (name.trim(), value.trim()),
+                None => (segment, ""),
+            };
+            (!name.is_empty() || !value.is_empty())
+                .then(|| (name.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+fn format_cookies<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<String> {
+    let mut header = String::new();
+    for (name, value) in pairs {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if !header.is_empty() {
+            header.push_str("; ");
+        }
+        header.push_str(name);
+        header.push('=');
+        header.push_str(value.trim());
+    }
+    (!header.is_empty()).then_some(header)
+}
+
+struct OrderedCookieMap(Vec<(String, String)>);
+
+impl<'de> Deserialize<'de> for OrderedCookieMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct CookieVisitor;
+
+        impl<'de> Visitor<'de> for CookieVisitor {
+            type Value = OrderedCookieMap;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON object of cookie key-value pairs")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut pairs: Vec<(String, String)> = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, serde_json::Value>()? {
+                    let value = match value {
+                        serde_json::Value::String(text) => text,
+                        serde_json::Value::Number(number) => number.to_string(),
+                        serde_json::Value::Bool(flag) => flag.to_string(),
+                        serde_json::Value::Null => String::new(),
+                        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                            return Err(de::Error::custom("cookie values must be scalar"));
+                        }
+                    };
+                    let key = key.trim();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    if let Some(existing) = pairs
+                        .iter_mut()
+                        .find(|(existing_key, _)| existing_key == key)
+                    {
+                        existing.1 = value;
+                    } else {
+                        pairs.push((key.to_owned(), value));
+                    }
+                }
+                Ok(OrderedCookieMap(pairs))
+            }
+        }
+
+        deserializer.deserialize_map(CookieVisitor)
+    }
+}
+
+fn parse_cookie_json(text: &str) -> Option<Vec<(String, String)>> {
+    let trimmed = text.trim();
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+        return None;
+    }
+    let OrderedCookieMap(pairs) = serde_json::from_str(trimmed).ok()?;
+    (!pairs.is_empty()).then_some(pairs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_cookies, parse_cookie_header, parse_cookie_json};
+
+    #[test]
+    fn parses_cookie_header_pairs_preserving_equals_in_values() {
+        assert_eq!(parse_cookie_header(""), Vec::new());
+        assert_eq!(parse_cookie_header("  ;  ; "), Vec::new());
+        assert_eq!(
+            parse_cookie_header("session=abc==; theme=dark; bare; empty=; session=next"),
+            vec![
+                ("session".into(), "abc==".into()),
+                ("theme".into(), "dark".into()),
+                ("bare".into(), String::new()),
+                ("empty".into(), String::new()),
+                ("session".into(), "next".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn formats_cookie_pairs_skipping_blank_names() {
+        assert_eq!(format_cookies([("", "ignored"), ("  ", "x")]), None);
+        assert_eq!(
+            format_cookies([
+                (" session ", " abc== "),
+                ("", "skip"),
+                ("theme", ""),
+                ("lang", "en"),
+            ]),
+            Some("session=abc==; theme=; lang=en".into())
+        );
+    }
+
+    #[test]
+    fn parses_cookie_json_object_preserving_order_and_scalars() {
+        assert_eq!(parse_cookie_json("{}"), None);
+        assert_eq!(parse_cookie_json("[]"), None);
+        assert_eq!(parse_cookie_json("session=abc"), None);
+        assert_eq!(parse_cookie_json("{\"nested\": {}}"), None);
+        assert_eq!(parse_cookie_json("{\"   \": \"ignored\"}"), None);
+        assert_eq!(
+            parse_cookie_json(
+                "  {\n  \"session\": \"abc==\",\n  \"count\": 42,\n  \"ok\": true,\n  \"empty\": null,\n  \"  \": \"skip\",\n  \"session\": \"updated\"\n}  "
+            ),
+            Some(vec![
+                ("session".into(), "updated".into()),
+                ("count".into(), "42".into()),
+                ("ok".into(), "true".into()),
+                ("empty".into(), String::new()),
+            ])
+        );
     }
 }

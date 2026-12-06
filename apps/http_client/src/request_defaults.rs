@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use gpui_kit::base::{FocusTrapElement as _, StyledExt as _, input::InputEvent};
+use gpui_kit::base::{
+    FocusTrapElement as _, StyledExt as _, UnfocusedCursorExt as _, input::InputEvent,
+};
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, Size,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
@@ -143,6 +145,7 @@ pub(super) struct RequestDefaults {
     pub(super) timeout_seconds: Option<u32>,
     pub(super) follow_redirects: bool,
     pub(super) convert_json_on_send: bool,
+    pub(super) minimize_json_on_send: bool,
     pub(super) history: HistoryRetention,
     headers: String,
     #[serde(skip)]
@@ -157,13 +160,9 @@ impl Default for RequestDefaults {
             timeout_seconds: None,
             follow_redirects: true,
             convert_json_on_send: true,
+            minimize_json_on_send: true,
             history: HistoryRetention::default(),
-            headers: concat!(
-                "User-Agent: JSON5-HTTP-Client/",
-                env!("CARGO_PKG_VERSION"),
-                "\nAccept: */*"
-            )
-            .into(),
+            headers: "User-Agent: nunya".into(),
             default_headers: Vec::new(),
             live_header_ids: None,
         };
@@ -184,6 +183,7 @@ impl RequestDefaults {
         timeout_seconds: Option<u32>,
         follow_redirects: bool,
         convert_json_on_send: bool,
+        minimize_json_on_send: bool,
         history: HistoryRetention,
         headers: String,
         default_headers: Vec<DefaultHeader>,
@@ -193,6 +193,7 @@ impl RequestDefaults {
             timeout_seconds,
             follow_redirects,
             convert_json_on_send,
+            minimize_json_on_send,
             history,
             headers,
             default_headers,
@@ -216,6 +217,7 @@ impl RequestDefaults {
         self.timeout_seconds == other.timeout_seconds
             && self.follow_redirects == other.follow_redirects
             && self.convert_json_on_send == other.convert_json_on_send
+            && self.minimize_json_on_send == other.minimize_json_on_send
             && self.history == other.history
             && self.headers == other.headers
     }
@@ -477,6 +479,47 @@ pub(super) fn convert_json_control(
         ))
 }
 
+pub(super) fn minimize_json_control(
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    inheritance: Option<SettingInheritance>,
+    cx: &App,
+) -> Div {
+    const LABEL: &str = "Minimize JSON on send";
+    let action = inheritance.map(|inheritance| {
+        div()
+            .id("minimize-json-inheritance-cursor")
+            .cursor_pointer()
+            .child(inheritance_button(
+                "minimize-json-inheritance",
+                inheritance.inherited,
+                "Override inherited JSON minimization",
+                "Reset JSON minimization to default",
+                inheritance.on_click,
+                cx,
+            ))
+            .track_unfocused_cursor()
+            .into_any_element()
+    });
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(divider(cx))
+        .child(setting_row(
+            LABEL,
+            div()
+                .id("minimize-json-on-send-cursor")
+                .cursor_pointer()
+                .child(
+                    setting_switch("minimize-json-on-send", LABEL, enabled, cx).on_click(on_click),
+                )
+                .track_unfocused_cursor(),
+            action,
+        ))
+}
+
 fn setting_switch(id: &'static str, label: &'static str, enabled: bool, cx: &App) -> Button {
     let palette = palette::get(cx);
     let track = if enabled {
@@ -514,6 +557,7 @@ pub(super) struct RequestDefaultsDialog {
     timeout_enabled: bool,
     follow_redirects: bool,
     convert_json_on_send: bool,
+    minimize_json_on_send: bool,
     history: HistoryRetention,
     history_limit: Entity<InputState>,
     headers: Entity<RequestFields>,
@@ -563,6 +607,7 @@ impl RequestDefaultsDialog {
             timeout_enabled: defaults.timeout_seconds.is_some(),
             follow_redirects: defaults.follow_redirects,
             convert_json_on_send: defaults.convert_json_on_send,
+            minimize_json_on_send: defaults.minimize_json_on_send,
             history: defaults.history,
             history_limit,
             headers,
@@ -582,6 +627,7 @@ impl RequestDefaultsDialog {
             timeout_seconds(&self.timeout, self.timeout_enabled, cx),
             self.follow_redirects,
             self.convert_json_on_send,
+            self.minimize_json_on_send,
             self.history,
             headers,
             default_headers,
@@ -710,6 +756,15 @@ impl Render for RequestDefaultsDialog {
             }),
             None,
             cx,
+        ))
+        .child(minimize_json_control(
+            self.minimize_json_on_send,
+            cx.listener(|this, _, window, cx| {
+                this.minimize_json_on_send = !this.minimize_json_on_send;
+                this.persist(window, cx);
+            }),
+            None,
+            cx,
         ));
         let dialog = div()
             .id("request-defaults-dialog")
@@ -816,24 +871,26 @@ mod tests {
     #[test]
     fn saved_settings_replace_the_built_in_defaults() {
         let defaults = RequestDefaults::from_storage(
-            r#"{"timeout_seconds":45,"follow_redirects":false,"convert_json_on_send":false,"headers":""}"#,
+            r#"{"timeout_seconds":45,"follow_redirects":false,"convert_json_on_send":false,"minimize_json_on_send":false,"headers":""}"#,
         );
         assert_eq!(defaults.timeout_seconds, Some(45));
         assert!(!defaults.follow_redirects);
         assert!(!defaults.convert_json_on_send);
+        assert!(!defaults.minimize_json_on_send);
         assert!(defaults.default_headers().is_empty());
 
         let built_in = RequestDefaults::from_storage("");
         assert_eq!(built_in.timeout_seconds, None);
         assert!(built_in.follow_redirects);
         assert!(built_in.convert_json_on_send);
-        assert!(RequestDefaults::from_storage(r#"{"headers":""}"#).convert_json_on_send);
-        assert!(
-            built_in
-                .default_headers()
-                .iter()
-                .any(|header| header.name == "Accept" && header.value == "*/*")
-        );
+        assert!(built_in.minimize_json_on_send);
+        let legacy = RequestDefaults::from_storage(r#"{"headers":""}"#);
+        assert!(legacy.convert_json_on_send);
+        assert!(legacy.minimize_json_on_send);
+        let default_headers = built_in.default_headers();
+        assert_eq!(default_headers.len(), 1);
+        assert_eq!(default_headers[0].name, "User-Agent");
+        assert_eq!(default_headers[0].value, "nunya");
     }
 
     #[test]
@@ -857,6 +914,7 @@ mod tests {
             defaults.timeout_seconds,
             defaults.follow_redirects,
             defaults.convert_json_on_send,
+            defaults.minimize_json_on_send,
             defaults.history,
             "Accept: */*".into(),
             defaults.default_headers().to_vec(),

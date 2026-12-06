@@ -66,3 +66,52 @@ test('empty and blank documents open cleanly and save/convert as empty in the wo
     }
   });
 });
+
+test('minimize-json compacts valid JSON and auto-converted JSON5 while keeping raw JSON5 intact', async () => {
+  const indentedJson = '{\n  "z": 2,\n  "a": [\n    1,\n    true\n  ]\n}';
+  const json5 = "{\n  // note\n  z: 2,\n  a: ['hi',],\n}";
+  await withWorker(async (response) => {
+    await response({ type: 'open', id: 1, name: 'strict.json', contents: indentedJson });
+    await response({ type: 'open', id: 2, name: 'draft.json5', contents: json5 });
+
+    const convertedMinJson = await response({
+      type: 'save', id: 1, revision: 0, name: 'strict.json', formatting: 'minimize', convert_to_json: true,
+    });
+    assert.equal(convertedMinJson.content, '{"z":2,"a":[1,true]}');
+
+    const convertedMinJson5 = await response({
+      type: 'save', id: 2, revision: 0, name: 'draft.json5', formatting: 'minimize', convert_to_json: true,
+    });
+    assert.equal(convertedMinJson5.content, '{"z":2,"a":["hi"]}');
+
+    const convertedKeepJson = await response({
+      type: 'save', id: 1, revision: 0, name: 'strict.json', formatting: 'keep', convert_to_json: true,
+    });
+    assert.equal(convertedKeepJson.content, indentedJson);
+
+    const convertedKeepJson5 = await response({
+      type: 'save', id: 2, revision: 0, name: 'draft.json5', formatting: 'keep', convert_to_json: true,
+    });
+    assert.equal(convertedKeepJson5.content, '{\n  "z": 2,\n  "a": [\n    "hi"\n  ]\n}');
+
+    const rawMinJson = await response({
+      type: 'save', id: 1, revision: 0, name: 'strict.json', formatting: 'minimize-json', convert_to_json: false,
+    });
+    assert.equal(rawMinJson.content, '{"z":2,"a":[1,true]}');
+
+    const rawMinJson5 = await response({
+      type: 'save', id: 2, revision: 0, name: 'draft.json5', formatting: 'minimize-json', convert_to_json: false,
+    });
+    assert.equal(rawMinJson5.content, json5);
+
+    const rawKeepJson = await response({
+      type: 'save', id: 1, revision: 0, name: 'strict.json', formatting: 'keep', convert_to_json: false,
+    });
+    assert.equal(rawKeepJson.content, indentedJson);
+
+    const rawKeepJson5 = await response({
+      type: 'save', id: 2, revision: 0, name: 'draft.json5', formatting: 'keep', convert_to_json: false,
+    });
+    assert.equal(rawKeepJson5.content, json5);
+  });
+});

@@ -1,6 +1,16 @@
 // Native clipboard access and the fallback both run after Rust event borrows
 // unwind. Firefox can omit navigator.clipboard in an HTTP-embedded viewer.
+export const CLIPBOARD_WRITE_EVENT = 'gpui-clipboard-write';
+
 export async function writeClipboard(text, clipboard) {
+  await copyText(text, clipboard);
+  // Hosts cannot always read the clipboard back. Tell them what was written.
+  if (typeof globalThis.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    globalThis.dispatchEvent(new CustomEvent(CLIPBOARD_WRITE_EVENT, { detail: { text } }));
+  }
+}
+
+async function copyText(text, clipboard) {
   await Promise.resolve();
   if (typeof clipboard?.writeText === 'function') {
     try {

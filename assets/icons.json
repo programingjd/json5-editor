@@ -436,6 +436,12 @@
       "source": "https://raw.githubusercontent.com/JetBrains/intellij-community/master/platform/icons/src/expui/general/hashtag.svg",
       "sha256": "811dc135a05ab4b4a690421aeb6c1e935f107b89932ab54256d7a9a6036ba7d4",
       "provider": "jetbrains"
+    },
+    {
+      "file": "icons/copy.svg",
+      "source": "https://raw.githubusercontent.com/JetBrains/intellij-community/master/platform/icons/src/expui/general/copy.svg",
+      "sha256": "e8fbcdf41aac27d2f719319acdfd4623b7623581dae62f03e6ca3d0d199a80cb",
+      "provider": "jetbrains"
     }
   ]
 }

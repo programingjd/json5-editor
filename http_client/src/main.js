@@ -14,12 +14,13 @@ import {
 } from './request-archive.js';
 import { historyRequestPreview, isClosedTab, pruneClosedTabs, storeWorkspace } from './request-history.js';
 import { createProxyTransport } from '../proxy/client.js';
+import { createClipboardMonitor } from './clipboard-monitor.js';
 import init, {
   advance_body_preparation, apply_syntax, begin_response, binary_drop_tab, binary_paste_tab,
   body_preparation_progress, cancel_body_preparation, consume_custom_context_menu, finish_archive,
   finish_saved_request_restore, open_archived_request, open_history_request,
-  finish_body_action, finish_request_error, finish_request_search, handle_editor_shortcut, install_body, install_non_json_response, mark_request_run, prepare_body, restore_open_tabs, run,
-  save_open_tabs, selected_response_text, set_binary_drag_over, set_binary_file, set_color_scheme,
+  finish_body_action, finish_request_error, finish_request_search, handle_editor_shortcut, import_curl, install_body, install_non_json_response, looks_like_curl, mark_request_run, paste_request_cookies, prepare_body, restore_open_tabs, run,
+  save_open_tabs, selected_response_text, set_binary_drag_over, set_binary_file, set_clipboard_curl, set_color_scheme,
   set_request_loading,
 } from './wasm/gpui_http_client_web.js';
 
@@ -96,9 +97,10 @@ function createTabDocuments(tab, transport, rememberTabs, onRun) {
     onConverted: (revision, content, error = '') =>
       finish_body_action(tab, false, 'convert', revision, content, error),
   });
-  const readJsonBody = (convertToJson = false) => new Promise((resolve, reject) => {
+  const readJsonBody = (convertToJson = false, minimizeJson = false) => new Promise((resolve, reject) => {
+    const formatting = minimizeJson ? (convertToJson ? 'minimize' : 'minimize-json') : 'keep';
     pendingBodies.push({ resolve, reject });
-    requestDocuments.save('HTTP request', 'keep', convertToJson);
+    requestDocuments.save('HTTP request', formatting, convertToJson);
   });
   const stageRequestBody = body => { sourceBody = body; };
   const loadRequest = (body, name = 'request.json5') => {
@@ -209,8 +211,9 @@ function createTabDocuments(tab, transport, rememberTabs, onRun) {
     // Return to GPUI after its click handler releases the view.
     void Promise.resolve().then(async () => {
       if (disposed) return;
-      const { convert_json_on_send, ...request } = JSON.parse(payload);
-      const body = request.body_format === 'json' ? await readJsonBody(convert_json_on_send === true)
+      const { convert_json_on_send, minimize_json_on_send, ...request } = JSON.parse(payload);
+      const body = request.body_format === 'json'
+        ? await readJsonBody(convert_json_on_send === true, minimize_json_on_send === true)
         : prepareRequestBody(request.body_format, text, binaryFile);
       if (disposed) return;
       onRun();
@@ -548,8 +551,17 @@ async function start(transport, initial, rememberTabs) {
     }
   };
   const stopContextMenu = preserveNativeContextMenu(() => consume_custom_context_menu());
+  const clipboardMonitor = createClipboardMonitor({
+    detect: value => looks_like_curl(value),
+    onChange: available => set_clipboard_curl(available),
+  });
+  const importCurl = () => {
+    void clipboardMonitor.readFresh().catch(() => '').then(text => {
+      if (import_curl(text) >= 0) scheduleWorkspaceSave();
+    });
+  };
   try {
-    run(readColorScheme().dark, inter, mono, interItalic, send, queueEdit, loadRequest, pickBinary, clearBinary, downloadResponse, bodyAction, closeTab, archiveTab, duplicateTab, ready,
+    run(readColorScheme().dark, inter, mono, interItalic, send, queueEdit, loadRequest, pickBinary, clearBinary, downloadResponse, bodyAction, closeTab, archiveTab, duplicateTab, importCurl, ready,
       initialMetadata, requestDefaults, persistRequestDefaults, listSavedRequests, restoreSavedRequest, deleteSavedRequest, previewSavedRequest,
       requestTags, persistRequestTags,
       new URL(sbomUrl, window.location.href).href,
@@ -558,6 +570,7 @@ async function start(transport, initial, rememberTabs) {
     stopContextMenu();
     throw error;
   }
+  clipboardMonitor.start();
   const stopEditorShortcuts = installEditorShortcuts(({ key, shift, repeat }) =>
     handle_editor_shortcut(key, shift, repeat),
   );
@@ -568,6 +581,7 @@ async function start(transport, initial, rememberTabs) {
     if (!text) return;
     event.clipboardData.setData('text/plain', text);
     event.preventDefault();
+    void clipboardMonitor.record(text);
   };
   document.addEventListener('copy', copyResponseSelection);
   const hasBinaryDropPayload = dataTransfer => {
@@ -618,6 +632,13 @@ async function start(transport, initial, rememberTabs) {
     documentsFor(tab).setBinaryFile(file);
   };
   const onPaste = event => {
+    const text = event.clipboardData?.getData('text/plain') ?? '';
+    if (text) void clipboardMonitor.record(text);
+    if (text && paste_request_cookies(text)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
     const tab = binary_paste_tab();
     if (tab < 0 || closedTabs.has(tab)) return;
     const file = extractBinaryFile(event.clipboardData, 'pasted');
@@ -674,6 +695,7 @@ async function start(transport, initial, rememberTabs) {
     stopHistory();
     stopContextMenu();
     stopEditorShortcuts();
+    clipboardMonitor.stop();
     document.removeEventListener('copy', copyResponseSelection);
     window.removeEventListener('blur', resetCanvasHover);
     window.removeEventListener('pointerenter', onPointerEnter, { capture: true });

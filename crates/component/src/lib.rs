@@ -35,6 +35,7 @@ pub mod separator;
 pub mod skeleton;
 pub mod spinner;
 pub mod status_bar;
+pub mod table;
 pub mod text;
 pub mod theme;
 pub mod toolbar;
@@ -68,6 +69,7 @@ pub fn init(cx: &mut App) {
     list::init(cx);
     popover::init(cx);
     menu::init(cx);
+    table::init(cx);
     tooltip::init(cx);
 }
 pub fn locale() -> impl Deref<Target = str> {
