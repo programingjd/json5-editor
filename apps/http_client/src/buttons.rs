@@ -141,13 +141,7 @@ pub(super) fn field_input(state: &Entity<InputState>, label: impl Into<SharedStr
 const BUSY_SPINNER_TRACK_SVG: &[u8] = br#"<svg width="14" height="14" viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="7" cy="7" r="6" stroke="white" stroke-width="2"/></svg>"#;
 const BUSY_SPINNER_ARC_SVG: &[u8] = br#"<svg width="14" height="14" viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M2.757 2.757A6 6 0 0 1 11.243 2.757" stroke="white" stroke-width="2"/></svg>"#;
 
-pub(super) fn busy_spinner(
-    id: &'static str,
-    size: Pixels,
-    color: Hsla,
-    reduce_motion: bool,
-    cx: &App,
-) -> AnyElement {
+pub(super) fn busy_spinner(id: &'static str, size: Pixels, color: Hsla, cx: &App) -> AnyElement {
     let track = Icon::default()
         .data(BUSY_SPINNER_TRACK_SVG)
         .with_size(Size::Size(size))
@@ -156,7 +150,7 @@ pub(super) fn busy_spinner(
         .data(BUSY_SPINNER_ARC_SVG)
         .with_size(Size::Size(size))
         .text_color(color);
-    let arc = if reduce_motion {
+    let arc = if crate::client::should_reduce_motion(cx) {
         arc.into_any_element()
     } else {
         arc.with_animation(

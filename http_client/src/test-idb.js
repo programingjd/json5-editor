@@ -1,4 +1,4 @@
-import { normalizeStorageError } from './request-db.js';
+import { STORE_HISTORY, createRequestDatabase, normalizeStorageError } from './request-db.js';
 
 function estimateRecordSize(value, seen = new Set()) {
   if (value == null) return 4;
@@ -395,9 +395,6 @@ export function createMemoryIndexedDB({
       const store = databases.get(name)?.stores.get(storeName);
       return store ? Array.from(store.records.values(), cloneRecord) : [];
     },
-    estimateSize(value) {
-      return estimateRecordSize(value);
-    },
     getTotalBytes(name) {
       const dbRecord = databases.get(name);
       return dbRecord ? totalSizeWithOverrides(dbRecord, new Map()) : 0;
@@ -406,4 +403,15 @@ export function createMemoryIndexedDB({
       return openConnections.size;
     },
   };
+}
+
+export function createTestDatabase(options = {}) {
+  const idb = createMemoryIndexedDB(options);
+  return { idb, db: createRequestDatabase({ idbFactory: idb }) };
+}
+
+export function seedHistory(db, entries) {
+  return db.runTransaction([STORE_HISTORY], 'readwrite', async stores => {
+    for (const entry of entries) await stores.history.put(entry);
+  });
 }

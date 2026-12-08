@@ -32,15 +32,12 @@ import {
   writeOpenTabsSnapshot,
 } from './request-history.js';
 import {
-  INCOMPLETE_BODY_HISTORY_ERROR, INCOMPLETE_HISTORY_ERROR,
-  RECOVERED_INCOMPLETE_HISTORY_ERROR, classifyHistoryReopen,
-  commitImportToDatabase, commitPendingClosePatchWithQuotaFallback,
+  INCOMPLETE_BODY_HISTORY_ERROR, classifyHistoryReopen, commitImportToDatabase,
   computeCollectionFingerprints, computeImportPreview, createIncompleteBodyTracker,
   createPendingImportController, createTransferLockCoordinator, ensurePendingJsonBody,
-  ensurePendingJsonBodySnapshot, exportEntriesToPayload, exportFileName,
-  findAffectedCloseFailure, parseImportPayload, prepareClosedHistoryForSearch,
-  resolveArchiveBody, resolvePendingClosePatch, resolveSearchTabSnapshot,
-  selectSearchSnapshotForExport, selectSearchSnapshotItem,
+  exportEntriesToPayload, exportFileName, findAffectedCloseFailure, parseImportPayload,
+  prepareClosedHistoryForSearch, resolveArchiveBody, resolvePendingClosePatch,
+  resolveSearchTabSnapshot, selectSearchSnapshotForExport, selectSearchSnapshotItem,
 } from './request-transfer.js';
 import { createClipboardMonitor } from './clipboard-monitor.js';
 import init, {
@@ -72,6 +69,19 @@ function downloadFile(name, body) {
   link.download = name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const jsonBlob = text => new Blob([text], { type: 'application/json;charset=utf-8' });
+
+// Runs tasks one after another; a failed task does not block the next one.
+function createSerialQueue() {
+  let tail = Promise.resolve();
+  const enqueue = fn => {
+    const next = tail.then(fn, fn);
+    tail = next.catch(() => {});
+    return next;
+  };
+  return Object.assign(enqueue, { idle: () => tail });
 }
 
 function openBlobInNewTab(url) {
@@ -217,7 +227,7 @@ function createTabDocuments(
   };
   const responseDocuments = new DocumentClient(
     bodyEditor(true, () => responseMetadata),
-    (name, body) => downloadFile(name, new Blob([body], { type: 'application/json;charset=utf-8' })),
+    (name, body) => downloadFile(name, jsonBlob(body)),
     reportResponseError,
     { onSaveError: error => finish(true, 'download', error) },
   );
@@ -272,7 +282,7 @@ function createTabDocuments(
         case 'download': {
           const name = documents.originalDocument?.name ?? (response ? 'response.json' : 'request.json5');
           if (response) documents.save(name, 'keep');
-          else downloadFile(name, new Blob([await readJsonBody()], { type: 'application/json;charset=utf-8' }));
+          else downloadFile(name, jsonBlob(await readJsonBody()));
           break;
         }
       }
@@ -414,10 +424,10 @@ function createTabDocuments(
     () => jsonBodyForStorage(editorBody),
     () => failedCloseReadError,
   );
-  const ensureJsonBodySnapshot = editorBody => ensurePendingJsonBodySnapshot(
+  // Reads the body and its incomplete flag in the same tick so a concurrent Revert cannot split them.
+  const ensureJsonBodySnapshot = editorBody => ensurePendingJsonBody(
     () => pendingRequestRead,
-    () => jsonBodyForStorage(editorBody),
-    () => incompleteBody.isIncomplete('json'),
+    () => ({ body: jsonBodyForStorage(editorBody), incomplete: incompleteBody.isIncomplete('json') }),
     () => failedCloseReadError,
   );
   const attachment = () => savedAttachment;
@@ -428,36 +438,29 @@ function createTabDocuments(
     binary: incompleteBody.isIncomplete('binary') || hasUnencodedBinaryFile(),
   });
   const hasIncompleteBody = (bodyFormat = null) => {
-    if (bodyFormat === 'json') return incompleteBody.isIncomplete('json') || hasPendingRequestRead();
-    if (bodyFormat === 'binary') return incompleteBody.isIncomplete('binary') || hasUnencodedBinaryFile();
-    if (typeof bodyFormat === 'string' && bodyFormat.length > 0) {
-      return hasPendingRequestRead() || hasUnencodedBinaryFile();
-    }
-    return incompleteBody.isIncomplete() || hasUnencodedBinaryFile() || hasPendingRequestRead();
+    const parts = incompleteBodyParts();
+    if (bodyFormat === 'json') return parts.json;
+    if (bodyFormat === 'binary') return parts.binary;
+    if (bodyFormat) return hasPendingRequestRead() || hasUnencodedBinaryFile();
+    return parts.json || parts.binary;
   };
+  // Encodes the selected file, retrying once when a background encode failed.
   const ensureAttachment = async () => {
     for (;;) {
       const file = binaryFile;
       if (!file) return undefined;
       if (savedAttachment) return savedAttachment;
-      const encoded = pendingAttachment
-        ? await pendingAttachment
-        : await serializeBinaryFile(file);
+      let encoded = await (pendingAttachment ?? serializeBinaryFile(file));
       if (binaryFile !== file) continue;
-      if (encoded) {
-        if (rememberTabs) {
-          savedAttachment = encoded;
-          if (!disposed) onStorageChange();
-        }
-        return encoded;
+      if (!encoded) {
+        encoded = await serializeBinaryFile(file);
+        if (binaryFile !== file) continue;
       }
-      const retried = await serializeBinaryFile(file);
-      if (binaryFile !== file) continue;
-      if (rememberTabs && retried) {
-        savedAttachment = retried;
+      if (rememberTabs && encoded) {
+        savedAttachment = encoded;
         if (!disposed) onStorageChange();
       }
-      return retried;
+      return encoded;
     }
   };
   return {
@@ -471,6 +474,7 @@ function createTabDocuments(
 }
 
 const windowIdKey = 'json5-http-client.window-id.v1';
+const ALL_COLLECTIONS = ['history', 'archive', 'defaults', 'tags'];
 
 export function reportHttpClientError(error) {
   console.error('HTTP client:', error);
@@ -584,7 +588,7 @@ export async function startHttpClient({
   };
   const currentRetention = () => retention;
 
-  const broadcastSync = (collections = ['history', 'archive', 'defaults', 'tags']) => {
+  const broadcastSync = (collections = ALL_COLLECTIONS) => {
     try {
       syncChannel?.postMessage({ type: 'sync', sender: windowId, collections });
     } catch {
@@ -592,33 +596,28 @@ export async function startHttpClient({
     }
   };
 
-  const refreshHistoryCache = async ({ throwOnError = false } = {}) => {
+  // Reloads a cached collection, remembering a read failure so the UI reports it instead of stale data.
+  const cacheRefresher = (read, store, label) => async ({ throwOnError = false } = {}) => {
     try {
-      historyCache = await readSharedHistory(db);
-      historyCacheError = null;
+      const entries = await read(db);
+      store(entries, null);
       dbOpenError = null;
-      return historyCache;
+      return entries;
     } catch (error) {
-      historyCacheError = error;
-      console.warn('Could not read request history:', error);
+      store(undefined, error);
+      console.warn(`Could not read ${label}:`, error);
       if (throwOnError) throw error;
       return null;
     }
   };
-
-  const refreshArchiveCache = async ({ throwOnError = false } = {}) => {
-    try {
-      archiveCache = await readArchive(db);
-      archiveCacheError = null;
-      dbOpenError = null;
-      return archiveCache;
-    } catch (error) {
-      archiveCacheError = error;
-      console.warn('Could not read archived requests:', error);
-      if (throwOnError) throw error;
-      return null;
-    }
-  };
+  const refreshHistoryCache = cacheRefresher(readSharedHistory, (entries, error) => {
+    if (entries) historyCache = entries;
+    historyCacheError = error;
+  }, 'request history');
+  const refreshArchiveCache = cacheRefresher(readArchive, (entries, error) => {
+    if (entries) archiveCache = entries;
+    archiveCacheError = error;
+  }, 'archived requests');
 
   const probeWindowAlive = targetWindowId => new Promise(resolve => {
     if (!targetWindowId || typeof BroadcastChannel !== 'function') {
@@ -740,19 +739,8 @@ export async function startHttpClient({
     tabs.get(tab.id),
   );
 
-  let workspaceSaveTail = Promise.resolve();
-  const enqueueWorkspaceTask = fn => {
-    const next = workspaceSaveTail.then(fn, fn);
-    workspaceSaveTail = next.catch(() => {});
-    return next;
-  };
-
-  let runHistoryTail = Promise.resolve();
-  const enqueueRunHistoryTask = fn => {
-    const next = runHistoryTail.then(fn, fn);
-    runHistoryTail = next.catch(() => {});
-    return next;
-  };
+  const enqueueWorkspaceTask = createSerialQueue();
+  const enqueueRunHistoryTask = createSerialQueue();
 
   const reconcileActiveOpenTabUuids = (openTabs, sharedEntries) => {
     if (!Array.isArray(openTabs) || openTabs.length === 0) return [];
@@ -791,43 +779,16 @@ export async function startHttpClient({
       return;
     }
     if (data.type !== 'sync' || data.sender === windowId || !workspaceReady) return;
-    const collections = Array.isArray(data.collections)
-      ? new Set(data.collections)
-      : new Set(['history', 'archive', 'defaults', 'tags']);
-    const updates = [];
-    if (collections.has('defaults')) {
-      updates.push(
-        readMetaValue(db, META_DEFAULTS_KEY).then(raw => {
-          requestDefaults = raw;
-          const next = parseRetentionFromDefaults(raw);
-          if (next) retention = next;
-        }).catch(() => {}),
-      );
-    }
-    if (collections.has('tags')) {
-      updates.push(
-        readMetaValue(db, META_TAGS_KEY).then(raw => {
-          requestTags = raw;
-        }).catch(() => {}),
-      );
-    }
-    if (collections.has('history')) {
-      updates.push(refreshHistoryCache());
-    }
-    if (collections.has('archive')) {
-      updates.push(refreshArchiveCache());
-    }
-    await Promise.all(updates);
-    if (collections.has('history') && !historyCacheError) {
-      syncOpenTabUuidsFromStorage(false);
-    }
-    sync_shared_storage();
+    await reloadCollectionsFromDatabase(
+      Array.isArray(data.collections) ? data.collections : ALL_COLLECTIONS,
+      { syncOpenTabs: true, notifyUi: true },
+    );
   };
 
-  const reloadCollectionsFromDatabase = async (
-    collections = ['history', 'archive', 'defaults', 'tags'],
+  async function reloadCollectionsFromDatabase(
+    collections = ALL_COLLECTIONS,
     { syncOpenTabs = false, notifyUi = false } = {},
-  ) => {
+  ) {
     const selected = new Set(collections);
     const updates = [];
     if (selected.has('defaults')) {
@@ -859,7 +820,7 @@ export async function startHttpClient({
     if (notifyUi && workspaceReady && !pageClosing) {
       sync_shared_storage();
     }
-  };
+  }
 
   const transferLock = createTransferLockCoordinator({
     locks: globalThis.navigator?.locks ?? null,
@@ -881,10 +842,7 @@ export async function startHttpClient({
         }
       }
       if (nextKind === null && workspaceReady && !pageClosing) {
-        void reloadCollectionsFromDatabase(
-          ['history', 'archive', 'defaults', 'tags'],
-          { syncOpenTabs: true, notifyUi: true },
-        );
+        void reloadCollectionsFromDatabase(ALL_COLLECTIONS, { syncOpenTabs: true, notifyUi: true });
       }
     },
   });
@@ -928,19 +886,11 @@ export async function startHttpClient({
         const session = JSON.parse(raw);
         const snapshot = session.tabs.find(entry => entry.id === tab);
         if (!snapshot) return;
-        const stored = await upsertSharedRunHistory(
-          db,
-          fillTabSnapshot(snapshot),
-          windowId,
-          currentRetention(),
-        );
+        const stored = await upsertSharedRunHistory(db, fillTabSnapshot(snapshot), windowId, currentRetention());
         historyCache = stored.retained;
         historyCacheError = null;
         if (stored.entryId && stored.entryId !== snapshot.uuid) {
           set_tab_uuid(tab, stored.entryId);
-        }
-        if (stored.droppedForSpace) {
-          console.warn('Browser storage is full. Removed the oldest closed requests to save history.');
         }
         broadcastSync(['history']);
       } catch (error) {
@@ -1060,9 +1010,6 @@ export async function startHttpClient({
               provisional_committed: true,
             });
           }
-          if (next.droppedForSpace) {
-            console.warn('Browser storage is full. Removed the oldest closed requests to save history.');
-          }
           return next;
         });
         targetUuid = stored.entryId;
@@ -1091,31 +1038,21 @@ export async function startHttpClient({
         for (const readError of readErrors) {
           console.warn('Could not save closed request update:', readError);
         }
-        const toRevision = crypto.randomUUID();
-        const result = await commitPendingClosePatchWithQuotaFallback({
-          patch,
-          remainingParts,
-          bodyFormat,
-          commit: (nextPatch, nextRemaining) => enqueueRunHistoryTask(async () => {
-            const nextResult = await patchSharedHistoryEntryWithRevision(
-              db,
-              targetUuid,
-              nextPatch,
-              closeToken,
-              toRevision,
-              nextRemaining,
-              currentRetention(),
-              { allowEvictOnQuota: true },
-            );
-            uncommittedCloseEntries.delete(closeOpId);
-            if (nextResult.patched) {
-              historyCache = Array.isArray(nextResult.retained)
-                ? nextResult.retained
-                : await readSharedHistory(db);
-              historyCacheError = null;
-            }
-            return nextResult;
-          }),
+        const result = await enqueueRunHistoryTask(async () => {
+          const patched = await patchSharedHistoryEntryWithRevision(
+            db,
+            targetUuid,
+            patch,
+            closeToken,
+            null,
+            remainingParts,
+          );
+          uncommittedCloseEntries.delete(closeOpId);
+          if (patched.patched) {
+            historyCache = await readSharedHistory(db);
+            historyCacheError = null;
+          }
+          return patched;
         });
         scheduleWorkspaceSave();
         clearFailedCloseUpdate(targetUuid, closeToken);
@@ -1179,10 +1116,7 @@ export async function startHttpClient({
   };
 
   const throwStorageCacheError = error => {
-    void reloadCollectionsFromDatabase(['history', 'archive', 'defaults', 'tags'], {
-      syncOpenTabs: true,
-      notifyUi: true,
-    });
+    void reloadCollectionsFromDatabase(ALL_COLLECTIONS, { syncOpenTabs: true, notifyUi: true });
     throw error;
   };
 
@@ -1276,16 +1210,8 @@ export async function startHttpClient({
                   rowIds: [entry.id],
                   item: structuredClone(match),
                 });
-                const failure = failedCloseUpdates.get(historyEntryId(match));
-                if (failure && (failure.closeToken == null || match.close_token === failure.closeToken)) {
-                  failedCloseErrors.set(entry.id, failure.message);
-                } else if (typeof match.close_token === 'string' && match.close_token.length > 0) {
-                  failedCloseErrors.set(entry.id, INCOMPLETE_HISTORY_ERROR);
-                } else if (match.incomplete_close === true) {
-                  failedCloseErrors.set(entry.id, RECOVERED_INCOMPLETE_HISTORY_ERROR);
-                } else if (match.incomplete_body === true) {
-                  failedCloseErrors.set(entry.id, INCOMPLETE_BODY_HISTORY_ERROR);
-                }
+                const closeFailure = findAffectedCloseFailure([match], failedCloseUpdates);
+                if (closeFailure) failedCloseErrors.set(entry.id, closeFailure);
               }
             } else if (entry.id.startsWith('archive:')) {
               if (seenArchive.has(entry.id)) continue;
@@ -1324,7 +1250,7 @@ export async function startHttpClient({
         dbOpenError = null;
         if (includeHistory) {
           await Promise.all(Array.from(pendingCloseUpdates.values()));
-          await runHistoryTail;
+          await enqueueRunHistoryTask.idle();
         }
         if (cancelled) return;
         const active = await pendingActive;
@@ -1333,7 +1259,7 @@ export async function startHttpClient({
         let healedOrphans = false;
         let sharedEntries = [];
         if (includeHistory) {
-          const cleaned = await clearOrphanedCloseTokens(db, activeRetention);
+          const cleaned = await clearOrphanedCloseTokens(db);
           healedOrphans = cleaned.healed.length > 0;
           sharedEntries = await refreshHistoryCache({ throwOnError: true });
           if (includeOpenTabs && active.length > 0) {
@@ -1447,13 +1373,11 @@ export async function startHttpClient({
   const deleteSavedRequest = (list, id, expectedRevision) => {
     void enqueueRunHistoryTask(async () => {
       if (list === 'archive') {
-        const updated = await removeArchivedRequest(db, id, expectedRevision, { clearHistoryLinks: true });
+        const updated = await removeArchivedRequest(db, id, expectedRevision);
         archiveCache = updated.archive;
         archiveCacheError = null;
-        if (Array.isArray(updated.history)) {
-          historyCache = updated.history;
-          historyCacheError = null;
-        }
+        historyCache = updated.history;
+        historyCacheError = null;
         broadcastSync(['archive', 'history']);
         return;
       }
@@ -1465,7 +1389,7 @@ export async function startHttpClient({
         throw new Error('This request was changed or replaced in history. Reload and try again.');
       }
       const target = historyEntryId(entry);
-      const removed = await removeSharedHistory(db, id, currentRetention(), expectedRevision);
+      const removed = await removeSharedHistory(db, id, expectedRevision);
       if (!removed.matched) {
         throw new Error('This request was changed or replaced in history. Reload and try again.');
       }
@@ -1485,7 +1409,7 @@ export async function startHttpClient({
       if (list === 'history') {
         const pending = pendingCloseUpdates.get(String(id));
         const closeTransition = pending ? await pending : null;
-        const cleaned = await clearOrphanedCloseTokens(db, currentRetention());
+        const cleaned = await clearOrphanedCloseTokens(db);
         const freshHistory = await refreshHistoryCache({ throwOnError: true });
         const entry = freshHistory.find(tab => historyEntryId(tab) === id);
         if (!entry) throw new Error('This request is no longer in history.');
@@ -1559,17 +1483,14 @@ export async function startHttpClient({
             if (_active === true && await isWindowActive(db, _windowId)) {
               throw new Error('This request is now open in another window. Reload history and try again.');
             }
-            const transferred = await transferOrRemoveRestoredHistory(
-              db,
-              id,
-              tab,
+            const transferred = await transferOrRemoveRestoredHistory(db, id, {
+              tabId: tab,
               windowId,
-              record.request?.last_run_at != null,
-              currentRetention(),
+              hasBeenRun: record.request?.last_run_at != null,
               expectedEntryJson,
-              expectedEntryRevision,
-              _active === true,
-            );
+              expectedRevision: expectedEntryRevision,
+              allowActive: _active === true,
+            });
             if (!transferred.matched) {
               throw new Error('This request was changed or replaced in history. Reload history and try again.');
             }
@@ -1676,10 +1597,7 @@ export async function startHttpClient({
     return enqueueWorkspaceTask(async () => {
       if (!rememberTabs || !workspaceReady || (!flush && pageClosing)) return;
       try {
-        const stored = await writeOpenTabsSnapshot(db, windowId, session, pendingCloses);
-        if (stored.omittedAttachments) {
-          console.warn('Request attachments exceeded browser storage. Saved the open tabs without attachments.');
-        }
+        await writeOpenTabsSnapshot(db, windowId, session, pendingCloses);
         refreshActiveWindow();
         await enqueueRunHistoryTask(async () => {
           const synced = await syncSharedRunHistory(db, session.tabs, windowId, currentRetention());
@@ -1765,21 +1683,14 @@ export async function startHttpClient({
       }
       if (!previousWindowActive && previousWindowId && previousWindowId !== windowId) {
         try {
-          const reclaimed = await reclaimWindowHistory(
-            db,
-            previousWindowId,
-            windowId,
-            openTabIds(),
-            activeRetention,
-            true,
-          );
+          const reclaimed = await reclaimWindowHistory(db, previousWindowId, windowId, openTabIds(), true);
           if (reclaimed.changed) changed = true;
         } catch (error) {
           console.warn('Could not reclaim window history:', error);
         }
       }
       try {
-        const cleaned = await clearOrphanedCloseTokens(db, activeRetention);
+        const cleaned = await clearOrphanedCloseTokens(db);
         if (cleaned.healed.length > 0) changed = true;
       } catch (error) {
         console.warn('Could not clean orphaned history entries:', error);
@@ -1870,7 +1781,7 @@ export async function startHttpClient({
     void enqueueRunHistoryTask(async () => {
       if (pageClosing || !workspaceReady) return;
       try {
-        await reclaimWindowHistory(db, windowId, windowId, openTabIds(), currentRetention(), true);
+        await reclaimWindowHistory(db, windowId, windowId, openTabIds(), true);
         await Promise.all([refreshHistoryCache(), refreshArchiveCache()]);
         syncOpenTabUuidsFromStorage(true);
         scheduleWorkspaceSave();
@@ -1922,13 +1833,9 @@ export async function startHttpClient({
           includeArchive: matchedArchive.length > 0,
           storedHistory: matchedHistory,
           archived: matchedArchive,
-          pruneHistory: false,
           tagColors,
         });
-        downloadFile(
-          exportFileName('http-client-search-export'),
-          new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' }),
-        );
+        downloadFile(exportFileName('http-client-search-export'), jsonBlob(JSON.stringify(payload, null, 2)));
         finish_export('');
         return;
       }
@@ -1937,15 +1844,15 @@ export async function startHttpClient({
       const includeArchive = options.include_archive === true;
       if (includeHistory) {
         await Promise.all(Array.from(pendingCloseUpdates.values()));
-        await runHistoryTail;
-        await workspaceSaveTail;
+        await enqueueRunHistoryTask.idle();
+        await enqueueWorkspaceTask.idle();
       }
       const exportNow = Date.now();
       const activeRetention = currentRetention();
       let storedHistory = [];
       let healedOrphans = false;
       if (includeHistory) {
-        const cleaned = await clearOrphanedCloseTokens(db, activeRetention, exportNow);
+        const cleaned = await clearOrphanedCloseTokens(db, exportNow);
         healedOrphans = cleaned.healed.length > 0;
       }
       const readStores = [STORE_META];
@@ -1989,15 +1896,10 @@ export async function startHttpClient({
         includeArchive,
         storedHistory,
         archived,
-        retention: activeRetention,
-        pruneHistory: false,
         tagColors,
         now: exportNow,
       });
-      downloadFile(
-        exportFileName('http-client-export'),
-        new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' }),
-      );
+      downloadFile(exportFileName('http-client-export'), jsonBlob(JSON.stringify(payload, null, 2)));
       finish_export('');
     })).catch(error => {
       finish_export(formatStorageError(error));
@@ -2102,7 +2004,7 @@ export async function startHttpClient({
     });
   });
 
-  const emptyImportResult = (mode, error, extra = {}) => JSON.stringify({
+  const importResult = (mode, error, extra = {}) => JSON.stringify({
     mode: mode === 'replace' ? 'replace' : 'add',
     has_history: false,
     has_archive: false,
@@ -2129,7 +2031,7 @@ export async function startHttpClient({
     const applyToken = importSession.beginApply(mode);
     if (!applyToken) {
       void Promise.resolve().then(() => {
-        finish_import(emptyImportResult(mode, 'No import file is loaded.'));
+        finish_import(importResult(mode, 'No import file is loaded.'));
       });
       return;
     }
@@ -2171,7 +2073,7 @@ export async function startHttpClient({
         if (result.stalePreview) {
           if (mode === 'add') {
             pending.addEvictedHistoryCount = result.stalePreview.addEvictedHistoryCount;
-            finishApplyResult(emptyImportResult(
+            finishApplyResult(importResult(
               mode,
               'Saved history or retention limits changed while this dialog was open. Review the updated warning and confirm again.',
               { updated_add_evicted_history_count: result.stalePreview.addEvictedHistoryCount },
@@ -2182,7 +2084,7 @@ export async function startHttpClient({
           pending.replaceArchiveCount = result.stalePreview.replaceArchiveCount;
           pending.historyFingerprint = result.stalePreview.historyFingerprint;
           pending.archiveFingerprint = result.stalePreview.archiveFingerprint;
-          finishApplyResult(emptyImportResult(
+          finishApplyResult(importResult(
             mode,
             'Saved requests, retention limits, or open tabs changed while this dialog was open. Review the updated warning and confirm again.',
             {
@@ -2206,20 +2108,11 @@ export async function startHttpClient({
           ...(result.archiveChanged ? ['archive'] : []),
         ];
         if (changedCollections.length > 0) broadcastSync(changedCollections);
-        finishApplyResult(JSON.stringify({
-          mode,
-          ...result.counts,
-          dropped_history: 0,
-          imported_tags: result.importedTags,
-          updated_replace_history_count: null,
-          updated_replace_archive_count: null,
-          updated_add_evicted_history_count: null,
-          error: null,
-        }), true);
+        finishApplyResult(importResult(mode, null, { ...result.counts, imported_tags: result.importedTags }), true);
       });
     }).catch(error => {
       if (!importSession.isCurrentApply(applyToken)) return;
-      finishApplyResult(emptyImportResult(mode, formatStorageError(error)), false);
+      finishApplyResult(importResult(mode, formatStorageError(error)), false);
     }).finally(() => {
       importSession.finishApply(applyToken, false);
     });
@@ -2370,7 +2263,7 @@ export async function startHttpClient({
     const suspendedImport = importSession.suspendActiveApply();
     if (event.persisted && suspendedImport) {
       try {
-        finish_import(emptyImportResult(
+        finish_import(importResult(
           suspendedImport.mode,
           'Import was paused when this page became inactive. Review and confirm again.',
         ));
@@ -2383,7 +2276,7 @@ export async function startHttpClient({
       void Promise.resolve(flushPromise).finally(() => {
         if (!event.persisted) {
           return Promise.all([
-            releaseWindowHistory(db, windowId, currentRetention()).catch(() => {}),
+            releaseWindowHistory(db, windowId).catch(() => {}),
             markWindowInactive(db, windowId).catch(() => {}),
           ]).finally(() => {
             closeSyncChannel();

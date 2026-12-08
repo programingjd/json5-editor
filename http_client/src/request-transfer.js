@@ -23,10 +23,18 @@ const VALID_BODY_FORMATS = new Set(['json', 'url_encoded', 'multi_part', 'text',
 const VALID_PANELS = new Set(['params', 'body', 'headers', 'cookies', 'settings']);
 const BASE64_DATA_URL_RE = /^data:[^,]*;base64,([\s\S]*)$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+// Storage-only fields that never leave the browser or come back from an import file.
+const INTERNAL_HISTORY_FIELDS = [
+  'owner_window_id', 'owner_tab_id', 'active_in_window', 'close_token', 'close_window_id',
+  'incomplete_close', 'incomplete_body', 'incomplete_parts', 'revision',
+];
 
-function isPlainObject(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
+const isPlainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const isNullish = value => value === undefined || value === null;
+const isU32 = value => Number.isInteger(value) && value >= 0 && value <= MAX_U32;
+const isValidTabId = value => Number.isInteger(value) && value >= 0 && value < MAX_TAB_ID;
+const hasCloseToken = entry => typeof entry?.close_token === 'string' && entry.close_token.length > 0;
+const toAsciiLowerCase = value => value.replace(/[A-Z]/g, ch => String.fromCharCode(ch.charCodeAt(0) + 32));
 
 function nonEmptyString(value) {
   if (typeof value !== 'string') return undefined;
@@ -34,227 +42,158 @@ function nonEmptyString(value) {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function toAsciiLowerCase(value) {
-  return value.replace(/[A-Z]/g, ch => String.fromCharCode(ch.charCodeAt(0) + 32));
+function withoutFields(value, fields) {
+  const copy = { ...value };
+  for (const field of fields) delete copy[field];
+  return copy;
 }
+
+function invalid(condition, message) {
+  if (condition) throw new Error(message);
+}
+
+// --- Export -----------------------------------------------------------------------------------
 
 function toTagColorMap(tagColors) {
-  const map = new Map();
-  if (!tagColors) return map;
-  if (tagColors instanceof Map) {
-    for (const [name, color] of tagColors.entries()) {
-      const key = nonEmptyString(name);
-      const val = nonEmptyString(color);
-      const folded = key ? toAsciiLowerCase(key) : null;
-      if (folded && val && !map.has(folded)) map.set(folded, val);
-    }
-    return map;
-  }
-  let list = tagColors;
-  if (typeof tagColors === 'string') {
-    if (!tagColors.trim()) return map;
+  let list = tagColors instanceof Map
+    ? Array.from(tagColors, ([name, color]) => ({ name, color }))
+    : tagColors;
+  if (typeof list === 'string') {
     try {
-      list = JSON.parse(tagColors);
+      list = list.trim() ? JSON.parse(list) : [];
     } catch {
-      return map;
+      list = [];
     }
   }
-  if (Array.isArray(list)) {
-    for (const tag of list) {
-      const key = nonEmptyString(tag?.name);
-      const val = nonEmptyString(tag?.color);
-      const folded = key ? toAsciiLowerCase(key) : null;
-      if (folded && val && !map.has(folded)) map.set(folded, val);
-    }
+  const map = new Map();
+  for (const tag of Array.isArray(list) ? list : []) {
+    const name = nonEmptyString(tag?.name);
+    const color = nonEmptyString(tag?.color);
+    if (name && color && !map.has(toAsciiLowerCase(name))) map.set(toAsciiLowerCase(name), color);
   }
   return map;
-}
-
-function syncTagList(tags, colorMap) {
-  if (!Array.isArray(tags) || tags.length === 0) return [];
-  return tags
-    .filter(tag => nonEmptyString(tag?.name))
-    .map(tag => {
-      const name = tag.name.trim();
-      const color = colorMap.get(toAsciiLowerCase(name)) ?? tag.color;
-      return { name, color };
-    });
 }
 
 function cloneRequestWithTags(request, colorMap) {
   if (!isPlainObject(request)) return request;
   const next = structuredClone(request);
   if (Array.isArray(next.tags) && next.tags.length > 0) {
-    next.tags = syncTagList(next.tags, colorMap);
+    next.tags = next.tags
+      .filter(tag => nonEmptyString(tag?.name))
+      .map(tag => {
+        const name = tag.name.trim();
+        return { name, color: colorMap.get(toAsciiLowerCase(name)) ?? tag.color };
+      });
   }
   return next;
 }
 
-function normalizeNumericId(value) {
-  return Number.isInteger(value) && value >= 0 && value < MAX_TAB_ID ? value : 0;
-}
-
-function stripAttachmentIfEmpty(attachment) {
-  return attachment == null ? {} : { attachment: structuredClone(attachment) };
-}
-
 function toExportHistoryEntry(entry, fallbackClosedAt, colorMap) {
-  const uuid = nonEmptyString(entry.uuid) ?? nonEmptyString(entry.history_id) ?? crypto.randomUUID();
-  const id = normalizeNumericId(entry.id);
-  const name = entry.name === undefined ? null : entry.name;
-  const color = Number.isInteger(entry.color) && entry.color >= 0 ? entry.color : 0;
   const archiveId = nonEmptyString(entry.archive_id);
-  const closedAt = Number.isFinite(entry.closed_at) ? entry.closed_at : fallbackClosedAt;
   const request = cloneRequestWithTags(entry.request, colorMap);
-  const hasIncompleteJson = Array.isArray(entry.incomplete_parts) && entry.incomplete_parts.includes('json');
-  const jsonBody = hasIncompleteJson && request?.body_format !== 'json'
-    ? ''
-    : (typeof entry.json_body === 'string' ? entry.json_body : '');
+  const staleJson = entry.incomplete_parts?.includes?.('json') && request?.body_format !== 'json';
   return {
-    uuid,
-    id,
-    name,
-    color,
+    uuid: nonEmptyString(entry.uuid) ?? nonEmptyString(entry.history_id) ?? crypto.randomUUID(),
+    id: isValidTabId(entry.id) ? entry.id : 0,
+    name: entry.name === undefined ? null : entry.name,
+    color: Number.isInteger(entry.color) && entry.color >= 0 ? entry.color : 0,
     ...(archiveId !== undefined && { archive_id: archiveId }),
-    closed_at: closedAt,
+    closed_at: Number.isFinite(entry.closed_at) ? entry.closed_at : fallbackClosedAt,
     request,
-    json_body: jsonBody,
-    ...stripAttachmentIfEmpty(entry.attachment),
+    json_body: !staleJson && typeof entry.json_body === 'string' ? entry.json_body : '',
+    ...(entry.attachment != null && { attachment: structuredClone(entry.attachment) }),
   };
+}
+
+function uniqueBy(items, key) {
+  const seen = new Set();
+  return items.filter(item => !seen.has(key(item)) && seen.add(key(item)));
 }
 
 export function exportFileName(prefix = 'http-client-export', now = new Date()) {
-  const year = String(now.getFullYear()).padStart(4, '0');
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  return `${prefix}-${year}-${month}-${day}.json`;
+  const pad = (value, length = 2) => String(value).padStart(length, '0');
+  return `${prefix}-${pad(now.getFullYear(), 4)}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}.json`;
 }
 
+// Builds the export file from entries whose attachments are already data URLs.
 export function buildExportPayload({
   includeHistory,
   includeArchive,
-  openTabs = [],
   storedHistory = [],
   archived = [],
-  retention = null,
-  pruneHistory = true,
   tagColors = null,
   now = Date.now(),
 }) {
-  if (!includeHistory && !includeArchive) {
-    throw new Error('Select at least one collection to export.');
-  }
+  invalid(!includeHistory && !includeArchive, 'Select at least one collection to export.');
   const colorMap = toTagColorMap(tagColors);
-  const payload = {
+  const exportedAt = new Date(now).toISOString();
+  return {
     format: EXPORT_FORMAT,
     version: EXPORT_VERSION,
-    exported_at: new Date(now).toISOString(),
-  };
-
-  if (includeHistory) {
-    const seen = new Set();
-    const history = [];
-    const candidateStored = pruneHistory && retention
-      ? pruneClosedTabs(storedHistory, retention, now)
-      : storedHistory;
-
-    for (const tab of openTabs) {
-      const exported = toExportHistoryEntry(tab, now, colorMap);
-      if (seen.has(exported.uuid)) continue;
-      seen.add(exported.uuid);
-      history.push(exported);
-    }
-    for (const entry of candidateStored) {
-      const exported = toExportHistoryEntry(entry, now, colorMap);
-      if (seen.has(exported.uuid)) continue;
-      seen.add(exported.uuid);
-      history.push(exported);
-    }
-    payload.history = history;
-  }
-
-  if (includeArchive) {
-    const seen = new Set();
-    const archive = [];
-    const fallbackArchivedAt = new Date(now).toISOString();
-    for (const entry of archived) {
-      const uuid = nonEmptyString(entry.uuid) ?? nonEmptyString(entry.id) ?? crypto.randomUUID();
-      if (seen.has(uuid)) continue;
-      seen.add(uuid);
-      archive.push({
-        uuid,
-        archived_at: nonEmptyString(entry.archived_at) ?? fallbackArchivedAt,
+    exported_at: exportedAt,
+    ...(includeHistory && {
+      history: uniqueBy(storedHistory.map(entry => toExportHistoryEntry(entry, now, colorMap)), entry => entry.uuid),
+    }),
+    ...(includeArchive && {
+      archive: uniqueBy(archived.map(entry => ({
+        uuid: nonEmptyString(entry.uuid) ?? nonEmptyString(entry.id) ?? crypto.randomUUID(),
+        archived_at: nonEmptyString(entry.archived_at) ?? exportedAt,
         request: cloneRequestWithTags(entry.request, colorMap),
-      });
-    }
-    payload.archive = archive;
-  }
-
-  return payload;
+      })), entry => entry.uuid),
+    }),
+  };
 }
+
+const hasArchivedAttachment = request => request?.body_format === 'binary' && request.body != null && request.body !== '';
+
+export async function exportEntriesToPayload({
+  includeHistory,
+  includeArchive,
+  storedHistory = [],
+  archived = [],
+  tagColors = null,
+  now = Date.now(),
+}) {
+  invalid(!includeHistory && !includeArchive, 'Select at least one collection to export.');
+  const [history, archive] = await Promise.all([
+    Promise.all((includeHistory ? storedHistory : []).map(async entry => (
+      entry?.attachment == null ? entry : { ...entry, attachment: await attachmentToDataUrl(entry.attachment) }
+    ))),
+    Promise.all((includeArchive ? archived : []).map(async entry => (
+      hasArchivedAttachment(entry?.request)
+        ? { ...entry, request: { ...entry.request, body: await attachmentToDataUrl(entry.request.body) } }
+        : entry
+    ))),
+  ]);
+  return buildExportPayload({ includeHistory, includeArchive, storedHistory: history, archived: archive, tagColors, now });
+}
+
+// --- Import validation ------------------------------------------------------------------------
 
 function validateTimestamp(value, label) {
-  if (value === undefined || value === null) return undefined;
+  if (isNullish(value)) return undefined;
+  const validEpoch = epoch => Number.isInteger(epoch) && epoch >= 0 && epoch <= MAX_DATE_MS;
   if (typeof value === 'number') {
-    if (!Number.isInteger(value) || value < 0 || value > MAX_DATE_MS) {
-      throw new Error(`Invalid ${label} timestamp.`);
-    }
+    invalid(!validEpoch(value), `Invalid ${label} timestamp.`);
     return value;
   }
-  if (isPlainObject(value)) {
-    const { epoch_ms, utc_offset_minutes } = value;
-    if (!Number.isInteger(epoch_ms) || epoch_ms < 0 || epoch_ms > MAX_DATE_MS) {
-      throw new Error(`Invalid ${label} timestamp.`);
-    }
-    if (!Number.isInteger(utc_offset_minutes) || utc_offset_minutes < -1440 || utc_offset_minutes > 1440) {
-      throw new Error(`Invalid ${label} timezone offset.`);
-    }
-    return { epoch_ms, utc_offset_minutes };
-  }
-  throw new Error(`Invalid ${label} timestamp.`);
-}
-
-function validateTags(tags, context) {
-  if (tags === undefined) return [];
-  if (!Array.isArray(tags)) throw new Error(`Invalid tags in ${context}.`);
-  return tags.map(tag => {
-    if (!isPlainObject(tag) || typeof tag.name !== 'string' || typeof tag.color !== 'string') {
-      throw new Error(`Invalid tag entry in ${context}.`);
-    }
-    const name = tag.name.trim();
-    const color = tag.color.trim();
-    if (!name || !color) {
-      throw new Error(`Invalid tag entry in ${context}.`);
-    }
-    return { name, color };
-  });
-}
-
-function validateOptionalBool(value, label, context) {
-  if (value === undefined || value === null) return undefined;
-  if (typeof value !== 'boolean') {
-    throw new Error(`Invalid ${label} in ${context}.`);
-  }
-  return value;
+  invalid(!isPlainObject(value) || !validEpoch(value.epoch_ms), `Invalid ${label} timestamp.`);
+  const { epoch_ms, utc_offset_minutes } = value;
+  invalid(
+    !Number.isInteger(utc_offset_minutes) || utc_offset_minutes < -1440 || utc_offset_minutes > 1440,
+    `Invalid ${label} timezone offset.`,
+  );
+  return { epoch_ms, utc_offset_minutes };
 }
 
 function validateAttachment(attachment, context) {
-  if (!isPlainObject(attachment) || typeof attachment.name !== 'string' || !attachment.name) {
-    throw new Error(`Invalid binary attachment in ${context}.`);
-  }
-  if (attachment.type !== undefined && typeof attachment.type !== 'string') {
-    throw new Error(`Invalid binary attachment media type in ${context}.`);
-  }
-  if (attachment.last_modified !== undefined && !Number.isFinite(attachment.last_modified)) {
-    throw new Error(`Invalid binary attachment timestamp in ${context}.`);
-  }
-  if (typeof attachment.data !== 'string') {
-    throw new Error(`Invalid binary attachment payload in ${context}.`);
-  }
-  const match = BASE64_DATA_URL_RE.exec(attachment.data);
-  if (!match) {
-    throw new Error(`Invalid binary attachment payload in ${context}.`);
-  }
+  invalid(!isPlainObject(attachment) || typeof attachment.name !== 'string' || !attachment.name,
+    `Invalid binary attachment in ${context}.`);
+  invalid(attachment.type !== undefined && typeof attachment.type !== 'string',
+    `Invalid binary attachment media type in ${context}.`);
+  invalid(attachment.last_modified !== undefined && !Number.isFinite(attachment.last_modified),
+    `Invalid binary attachment timestamp in ${context}.`);
+  const match = typeof attachment.data === 'string' ? BASE64_DATA_URL_RE.exec(attachment.data) : null;
   try {
     atob(match[1]);
   } catch {
@@ -270,17 +209,14 @@ function validateAttachment(attachment, context) {
 
 function validateSavedFields(fields, label, context) {
   if (fields === undefined) return [];
-  if (!Array.isArray(fields)) throw new Error(`Invalid ${label} in ${context}.`);
+  invalid(!Array.isArray(fields), `Invalid ${label} in ${context}.`);
   return fields.map(field => {
-    if (!isPlainObject(field) || typeof field.key !== 'string' || typeof field.value !== 'string') {
-      throw new Error(`Invalid field row in ${label} (${context}).`);
-    }
-    if (field.has_value !== undefined && typeof field.has_value !== 'boolean') {
-      throw new Error(`Invalid field row in ${label} (${context}).`);
-    }
-    if (field.enabled !== undefined && typeof field.enabled !== 'boolean') {
-      throw new Error(`Invalid field row in ${label} (${context}).`);
-    }
+    invalid(
+      !isPlainObject(field) || typeof field.key !== 'string' || typeof field.value !== 'string'
+      || (field.has_value !== undefined && typeof field.has_value !== 'boolean')
+      || (field.enabled !== undefined && typeof field.enabled !== 'boolean'),
+      `Invalid field row in ${label} (${context}).`,
+    );
     return {
       key: field.key,
       value: field.value,
@@ -291,22 +227,18 @@ function validateSavedFields(fields, label, context) {
 }
 
 function validateSavedHeaders(headers, context) {
-  if (!isPlainObject(headers) || !Array.isArray(headers.rows) || !Array.isArray(headers.dismissed)) {
-    throw new Error(`Invalid headers in ${context}.`);
-  }
+  invalid(!isPlainObject(headers) || !Array.isArray(headers.rows) || !Array.isArray(headers.dismissed),
+    `Invalid headers in ${context}.`);
   const rows = headers.rows.map(row => {
-    if (
+    invalid(
       !isPlainObject(row)
       || typeof row.name !== 'string'
       || typeof row.value !== 'string'
-      || (row.default_index !== undefined
-        && row.default_index !== null
-        && (!Number.isInteger(row.default_index) || row.default_index < 0 || row.default_index > MAX_U32))
+      || (!isNullish(row.default_index) && !isU32(row.default_index))
       || typeof row.inherited !== 'boolean'
-      || (row.enabled !== undefined && typeof row.enabled !== 'boolean')
-    ) {
-      throw new Error(`Invalid header row in ${context}.`);
-    }
+      || (row.enabled !== undefined && typeof row.enabled !== 'boolean'),
+      `Invalid header row in ${context}.`,
+    );
     return {
       name: row.name,
       value: row.value,
@@ -316,94 +248,86 @@ function validateSavedHeaders(headers, context) {
     };
   });
   const dismissed = headers.dismissed.map(index => {
-    if (!Number.isInteger(index) || index < 0 || index > MAX_U32) {
-      throw new Error(`Invalid dismissed header index in ${context}.`);
-    }
+    invalid(!isU32(index), `Invalid dismissed header index in ${context}.`);
     return index;
   });
   return { rows, dismissed };
 }
 
+function validateUuid(value, message) {
+  const trimmed = nonEmptyString(value);
+  invalid(!trimmed || !UUID_RE.test(trimmed), message);
+  return trimmed.toLowerCase();
+}
+
 function normalizeOptionalUuid(explicitValue, fallbackValue, context) {
-  if (explicitValue !== undefined) {
-    const trimmed = nonEmptyString(explicitValue);
-    if (!trimmed || !UUID_RE.test(trimmed)) throw new Error(`Invalid UUID in ${context}.`);
-    return trimmed.toLowerCase();
-  }
-  if (fallbackValue !== undefined) {
-    const trimmed = nonEmptyString(fallbackValue);
-    if (!trimmed || !UUID_RE.test(trimmed)) throw new Error(`Invalid ID in ${context}.`);
-    return trimmed.toLowerCase();
-  }
+  if (explicitValue !== undefined) return validateUuid(explicitValue, `Invalid UUID in ${context}.`);
+  if (fallbackValue !== undefined) return validateUuid(fallbackValue, `Invalid ID in ${context}.`);
   return crypto.randomUUID();
+}
+
+// Validates the fields history and archived requests share, returning them as optional spreads.
+function validateRequestBase(req, context) {
+  invalid(!isPlainObject(req), `Missing request data in ${context}.`);
+  invalid(!VALID_METHODS.has(req.method), `Invalid HTTP method in ${context}.`);
+  invalid(typeof req.url !== 'string', `Invalid URL in ${context}.`);
+  return req;
+}
+
+function validateRequestOptions(req, context) {
+  const optionalBool = name => {
+    invalid(!isNullish(req[name]) && typeof req[name] !== 'boolean', `Invalid ${name} in ${context}.`);
+    return isNullish(req[name]) ? {} : { [name]: req[name] };
+  };
+  const createdAt = validateTimestamp(req.created_at, `creation (${context})`);
+  const lastRunAt = validateTimestamp(req.last_run_at, `last run (${context})`);
+  invalid(req.tags !== undefined && !Array.isArray(req.tags), `Invalid tags in ${context}.`);
+  const tags = (req.tags ?? []).map(tag => {
+    const name = typeof tag?.name === 'string' ? tag.name.trim() : '';
+    const color = typeof tag?.color === 'string' ? tag.color.trim() : '';
+    invalid(!isPlainObject(tag) || !name || !color, `Invalid tag entry in ${context}.`);
+    return { name, color };
+  });
+  return {
+    convert: optionalBool('convert_json_on_send'),
+    minimize: optionalBool('minimize_json_on_send'),
+    dates: {
+      ...(createdAt !== undefined && { created_at: createdAt }),
+      ...(lastRunAt !== undefined && { last_run_at: lastRunAt }),
+    },
+    tags: tags.length > 0 ? { tags } : {},
+  };
 }
 
 function normalizeHistoryEntry(entry, index, now) {
   const context = `history entry #${index + 1}`;
-  if (!isPlainObject(entry)) throw new Error(`Invalid ${context}.`);
+  invalid(!isPlainObject(entry), `Invalid ${context}.`);
   const uuid = normalizeOptionalUuid(entry.uuid, entry.history_id, context);
   const id = entry.id === undefined ? 0 : entry.id;
-  if (!Number.isInteger(id) || id < 0 || id >= MAX_TAB_ID) {
-    throw new Error(`Invalid tab ID in ${context}.`);
-  }
-  if (entry.name !== undefined && entry.name !== null && typeof entry.name !== 'string') {
-    throw new Error(`Invalid name in ${context}.`);
-  }
+  invalid(!isValidTabId(id), `Invalid tab ID in ${context}.`);
+  invalid(!isNullish(entry.name) && typeof entry.name !== 'string', `Invalid name in ${context}.`);
   const color = entry.color === undefined ? 0 : entry.color;
-  if (!Number.isInteger(color) || color < 0 || color > MAX_U32) {
-    throw new Error(`Invalid tab color in ${context}.`);
-  }
-  let archiveId;
-  if (entry.archive_id !== undefined && entry.archive_id !== null) {
-    const trimmed = nonEmptyString(entry.archive_id);
-    if (!trimmed || !UUID_RE.test(trimmed)) {
-      throw new Error(`Invalid archive link in ${context}.`);
-    }
-    archiveId = trimmed.toLowerCase();
-  }
-  let closedAt = now;
-  if (entry.closed_at !== undefined) {
-    if (typeof entry.closed_at !== 'number' || !Number.isFinite(entry.closed_at)) {
-      throw new Error(`Invalid close timestamp in ${context}.`);
-    }
-    closedAt = entry.closed_at;
-  }
-
-  const req = entry.request;
-  if (!isPlainObject(req)) throw new Error(`Missing request data in ${context}.`);
-  if (!VALID_METHODS.has(req.method)) throw new Error(`Invalid HTTP method in ${context}.`);
-  if (typeof req.url !== 'string') throw new Error(`Invalid URL in ${context}.`);
-  if (!VALID_BODY_FORMATS.has(req.body_format)) throw new Error(`Invalid body format in ${context}.`);
-  if (req.timeout_seconds !== undefined && req.timeout_seconds !== null
-    && (!Number.isInteger(req.timeout_seconds) || req.timeout_seconds < 1 || req.timeout_seconds > 999)) {
-    throw new Error(`Invalid timeout in ${context}.`);
-  }
-  if (typeof req.timeout_inherited !== 'boolean'
-    || typeof req.follow_redirects !== 'boolean'
-    || typeof req.follow_redirects_inherited !== 'boolean') {
-    throw new Error(`Invalid request settings in ${context}.`);
-  }
-  if (typeof req.url_encoded !== 'string' || typeof req.multipart !== 'string' || typeof req.text !== 'string') {
-    throw new Error(`Invalid form or text body in ${context}.`);
-  }
-  const selectedPanel = req.selected_panel ?? 'body';
-  if (!VALID_PANELS.has(selectedPanel)) {
-    throw new Error(`Invalid selected panel in ${context}.`);
-  }
-
-  const createdAt = validateTimestamp(req.created_at, `creation (${context})`);
-  const lastRunAt = validateTimestamp(req.last_run_at, `last run (${context})`);
-  const convertJson = validateOptionalBool(req.convert_json_on_send, 'convert_json_on_send', context);
-  const minimizeJson = validateOptionalBool(req.minimize_json_on_send, 'minimize_json_on_send', context);
-  const tags = validateTags(req.tags, context);
-
-  if (entry.json_body !== undefined && entry.json_body !== null && typeof entry.json_body !== 'string') {
-    throw new Error(`Invalid JSON body in ${context}.`);
-  }
-  const jsonBody = entry.json_body ?? '';
-  const attachment = entry.attachment === undefined || entry.attachment === null
+  invalid(!isU32(color), `Invalid tab color in ${context}.`);
+  const archiveId = isNullish(entry.archive_id)
     ? undefined
-    : validateAttachment(entry.attachment, context);
+    : validateUuid(entry.archive_id, `Invalid archive link in ${context}.`);
+  invalid(entry.closed_at !== undefined && (typeof entry.closed_at !== 'number' || !Number.isFinite(entry.closed_at)),
+    `Invalid close timestamp in ${context}.`);
+
+  const req = validateRequestBase(entry.request, context);
+  invalid(!VALID_BODY_FORMATS.has(req.body_format), `Invalid body format in ${context}.`);
+  invalid(!isNullish(req.timeout_seconds)
+    && (!Number.isInteger(req.timeout_seconds) || req.timeout_seconds < 1 || req.timeout_seconds > 999),
+  `Invalid timeout in ${context}.`);
+  invalid(typeof req.timeout_inherited !== 'boolean'
+    || typeof req.follow_redirects !== 'boolean'
+    || typeof req.follow_redirects_inherited !== 'boolean', `Invalid request settings in ${context}.`);
+  invalid(typeof req.url_encoded !== 'string' || typeof req.multipart !== 'string' || typeof req.text !== 'string',
+    `Invalid form or text body in ${context}.`);
+  const selectedPanel = req.selected_panel ?? 'body';
+  invalid(!VALID_PANELS.has(selectedPanel), `Invalid selected panel in ${context}.`);
+  const options = validateRequestOptions(req, context);
+  invalid(!isNullish(entry.json_body) && typeof entry.json_body !== 'string', `Invalid JSON body in ${context}.`);
 
   return {
     uuid,
@@ -412,10 +336,9 @@ function normalizeHistoryEntry(entry, index, now) {
     name: entry.name ?? null,
     color,
     ...(archiveId !== undefined && { archive_id: archiveId }),
-    closed_at: closedAt,
+    closed_at: entry.closed_at ?? now,
     request: {
-      ...(createdAt !== undefined && { created_at: createdAt }),
-      ...(lastRunAt !== undefined && { last_run_at: lastRunAt }),
+      ...options.dates,
       method: req.method,
       url: req.url,
       params: validateSavedFields(req.params, 'params', context),
@@ -426,9 +349,9 @@ function normalizeHistoryEntry(entry, index, now) {
       timeout_inherited: req.timeout_inherited,
       follow_redirects: req.follow_redirects,
       follow_redirects_inherited: req.follow_redirects_inherited,
-      ...(convertJson !== undefined && { convert_json_on_send: convertJson }),
-      ...(minimizeJson !== undefined && { minimize_json_on_send: minimizeJson }),
-      ...(tags.length > 0 && { tags }),
+      ...options.convert,
+      ...options.minimize,
+      ...options.tags,
       url_encoded: req.url_encoded,
       url_encoded_rows: validateSavedFields(req.url_encoded_rows, 'url_encoded_rows', context),
       multipart: req.multipart,
@@ -436,62 +359,39 @@ function normalizeHistoryEntry(entry, index, now) {
       text: req.text,
       selected_panel: selectedPanel,
     },
-    json_body: jsonBody,
-    ...(attachment !== undefined && { attachment }),
+    json_body: entry.json_body ?? '',
+    ...(!isNullish(entry.attachment) && { attachment: validateAttachment(entry.attachment, context) }),
   };
+}
+
+function normalizeArchivedBody(req, context) {
+  if (req.body_format === 'binary') {
+    return isNullish(req.body) || req.body === '' ? '' : validateAttachment(req.body, context);
+  }
+  const optional = req.body_format === 'no_body';
+  invalid(typeof req.body !== 'string' && !(optional && isNullish(req.body)), `Invalid request body in ${context}.`);
+  return req.body ?? '';
 }
 
 function normalizeArchiveEntry(entry, index, now) {
   const context = `archived item #${index + 1}`;
-  if (!isPlainObject(entry)) throw new Error(`Invalid ${context}.`);
+  invalid(!isPlainObject(entry), `Invalid ${context}.`);
   const uuid = normalizeOptionalUuid(entry.uuid, entry.id, context);
-  if (entry.archived_at !== undefined && !nonEmptyString(entry.archived_at)) {
-    throw new Error(`Invalid archived timestamp in ${context}.`);
-  }
-  const archivedAt = nonEmptyString(entry.archived_at) ?? new Date(now).toISOString();
+  invalid(entry.archived_at !== undefined && !nonEmptyString(entry.archived_at),
+    `Invalid archived timestamp in ${context}.`);
 
-  const req = entry.request;
-  if (!isPlainObject(req)) throw new Error(`Missing request data in ${context}.`);
-  if (!VALID_METHODS.has(req.method)) throw new Error(`Invalid HTTP method in ${context}.`);
-  if (typeof req.url !== 'string') throw new Error(`Invalid URL in ${context}.`);
-  if (typeof req.headers !== 'string') throw new Error(`Invalid headers in ${context}.`);
-  if (!VALID_BODY_FORMATS.has(req.body_format)) throw new Error(`Invalid body format in ${context}.`);
-  if (!Number.isInteger(req.timeout_ms) || req.timeout_ms < 0 || req.timeout_ms > 999_000 || req.timeout_ms % 1000 !== 0) {
-    throw new Error(`Invalid timeout in ${context}.`);
-  }
-  if (typeof req.follow_redirects !== 'boolean') {
-    throw new Error(`Invalid redirect setting in ${context}.`);
-  }
-  if (req.name !== undefined && req.name !== null && typeof req.name !== 'string') {
-    throw new Error(`Invalid name in ${context}.`);
-  }
-
-  const convertJson = validateOptionalBool(req.convert_json_on_send, 'convert_json_on_send', context);
-  const minimizeJson = validateOptionalBool(req.minimize_json_on_send, 'minimize_json_on_send', context);
-  const createdAt = validateTimestamp(req.created_at, `creation (${context})`);
-  const lastRunAt = validateTimestamp(req.last_run_at, `last run (${context})`);
-  const tags = validateTags(req.tags, context);
-
-  let body;
-  if (req.body_format === 'binary') {
-    body = req.body === undefined || req.body === null || req.body === ''
-      ? ''
-      : validateAttachment(req.body, context);
-  } else if (req.body_format === 'no_body') {
-    if (req.body !== undefined && req.body !== null && typeof req.body !== 'string') {
-      throw new Error(`Invalid request body in ${context}.`);
-    }
-    body = req.body ?? '';
-  } else {
-    if (typeof req.body !== 'string') {
-      throw new Error(`Invalid request body in ${context}.`);
-    }
-    body = req.body;
-  }
+  const req = validateRequestBase(entry.request, context);
+  invalid(typeof req.headers !== 'string', `Invalid headers in ${context}.`);
+  invalid(!VALID_BODY_FORMATS.has(req.body_format), `Invalid body format in ${context}.`);
+  invalid(!Number.isInteger(req.timeout_ms) || req.timeout_ms < 0 || req.timeout_ms > 999_000 || req.timeout_ms % 1000 !== 0,
+    `Invalid timeout in ${context}.`);
+  invalid(typeof req.follow_redirects !== 'boolean', `Invalid redirect setting in ${context}.`);
+  invalid(!isNullish(req.name) && typeof req.name !== 'string', `Invalid name in ${context}.`);
+  const options = validateRequestOptions(req, context);
 
   return {
     id: uuid,
-    archived_at: archivedAt,
+    archived_at: nonEmptyString(entry.archived_at) ?? new Date(now).toISOString(),
     request: {
       method: req.method,
       url: req.url,
@@ -499,13 +399,12 @@ function normalizeArchiveEntry(entry, index, now) {
       body_format: req.body_format,
       timeout_ms: req.timeout_ms,
       follow_redirects: req.follow_redirects,
-      ...(convertJson !== undefined && { convert_json_on_send: convertJson }),
-      ...(minimizeJson !== undefined && { minimize_json_on_send: minimizeJson }),
-      ...(req.name !== undefined && req.name !== null && { name: req.name }),
-      ...(tags.length > 0 && { tags }),
-      ...(createdAt !== undefined && { created_at: createdAt }),
-      ...(lastRunAt !== undefined && { last_run_at: lastRunAt }),
-      body,
+      ...options.convert,
+      ...options.minimize,
+      ...(!isNullish(req.name) && { name: req.name }),
+      ...options.tags,
+      ...options.dates,
+      body: normalizeArchivedBody(req, context),
     },
   };
 }
@@ -517,58 +416,25 @@ export function parseImportPayload(rawText, now = Date.now()) {
   } catch {
     throw new Error('This file isn’t valid JSON.');
   }
-  if (!isPlainObject(data) || data.format !== EXPORT_FORMAT) {
-    throw new Error('This file isn’t an HTTP Client export.');
-  }
-  if (data.version !== EXPORT_VERSION) {
-    throw new Error('This export version isn’t supported.');
-  }
-  const hasHistory = Object.hasOwn(data, 'history') && data.history !== undefined;
-  const hasArchive = Object.hasOwn(data, 'archive') && data.archive !== undefined;
-  if (!hasHistory && !hasArchive) {
-    throw new Error('This export file doesn’t contain history or archived items.');
-  }
-  if (hasHistory && !Array.isArray(data.history)) {
-    throw new Error('Invalid history list in export file.');
-  }
-  if (hasArchive && !Array.isArray(data.archive)) {
-    throw new Error('Invalid archive list in export file.');
-  }
+  invalid(!isPlainObject(data) || data.format !== EXPORT_FORMAT, 'This file isn’t an HTTP Client export.');
+  invalid(data.version !== EXPORT_VERSION, 'This export version isn’t supported.');
+  invalid(data.history === undefined && data.archive === undefined,
+    'This export file doesn’t contain history or archived items.');
+  invalid(data.history !== undefined && !Array.isArray(data.history), 'Invalid history list in export file.');
+  invalid(data.archive !== undefined && !Array.isArray(data.archive), 'Invalid archive list in export file.');
   return {
-    history: hasHistory
-      ? data.history.map((entry, index) => normalizeHistoryEntry(entry, index, now))
-      : undefined,
-    archive: hasArchive
-      ? data.archive.map((entry, index) => normalizeArchiveEntry(entry, index, now))
-      : undefined,
+    history: data.history?.map((entry, index) => normalizeHistoryEntry(entry, index, now)),
+    archive: data.archive?.map((entry, index) => normalizeArchiveEntry(entry, index, now)),
   };
 }
 
-function allocateNumericId(usedIds, nextCandidateRef) {
-  while (usedIds.has(nextCandidateRef.value) && nextCandidateRef.value < MAX_TAB_ID) {
-    nextCandidateRef.value += 1;
-  }
-  const allocated = nextCandidateRef.value;
-  if (allocated < MAX_TAB_ID) {
-    usedIds.add(allocated);
-    nextCandidateRef.value += 1;
-  }
-  return allocated;
-}
+// --- Import planning and commit ---------------------------------------------------------------
 
-function collectImportedTags(entries) {
-  const tags = [];
-  const seen = new Set();
-  for (const tagList of entries) {
-    for (const tag of tagList) {
-      const trimmed = tag.name.trim();
-      const key = toAsciiLowerCase(trimmed);
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      tags.push({ name: trimmed, color: tag.color });
-    }
-  }
-  return tags;
+function collectImportedTags(tagLists) {
+  return uniqueBy(
+    tagLists.flat().map(tag => ({ name: tag.name.trim(), color: tag.color })),
+    tag => toAsciiLowerCase(tag.name),
+  ).filter(tag => tag.name);
 }
 
 export function applyImportData({
@@ -584,162 +450,120 @@ export function applyImportData({
   isOwnerWindowActive = null,
   now = Date.now(),
 }) {
-  if (mode !== 'add' && mode !== 'replace') {
-    throw new Error(`Unsupported import mode: ${mode}`);
-  }
+  invalid(mode !== 'add' && mode !== 'replace', `Unsupported import mode: ${mode}`);
+  const replace = mode === 'replace';
+  const counts = {
+    has_history: parsed.history !== undefined,
+    has_archive: parsed.archive !== undefined,
+    added_history: 0,
+    skipped_history: 0,
+    pruned_history: 0,
+    evicted_history: 0,
+    added_archive: 0,
+    skipped_archive: 0,
+  };
+  const importedTagLists = [];
+  const rememberTags = entry => {
+    if (Array.isArray(entry.request?.tags)) importedTagLists.push(entry.request.tags);
+  };
 
-  const openTabUuids = new Set(
-    openTabs.map(tab => nonEmptyString(tab?.uuid)).filter(Boolean),
-  );
+  // Rows that stay open somewhere are never duplicated into history by an import.
+  const openTabUuids = new Set(openTabs.map(tab => nonEmptyString(tab?.uuid)).filter(Boolean));
   if (isolateOpenTabs) {
     for (const entry of existingHistory) {
-      if (entry?.active_in_window !== true) continue;
-      const owner = nonEmptyString(entry.owner_window_id);
-      if (windowId != null && owner === windowId) continue;
+      const owner = nonEmptyString(entry?.owner_window_id);
+      if (entry?.active_in_window !== true || (windowId != null && owner === windowId)) continue;
       if (typeof isOwnerWindowActive === 'function' && (!owner || !isOwnerWindowActive(owner))) continue;
-      const entryId = nonEmptyString(entry.history_id) ?? nonEmptyString(entry.uuid);
-      if (entryId) openTabUuids.add(entryId);
-      const uuid = nonEmptyString(entry.uuid);
-      if (uuid) openTabUuids.add(uuid);
+      for (const id of [nonEmptyString(entry.history_id), nonEmptyString(entry.uuid)]) {
+        if (id) openTabUuids.add(id);
+      }
     }
   }
-  const usedNumericIds = new Set(
-    openTabs.map(tab => tab?.id).filter(id => Number.isInteger(id) && id >= 0 && id < MAX_TAB_ID),
+  const usedNumericIds = new Set(openTabs.map(tab => tab?.id).filter(isValidTabId));
+  let nextNumericId = Math.max(
+    Number.isInteger(nextTabId) && nextTabId >= 0 ? nextTabId : 0,
+    ...Array.from(usedNumericIds, id => id + 1),
   );
-  const minNextTabId = Number.isInteger(nextTabId) && nextTabId >= 0 ? nextTabId : 0;
-  const nextNumericCandidate = {
-    value: Math.max(minNextTabId, ...Array.from(usedNumericIds, id => id + 1), 0),
+  const allocateNumericId = () => {
+    while (usedNumericIds.has(nextNumericId) && nextNumericId < MAX_TAB_ID) nextNumericId += 1;
+    const allocated = nextNumericId;
+    if (allocated < MAX_TAB_ID) {
+      usedNumericIds.add(allocated);
+      nextNumericId += 1;
+    }
+    return allocated;
   };
 
   let nextArchive = existingArchive;
-  let archiveChanged = false;
-  let addedArchive = 0;
-  let skippedArchive = 0;
-  const importedTagLists = [];
-
   if (parsed.archive !== undefined) {
     const seen = new Set();
-    if (mode === 'replace') {
-      nextArchive = [];
-      archiveChanged = true;
-    } else {
-      nextArchive = existingArchive.map(entry => {
-        const id = nonEmptyString(entry.id) ?? nonEmptyString(entry.uuid) ?? crypto.randomUUID();
-        seen.add(id);
-        return { ...entry, id };
-      });
-    }
+    nextArchive = replace ? [] : existingArchive.map(entry => {
+      const id = nonEmptyString(entry.id) ?? nonEmptyString(entry.uuid) ?? crypto.randomUUID();
+      seen.add(id);
+      return { ...entry, id };
+    });
     for (const item of parsed.archive) {
       if (seen.has(item.id)) {
-        skippedArchive += 1;
+        counts.skipped_archive += 1;
         continue;
       }
       seen.add(item.id);
-      const { revision: _revision, ...cleanArchive } = structuredClone(item);
-      nextArchive.push({ ...cleanArchive, revision: crypto.randomUUID() });
-      addedArchive += 1;
-      if (Array.isArray(item.request?.tags)) importedTagLists.push(item.request.tags);
+      nextArchive.push({ ...withoutFields(structuredClone(item), ['revision']), revision: crypto.randomUUID() });
+      counts.added_archive += 1;
+      rememberTags(item);
     }
-    if (mode === 'add' && addedArchive > 0) archiveChanged = true;
   }
+  const archiveChanged = parsed.archive !== undefined && (replace || counts.added_archive > 0);
 
   let nextHistory = existingHistory;
   let historyChanged = false;
-  let addedHistory = 0;
-  let skippedHistory = 0;
-  let prunedHistory = 0;
-  let evictedHistory = 0;
-
   if (parsed.history !== undefined) {
     const seen = new Set(openTabUuids);
-    const addedHistoryEntries = [];
-    if (mode === 'replace') {
-      nextHistory = [];
-      historyChanged = true;
-    } else {
-      nextHistory = existingHistory.map(entry => {
-        const uuid = historyEntryId(entry);
-        seen.add(uuid);
-        if (typeof entry.uuid === 'string' && entry.uuid.trim()) {
-          seen.add(entry.uuid.trim());
-        }
-        if (!isolateOpenTabs && Number.isInteger(entry.id) && entry.id >= 0 && entry.id < MAX_TAB_ID) {
-          usedNumericIds.add(entry.id);
-          if (entry.id >= nextNumericCandidate.value) nextNumericCandidate.value = entry.id + 1;
-        }
-        return { ...entry };
-      });
-    }
-    const existingRetainedBefore = mode === 'add' && retention
-      ? pruneClosedTabs(nextHistory, retention, now)
-      : [];
-
+    nextHistory = replace ? [] : existingHistory.map(entry => {
+      seen.add(historyEntryId(entry));
+      if (nonEmptyString(entry.uuid)) seen.add(entry.uuid.trim());
+      if (!isolateOpenTabs && isValidTabId(entry.id)) {
+        usedNumericIds.add(entry.id);
+        nextNumericId = Math.max(nextNumericId, entry.id + 1);
+      }
+      return { ...entry };
+    });
+    const retainedBefore = !replace && retention ? pruneClosedTabs(nextHistory, retention, now) : [];
+    const added = [];
     for (const item of parsed.history) {
       if (seen.has(item.uuid)) {
-        skippedHistory += 1;
+        counts.skipped_history += 1;
         continue;
       }
       seen.add(item.uuid);
-      const {
-        owner_window_id: _windowId,
-        owner_tab_id: _tabId,
-        active_in_window: _active,
-        close_token: _closeToken,
-        close_window_id: _closeWindowId,
-        incomplete_close: _incompleteClose,
-        incomplete_body: _incompleteBody,
-        incomplete_parts: _incompleteParts,
-        revision: _revision,
-        ...clean
-      } = structuredClone(item);
-      const numericId = allocateNumericId(usedNumericIds, nextNumericCandidate);
       const committed = {
-        ...clean,
-        id: numericId,
+        ...withoutFields(structuredClone(item), INTERNAL_HISTORY_FIELDS),
+        id: allocateNumericId(),
         uuid: item.uuid,
         history_id: item.uuid,
         revision: crypto.randomUUID(),
       };
       nextHistory.push(committed);
-      addedHistoryEntries.push(committed);
-      addedHistory += 1;
+      added.push(committed);
     }
-    if (mode === 'add' && addedHistory > 0) historyChanged = true;
-
+    counts.added_history = added.length;
+    historyChanged = replace || added.length > 0;
     if (retention) {
-      const retained = pruneClosedTabs(nextHistory, retention, now);
-      const retainedSet = new Set(retained);
-      for (const entry of addedHistoryEntries) {
-        if (retainedSet.has(entry)) {
-          if (Array.isArray(entry.request?.tags)) importedTagLists.push(entry.request.tags);
-        } else {
-          prunedHistory += 1;
-        }
-      }
-      if (mode === 'add') {
-        for (const entry of existingRetainedBefore) {
-          if (!retainedSet.has(entry)) evictedHistory += 1;
-        }
-      }
-      nextHistory = retained;
-    } else {
-      for (const entry of addedHistoryEntries) {
-        if (Array.isArray(entry.request?.tags)) importedTagLists.push(entry.request.tags);
-      }
+      nextHistory = pruneClosedTabs(nextHistory, retention, now);
+      const retained = new Set(nextHistory);
+      counts.pruned_history = added.filter(entry => !retained.has(entry)).length;
+      counts.evicted_history = retainedBefore.filter(entry => !retained.has(entry)).length;
     }
-  } else if (parsed.archive !== undefined && mode === 'replace') {
+    const retainedSet = new Set(nextHistory);
+    added.filter(entry => retainedSet.has(entry)).forEach(rememberTags);
+  } else if (parsed.archive !== undefined && replace) {
+    // Archive-only Replace unlinks history rows from archive entries that no longer exist.
     const liveArchiveIds = new Set(nextArchive.map(entry => entry.id));
-    let cleaned = false;
     nextHistory = existingHistory.map(entry => {
-      if (entry.archive_id !== undefined && !liveArchiveIds.has(entry.archive_id)) {
-        const copy = { ...entry, revision: crypto.randomUUID() };
-        delete copy.archive_id;
-        cleaned = true;
-        return copy;
-      }
-      return entry;
+      if (entry.archive_id === undefined || liveArchiveIds.has(entry.archive_id)) return entry;
+      historyChanged = true;
+      return { ...withoutFields(entry, ['archive_id']), revision: crypto.randomUUID() };
     });
-    if (cleaned) historyChanged = true;
   }
 
   return {
@@ -748,111 +572,65 @@ export function applyImportData({
     archiveChanged,
     historyChanged,
     importedTags: collectImportedTags(importedTagLists),
-    counts: {
-      has_history: parsed.history !== undefined,
-      has_archive: parsed.archive !== undefined,
-      added_history: addedHistory,
-      skipped_history: skippedHistory,
-      pruned_history: prunedHistory,
-      evicted_history: evictedHistory,
-      added_archive: addedArchive,
-      skipped_archive: skippedArchive,
-    },
+    counts,
   };
 }
 
-export function computeReplacePreviewCounts({
-  parsed,
-  existingHistory = [],
-  openTabs = [],
-  retention,
-  isolateOpenTabs = true,
-  windowId = null,
-  isOwnerWindowActive = null,
-  now = Date.now(),
-}) {
-  const plan = applyImportData({
-    parsed,
-    mode: 'replace',
-    existingHistory,
-    openTabs,
-    retention,
-    isolateOpenTabs,
-    windowId,
-    isOwnerWindowActive,
-    now,
-  });
+export function computeImportPreview({ parsed, existingHistory = [], ...options }) {
+  const replacePlan = applyImportData({ ...options, parsed, existingHistory, mode: 'replace' });
   return {
-    replaceHistoryCount: parsed.history !== undefined ? plan.nextHistory.length : null,
-    replaceArchiveCount: parsed.archive !== undefined ? plan.nextArchive.length : null,
+    replaceHistoryCount: parsed.history !== undefined ? replacePlan.nextHistory.length : null,
+    replaceArchiveCount: parsed.archive !== undefined ? replacePlan.nextArchive.length : null,
+    addEvictedHistoryCount: parsed.history !== undefined
+      ? applyImportData({ ...options, parsed: { history: parsed.history }, existingHistory, mode: 'add' })
+        .counts.evicted_history
+      : 0,
   };
 }
 
-async function serializeExportHistoryEntry(entry) {
-  if (entry?.attachment == null) return entry;
-  const attachment = await attachmentToDataUrl(entry.attachment);
-  return { ...entry, attachment };
+export function computeCollectionFingerprints({ existingHistory = [], existingArchive = [] } = {}) {
+  const fingerprint = (entries, id) => entries
+    .map(entry => `${id(entry)}:${typeof entry?.revision === 'string' ? entry.revision : ''}`)
+    .sort()
+    .join('\n');
+  return {
+    historyFingerprint: fingerprint(existingHistory, historyEntryId),
+    archiveFingerprint: fingerprint(existingArchive, entry => nonEmptyString(entry?.id) ?? nonEmptyString(entry?.uuid) ?? ''),
+  };
 }
 
-async function serializeExportArchiveEntry(entry) {
-  const req = entry?.request;
-  if (req?.body_format !== 'binary' || req.body == null || req.body === '') return entry;
-  const body = await attachmentToDataUrl(req.body);
-  return { ...entry, request: { ...req, body } };
+function prepareImportForStorage(parsed) {
+  return {
+    history: parsed.history?.map(entry => (
+      entry.attachment == null ? entry : { ...entry, attachment: dataUrlToStoredAttachment(entry.attachment) }
+    )),
+    archive: parsed.archive?.map(entry => (
+      hasArchivedAttachment(entry.request)
+        ? { ...entry, request: { ...entry.request, body: dataUrlToStoredAttachment(entry.request.body) } }
+        : entry
+    )),
+  };
 }
 
-export async function exportEntriesToPayload({
-  includeHistory,
-  includeArchive,
-  storedHistory = [],
-  archived = [],
-  retention = null,
-  pruneHistory = true,
-  tagColors = null,
-  now = Date.now(),
-}) {
-  if (!includeHistory && !includeArchive) {
-    throw new Error('Select at least one collection to export.');
+// Returns the preview values that changed since the dialog was shown, or null when it is still accurate.
+function stalePreviewFor(mode, plan, fingerprints, expected, hasHistory, hasArchive) {
+  if (mode === 'add') {
+    return hasHistory && plan.counts.evicted_history !== expected.addEvictedHistoryCount
+      ? { addEvictedHistoryCount: plan.counts.evicted_history }
+      : null;
   }
-  const candidateStored = includeHistory
-    ? (pruneHistory && retention ? pruneClosedTabs(storedHistory, retention, now) : storedHistory)
-    : [];
-  const [serializedHistory, serializedArchive] = await Promise.all([
-    Promise.all(candidateStored.map(serializeExportHistoryEntry)),
-    includeArchive ? Promise.all(archived.map(serializeExportArchiveEntry)) : Promise.resolve([]),
-  ]);
-  return buildExportPayload({
-    includeHistory,
-    includeArchive,
-    openTabs: [],
-    storedHistory: serializedHistory,
-    archived: serializedArchive,
-    retention,
-    pruneHistory: false,
-    tagColors,
-    now,
-  });
-}
-
-export function prepareImportForStorage(parsed) {
-  const prepared = {};
-  if (parsed.history !== undefined) {
-    prepared.history = parsed.history.map(entry => {
-      if (entry.attachment == null) return entry;
-      return { ...entry, attachment: dataUrlToStoredAttachment(entry.attachment) };
-    });
-  }
-  if (parsed.archive !== undefined) {
-    prepared.archive = parsed.archive.map(entry => {
-      const req = entry.request;
-      if (req?.body_format !== 'binary' || req.body == null || req.body === '') return entry;
-      return {
-        ...entry,
-        request: { ...req, body: dataUrlToStoredAttachment(req.body) },
-      };
-    });
-  }
-  return prepared;
+  const current = {
+    replaceHistoryCount: hasHistory ? plan.nextHistory.length : null,
+    replaceArchiveCount: hasArchive ? plan.nextArchive.length : null,
+    ...fingerprints,
+  };
+  const fingerprintChanged = (enabled, key) => enabled && expected[key] != null && current[key] !== expected[key];
+  return current.replaceHistoryCount !== expected.replaceHistoryCount
+    || current.replaceArchiveCount !== expected.replaceArchiveCount
+    || fingerprintChanged(hasHistory, 'historyFingerprint')
+    || fingerprintChanged(hasArchive, 'archiveFingerprint')
+    ? current
+    : null;
 }
 
 export async function commitImportToDatabase(db, {
@@ -869,28 +647,20 @@ export async function commitImportToDatabase(db, {
   const hasHistory = prepared.history !== undefined;
   const hasArchive = prepared.archive !== undefined;
   const needHistory = hasHistory || (hasArchive && mode === 'replace');
-  const needArchive = hasArchive;
-  const needMeta = hasHistory;
   const storeNames = [
     ...(needHistory ? [STORE_HISTORY] : []),
-    ...(needArchive ? [STORE_ARCHIVE] : []),
-    ...(needMeta ? [STORE_META] : []),
+    ...(hasArchive ? [STORE_ARCHIVE] : []),
+    ...(hasHistory ? [STORE_META] : []),
   ];
-  if (storeNames.length === 0) {
-    throw new Error('This export file doesn’t contain history or archived items.');
-  }
+  invalid(storeNames.length === 0, 'This export file doesn’t contain history or archived items.');
   return db.runTransaction(storeNames, 'readwrite', async stores => {
     const [existingHistory, rawArchive, metaRecords] = await Promise.all([
-      needHistory ? stores.history.getAll() : Promise.resolve([]),
-      needArchive ? stores.archive.getAll() : Promise.resolve([]),
-      needMeta ? stores.meta.getAll() : Promise.resolve([]),
+      needHistory ? stores.history.getAll() : [],
+      hasArchive ? stores.archive.getAll() : [],
+      hasHistory ? stores.meta.getAll() : [],
     ]);
-    const existingArchive = needArchive ? sortArchiveEntries(rawArchive) : [];
-    const activeWindowIds = needMeta ? extractActiveWindowIdsFromMeta(metaRecords, now) : new Set();
-    const { historyFingerprint, archiveFingerprint } = computeCollectionFingerprints({
-      existingHistory,
-      existingArchive,
-    });
+    const existingArchive = sortArchiveEntries(rawArchive);
+    const activeWindowIds = extractActiveWindowIdsFromMeta(metaRecords, now);
     const plan = applyImportData({
       parsed: prepared,
       mode,
@@ -904,138 +674,65 @@ export async function commitImportToDatabase(db, {
       isOwnerWindowActive: owner => activeWindowIds.has(owner),
       now,
     });
-    if (expectedPreview) {
-      if (mode === 'add' && hasHistory && plan.counts.evicted_history !== expectedPreview.addEvictedHistoryCount) {
-        return {
-          stalePreview: { addEvictedHistoryCount: plan.counts.evicted_history },
-          ...plan,
-        };
-      }
-      if (mode === 'replace') {
-        const nextReplaceHistory = hasHistory ? plan.nextHistory.length : null;
-        const nextReplaceArchive = hasArchive ? plan.nextArchive.length : null;
-        const historyFingerprintMismatch = hasHistory
-          && expectedPreview.historyFingerprint != null
-          && historyFingerprint !== expectedPreview.historyFingerprint;
-        const archiveFingerprintMismatch = hasArchive
-          && expectedPreview.archiveFingerprint != null
-          && archiveFingerprint !== expectedPreview.archiveFingerprint;
-        if (
-          nextReplaceHistory !== expectedPreview.replaceHistoryCount
-          || nextReplaceArchive !== expectedPreview.replaceArchiveCount
-          || historyFingerprintMismatch
-          || archiveFingerprintMismatch
-        ) {
-          return {
-            stalePreview: {
-              replaceHistoryCount: nextReplaceHistory,
-              replaceArchiveCount: nextReplaceArchive,
-              historyFingerprint,
-              archiveFingerprint,
-            },
-            ...plan,
-          };
-        }
-      }
-    }
+    const stalePreview = expectedPreview && stalePreviewFor(
+      mode,
+      plan,
+      computeCollectionFingerprints({ existingHistory, existingArchive }),
+      expectedPreview,
+      hasHistory,
+      hasArchive,
+    );
+    if (stalePreview) return { stalePreview, ...plan };
     let orderedArchive = existingArchive;
     if (plan.archiveChanged) {
       await stores.archive.clear();
-      orderedArchive = plan.nextArchive.map((entry, index) => ({
-        ...entry,
-        order: index + 1,
-      }));
-      for (const entry of orderedArchive) {
-        await stores.archive.put(entry);
-      }
+      orderedArchive = plan.nextArchive.map((entry, index) => ({ ...entry, order: index + 1 }));
+      for (const entry of orderedArchive) await stores.archive.put(entry);
     }
-    if (plan.historyChanged) {
-      await syncHistoryStore(stores.history, existingHistory, plan.nextHistory);
-    }
-    return {
-      stalePreview: null,
-      ...plan,
-      nextArchive: sortArchiveEntries(orderedArchive),
-    };
+    if (plan.historyChanged) await syncHistoryStore(stores.history, existingHistory, plan.nextHistory);
+    return { stalePreview: null, ...plan, nextArchive: sortArchiveEntries(orderedArchive) };
   });
 }
 
-export function computeImportPreview({
-  parsed,
-  existingHistory = [],
-  openTabs = [],
-  retention,
-  isolateOpenTabs = true,
-  windowId = null,
-  isOwnerWindowActive = null,
-  now = Date.now(),
-}) {
-  const { replaceHistoryCount, replaceArchiveCount } = computeReplacePreviewCounts({
-    parsed,
-    existingHistory,
-    openTabs,
-    retention,
-    isolateOpenTabs,
-    windowId,
-    isOwnerWindowActive,
-    now,
-  });
-  const addEvictedHistoryCount = parsed.history !== undefined
-    ? applyImportData({
-      parsed: { history: parsed.history },
-      mode: 'add',
-      existingHistory,
-      openTabs,
-      retention,
-      isolateOpenTabs,
-      windowId,
-      isOwnerWindowActive,
-      now,
-    }).counts.evicted_history
-    : 0;
-  return {
-    replaceHistoryCount,
-    replaceArchiveCount,
-    addEvictedHistoryCount,
-  };
+// --- Search, export guards, and close-failure classification ------------------------------------
+
+function failedCloseFor(entry, failedCloseUpdates) {
+  const failure = failedCloseUpdates?.size > 0 ? failedCloseUpdates.get(historyEntryId(entry)) : null;
+  if (!failure) return null;
+  if (typeof failure === 'string') return { message: failure };
+  return failure.closeToken == null || entry?.close_token === failure.closeToken ? failure : null;
+}
+
+export function findAffectedCloseFailure(entries, failedCloseUpdates = null) {
+  for (const entry of entries) {
+    const failure = failedCloseFor(entry, failedCloseUpdates);
+    if (failure) return failure.message;
+    if (hasCloseToken(entry)) return INCOMPLETE_HISTORY_ERROR;
+    if (entry.incomplete_close === true) return RECOVERED_INCOMPLETE_HISTORY_ERROR;
+    if (entry.incomplete_body === true) return INCOMPLETE_BODY_HISTORY_ERROR;
+  }
+  return null;
 }
 
 export function selectSearchSnapshotForExport(snapshot, rowIds = null) {
-  if (!snapshot) {
-    throw new Error('The matching requests are no longer available to export.');
-  }
+  invalid(!snapshot, 'The matching requests are no longer available to export.');
   const allowed = Array.isArray(rowIds) ? new Set(rowIds) : null;
-  const keep = entry => !allowed || entry.rowIds.some(id => allowed.has(id));
-  const openEntries = (snapshot.openTabs ?? []).filter(keep);
-  const historyEntries = (snapshot.history ?? []).filter(keep);
-  const archiveEntries = (snapshot.archive ?? []).filter(keep);
+  const keep = entries => (entries ?? []).filter(entry => !allowed || entry.rowIds.some(id => allowed.has(id)));
+  const openEntries = keep(snapshot.openTabs);
+  const historyEntries = keep(snapshot.history);
+  const archiveEntries = keep(snapshot.archive);
   const failedCloseErrors = snapshot.failedCloseErrors;
   for (const entry of historyEntries) {
-    if (failedCloseErrors) {
-      for (const id of entry.rowIds) {
-        const message = failedCloseErrors instanceof Map
-          ? failedCloseErrors.get(id)
-          : failedCloseErrors[id];
-        if (message) throw new Error(message);
-      }
+    for (const id of failedCloseErrors ? entry.rowIds : []) {
+      const message = failedCloseErrors instanceof Map ? failedCloseErrors.get(id) : failedCloseErrors[id];
+      invalid(message, message);
     }
-    if (typeof entry.item?.close_token === 'string' && entry.item.close_token.length > 0) {
-      throw new Error(INCOMPLETE_HISTORY_ERROR);
-    }
-    if (entry.item?.incomplete_close === true) {
-      throw new Error(RECOVERED_INCOMPLETE_HISTORY_ERROR);
-    }
-    if (entry.item?.incomplete_body === true) {
-      throw new Error(INCOMPLETE_BODY_HISTORY_ERROR);
-    }
+    const incomplete = entry.item ? findAffectedCloseFailure([entry.item]) : null;
+    invalid(incomplete, incomplete);
   }
-  if (historyEntries.length === 0 && archiveEntries.length === 0) {
-    throw new Error(
-      openEntries.length > 0
-        ? 'Only saved history and archived requests can be exported.'
-        : 'The matching requests are no longer available to export.',
-    );
-  }
+  invalid(historyEntries.length === 0 && archiveEntries.length === 0, openEntries.length > 0
+    ? 'Only saved history and archived requests can be exported.'
+    : 'The matching requests are no longer available to export.');
   return {
     history: historyEntries.map(entry => entry.item),
     archive: archiveEntries.map(entry => entry.item),
@@ -1044,177 +741,81 @@ export function selectSearchSnapshotForExport(snapshot, rowIds = null) {
 }
 
 export function selectSearchSnapshotItem(snapshot, { searchId, list, id, openTab = null }) {
-  if (!snapshot || snapshot.searchId !== searchId) {
-    throw new Error('Search results are no longer available. Run the search again.');
-  }
-  if (Number.isInteger(openTab)) {
-    const match = (snapshot.openTabs ?? []).find(entry =>
-      entry.rowIds.includes(`open:${openTab}`) || entry.rowIds.includes(`history:${id}`));
-    if (!match) {
-      throw new Error('This search result is no longer available. Run the search again.');
-    }
-    return { source: 'open', item: match.item };
-  }
-  if (list === 'archive') {
-    const match = (snapshot.archive ?? []).find(entry => entry.rowIds.includes(`archive:${id}`));
-    if (!match) {
-      throw new Error('This search result is no longer available. Run the search again.');
-    }
-    return { source: 'archive', item: match.item };
-  }
-  const match = (snapshot.history ?? []).find(entry => entry.rowIds.includes(`history:${id}`));
-  if (!match) {
-    throw new Error('This search result is no longer available. Run the search again.');
-  }
-  return { source: 'history', item: match.item };
-}
-
-export function findAffectedCloseFailure(entries, failedCloseUpdates = null) {
-  for (const entry of entries) {
-    if (failedCloseUpdates && failedCloseUpdates.size > 0) {
-      const failure = failedCloseUpdates.get(historyEntryId(entry));
-      if (failure) {
-        if (typeof failure === 'string') return failure;
-        if (failure.closeToken == null || entry.close_token === failure.closeToken) {
-          return failure.message;
-        }
-      }
-    }
-    if (typeof entry.close_token === 'string' && entry.close_token.length > 0) {
-      return INCOMPLETE_HISTORY_ERROR;
-    }
-    if (entry.incomplete_close === true) {
-      return RECOVERED_INCOMPLETE_HISTORY_ERROR;
-    }
-    if (entry.incomplete_body === true) {
-      return INCOMPLETE_BODY_HISTORY_ERROR;
-    }
-  }
-  return null;
+  invalid(!snapshot || snapshot.searchId !== searchId, 'Search results are no longer available. Run the search again.');
+  const [source, entries, rowIds] = Number.isInteger(openTab)
+    ? ['open', snapshot.openTabs, [`open:${openTab}`, `history:${id}`]]
+    : list === 'archive'
+      ? ['archive', snapshot.archive, [`archive:${id}`]]
+      : ['history', snapshot.history, [`history:${id}`]];
+  const match = (entries ?? []).find(entry => rowIds.some(rowId => entry.rowIds.includes(rowId)));
+  invalid(!match, 'This search result is no longer available. Run the search again.');
+  return { source, item: match.item };
 }
 
 export function prepareClosedHistoryForSearch(closedEntries, failedCloseUpdates = null) {
   return closedEntries.flatMap(entry => {
-    const hasCloseToken = typeof entry.close_token === 'string' && entry.close_token.length > 0;
-    if (!hasCloseToken) return [entry];
-    if (failedCloseUpdates && failedCloseUpdates.size > 0) {
-      const failure = failedCloseUpdates.get(historyEntryId(entry));
-      if (failure && (failure.closeToken == null || entry.close_token === failure.closeToken)) {
-        return [{ ...entry, close_failed: true }];
-      }
-    }
-    return [];
+    if (!hasCloseToken(entry)) return [entry];
+    return failedCloseFor(entry, failedCloseUpdates) ? [{ ...entry, close_failed: true }] : [];
   });
 }
 
 export function classifyHistoryReopen(entry, failedCloseUpdates = null) {
-  const hasCloseToken = typeof entry?.close_token === 'string' && entry.close_token.length > 0;
-  const failure = failedCloseUpdates && failedCloseUpdates.size > 0
-    ? failedCloseUpdates.get(historyEntryId(entry))
-    : null;
-  const isFailedClose = Boolean(
-    failure && (failure.closeToken == null || entry?.close_token === failure.closeToken),
-  );
-  if (hasCloseToken && !isFailedClose) {
-    throw new Error('This request is still finishing saving from a recently closed tab and cannot be reopened yet.');
-  }
+  const isFailedClose = Boolean(failedCloseFor(entry, failedCloseUpdates));
+  invalid(hasCloseToken(entry) && !isFailedClose,
+    'This request is still finishing saving from a recently closed tab and cannot be reopened yet.');
   return {
     isFailedClose,
-    hadIncompleteBody: entry?.incomplete_close === true
-      || entry?.incomplete_body === true
-      || isFailedClose,
+    hadIncompleteBody: entry?.incomplete_close === true || entry?.incomplete_body === true || isFailedClose,
   };
 }
+
+// --- Open-tab body snapshots --------------------------------------------------------------------
 
 async function readJsonSnapshot(filled, documents) {
   if (documents?.ensureJsonBodySnapshot) {
     const snapshot = await documents.ensureJsonBodySnapshot(filled.json_body);
-    return {
-      body: snapshot.body,
-      incomplete: snapshot.incomplete === true,
-    };
+    return { body: snapshot.body, incomplete: snapshot.incomplete === true };
   }
   const hadPendingRead = Boolean(documents?.hasPendingRequestRead?.());
   const incompleteBefore = Boolean(documents?.hasRestoredIncompleteBody?.('json'));
-  const body = await (documents?.ensureJsonBody?.(filled.json_body)
-    ?? Promise.resolve(filled.json_body ?? ''));
+  const body = await (documents?.ensureJsonBody?.(filled.json_body) ?? filled.json_body ?? '');
   const incompleteAfter = Boolean(documents?.hasRestoredIncompleteBody?.('json'));
-  return {
-    body,
-    incomplete: hadPendingRead ? incompleteAfter : (incompleteBefore || incompleteAfter),
-  };
+  return { body, incomplete: hadPendingRead ? incompleteAfter : (incompleteBefore || incompleteAfter) };
 }
 
-async function resolveTabSnapshotParts(filled, documents) {
+// Resolves an open tab's pending body reads for search, marking only the active format as incomplete.
+export async function resolveSearchTabSnapshot(filled, documents) {
   const format = filled?.request?.body_format;
+  if (documents?.hasRestoredIncompleteBody?.(format)) return { ...filled, incomplete_body: true };
   let jsonBody = filled.json_body ?? '';
   let jsonIncomplete = false;
-  let jsonError = null;
   try {
     ({ body: jsonBody, incomplete: jsonIncomplete } = await readJsonSnapshot(filled, documents));
-  } catch (error) {
+  } catch {
     jsonIncomplete = true;
-    jsonError = error;
   }
   let attachment = filled.attachment;
   let binaryIncomplete = false;
-  let binaryError = null;
   if (documents?.ensureAttachment) {
     try {
       attachment = await documents.ensureAttachment();
-    } catch (error) {
+    } catch {
       attachment = undefined;
       binaryIncomplete = true;
-      binaryError = error;
     }
   }
-  if (documents?.hasPendingRequestRead?.() || documents?.hasRestoredIncompleteBody?.('json')) {
-    jsonIncomplete = true;
-  }
+  if (documents?.hasPendingRequestRead?.() || documents?.hasRestoredIncompleteBody?.('json')) jsonIncomplete = true;
   if ((documents?.hasBinaryFile?.() && !attachment) || documents?.hasRestoredIncompleteBody?.('binary')) {
     attachment = undefined;
     binaryIncomplete = true;
   }
-  const activeRestoredIncomplete = Boolean(documents?.hasRestoredIncompleteBody?.(format));
-  let activeIncomplete;
-  let activeError;
-  if (format === 'json') {
-    activeIncomplete = jsonIncomplete || activeRestoredIncomplete;
-    activeError = jsonError;
-  } else if (format === 'binary') {
-    activeIncomplete = binaryIncomplete || activeRestoredIncomplete;
-    activeError = binaryError;
-  } else if (typeof format === 'string' && format.length > 0) {
-    activeIncomplete = activeRestoredIncomplete;
-    activeError = null;
-  } else {
-    activeIncomplete = jsonIncomplete || binaryIncomplete || activeRestoredIncomplete;
-    activeError = jsonError ?? binaryError;
-  }
-  return {
-    format,
-    jsonBody,
-    jsonIncomplete,
-    attachment,
-    binaryIncomplete,
-    activeIncomplete,
-    activeError,
-  };
-}
-
-export async function resolveSearchTabSnapshot(filled, documents) {
-  const format = filled?.request?.body_format;
-  if (documents?.hasRestoredIncompleteBody?.(format)) {
-    return { ...filled, incomplete_body: true };
-  }
-  const {
-    jsonBody,
-    jsonIncomplete,
-    attachment,
-    binaryIncomplete,
-    activeIncomplete,
-  } = await resolveTabSnapshotParts(filled, documents);
-  const { incomplete_body: _incompleteBody, incomplete_parts: _incompleteParts, ...base } = filled;
+  const restoredIncomplete = Boolean(documents?.hasRestoredIncompleteBody?.(format));
+  const activeIncomplete = restoredIncomplete || (format === 'json'
+    ? jsonIncomplete
+    : format === 'binary'
+      ? binaryIncomplete
+      : !format && (jsonIncomplete || binaryIncomplete));
+  const base = withoutFields(filled, ['incomplete_body', 'incomplete_parts']);
   return {
     ...base,
     json_body: !activeIncomplete && format !== 'json' && jsonIncomplete ? '' : jsonBody,
@@ -1232,55 +833,27 @@ export async function ensurePendingJsonBody(getPendingRead, getBody, getFailedCl
   return getBody();
 }
 
-export async function ensurePendingJsonBodySnapshot(
-  getPendingRead,
-  getBody,
-  getIncomplete = () => false,
-  getFailedCloseError = () => null,
-) {
-  while (getPendingRead()) {
-    await getPendingRead();
-  }
-  const closeError = getFailedCloseError();
-  if (closeError) throw closeError;
-  return {
-    body: getBody(),
-    incomplete: Boolean(getIncomplete()),
-  };
-}
-
 export async function resolveArchiveBody(request, text, documents) {
   const format = request?.body_format;
-  if (documents?.hasRestoredIncompleteBody?.(format)) {
-    throw new Error(INCOMPLETE_BODY_HISTORY_ERROR);
-  }
+  const assertComplete = () => invalid(documents?.hasRestoredIncompleteBody?.(format), INCOMPLETE_BODY_HISTORY_ERROR);
+  assertComplete();
   let body = text;
-  if (request.body_format === 'json') {
-    if (documents?.hasPendingRequestRead?.()) {
-      if (documents.ensureJsonBodySnapshot) {
-        const snapshot = await documents.ensureJsonBodySnapshot(text);
-        body = snapshot.body;
-        if (snapshot.incomplete === true) {
-          throw new Error(INCOMPLETE_BODY_HISTORY_ERROR);
-        }
-      } else {
-        body = await documents.ensureJsonBody(text);
-      }
-    } else {
+  if (format === 'json') {
+    if (!documents?.hasPendingRequestRead?.()) {
       body = await documents.readJsonBody();
+    } else if (documents.ensureJsonBodySnapshot) {
+      const snapshot = await documents.ensureJsonBodySnapshot(text);
+      invalid(snapshot.incomplete === true, INCOMPLETE_BODY_HISTORY_ERROR);
+      body = snapshot.body;
+    } else {
+      body = await documents.ensureJsonBody(text);
     }
-    if (documents?.hasRestoredIncompleteBody?.(format) || documents?.hasPendingRequestRead?.()) {
-      throw new Error(INCOMPLETE_BODY_HISTORY_ERROR);
-    }
-  } else if (request.body_format === 'binary' && documents?.hasBinaryFile?.()) {
+    invalid(documents?.hasPendingRequestRead?.(), INCOMPLETE_BODY_HISTORY_ERROR);
+  } else if (format === 'binary' && documents?.hasBinaryFile?.()) {
     body = await documents.ensureAttachment();
-    if (documents?.hasBinaryFile?.() && !body) {
-      throw new Error(INCOMPLETE_BODY_HISTORY_ERROR);
-    }
+    invalid(documents?.hasBinaryFile?.() && !body, INCOMPLETE_BODY_HISTORY_ERROR);
   }
-  if (documents?.hasRestoredIncompleteBody?.(format)) {
-    throw new Error(INCOMPLETE_BODY_HISTORY_ERROR);
-  }
+  assertComplete();
   return body;
 }
 
@@ -1292,109 +865,42 @@ export async function resolvePendingClosePatch({
   ensureJsonBody,
   ensureAttachment,
 }) {
-  const normalizedRestored = normalizeIncompleteParts(restoredParts);
+  const restored = normalizeIncompleteParts(restoredParts);
   const [jsonOutcome, binaryOutcome] = await Promise.allSettled([
-    needsJson ? Promise.resolve().then(() => ensureJsonBody(fallbackJsonBody)) : Promise.resolve(undefined),
-    needsBinary ? Promise.resolve().then(() => ensureAttachment()) : Promise.resolve(undefined),
+    needsJson ? Promise.resolve().then(() => ensureJsonBody(fallbackJsonBody)) : undefined,
+    needsBinary ? Promise.resolve().then(() => ensureAttachment()) : undefined,
   ]);
   const patch = {};
   const errors = [];
-  let jsonFailed = false;
-  let binaryFailed = false;
-  if (needsJson) {
-    if (jsonOutcome.status === 'fulfilled') {
-      patch.json_body = jsonOutcome.value;
-    } else {
-      jsonFailed = true;
-      errors.push(jsonOutcome.reason);
-    }
-  }
-  if (needsBinary) {
-    if (binaryOutcome.status === 'fulfilled' && binaryOutcome.value) {
-      patch.attachment = binaryOutcome.value;
-    } else {
-      binaryFailed = true;
-      errors.push(
-        binaryOutcome.status === 'rejected'
-          ? binaryOutcome.reason
-          : new Error('Could not encode request attachment.'),
-      );
-    }
+  const jsonFailed = needsJson && jsonOutcome.status !== 'fulfilled';
+  const binaryFailed = needsBinary && !(binaryOutcome.status === 'fulfilled' && binaryOutcome.value);
+  if (needsJson && !jsonFailed) patch.json_body = jsonOutcome.value;
+  if (jsonFailed) errors.push(jsonOutcome.reason);
+  if (needsBinary && !binaryFailed) patch.attachment = binaryOutcome.value;
+  if (binaryFailed) {
+    errors.push(binaryOutcome.status === 'rejected'
+      ? binaryOutcome.reason
+      : new Error('Could not encode request attachment.'));
   }
   const remainingParts = incompletePartsList({
-    json: jsonFailed || (!needsJson && normalizedRestored.json),
-    binary: binaryFailed || (!needsBinary && normalizedRestored.binary),
+    json: jsonFailed || (!needsJson && restored.json),
+    binary: binaryFailed || (!needsBinary && restored.binary),
   });
   return { patch, remainingParts, jsonFailed, binaryFailed, errors };
 }
 
-export async function commitPendingClosePatchWithQuotaFallback({
-  patch,
-  remainingParts,
-  bodyFormat,
-  commit,
-}) {
-  try {
-    return await commit(patch, remainingParts);
-  } catch (error) {
-    if (error?.name !== 'QuotaExceededError') {
-      throw error;
-    }
-    const hasJson = patch?.json_body !== undefined;
-    const hasAttachment = Boolean(patch?.attachment);
-    const binaryCandidate = hasAttachment
-      ? {
-          patch: { json_body: '', attachment: patch.attachment },
-          remaining: incompletePartsList({
-            json: true,
-            binary: remainingParts.includes('binary'),
-          }),
-        }
-      : null;
-    const jsonCandidate = hasJson
-      ? {
-          patch: { json_body: patch.json_body, attachment: null },
-          remaining: incompletePartsList({
-            json: remainingParts.includes('json'),
-            binary: true,
-          }),
-        }
-      : null;
-    let candidates = [];
-    if (hasJson && hasAttachment) {
-      candidates = bodyFormat === 'binary'
-        ? [binaryCandidate, jsonCandidate]
-        : [jsonCandidate, binaryCandidate];
-    } else if (!hasJson && hasAttachment && (bodyFormat === 'binary' || remainingParts.includes('json'))) {
-      candidates = [binaryCandidate];
-    } else if (hasJson && !hasAttachment && (bodyFormat === 'json' || remainingParts.includes('binary'))) {
-      candidates = [jsonCandidate];
-    } else {
-      throw error;
-    }
-    let lastError = error;
-    for (const candidate of candidates) {
-      try {
-        return await commit(candidate.patch, candidate.remaining);
-      } catch (retryError) {
-        if (retryError?.name !== 'QuotaExceededError') throw retryError;
-        lastError = retryError;
-      }
-    }
-    throw lastError;
-  }
-}
-
+// Tracks which restored body parts are missing. A Revert reload restores the original JSON guard
+// until the reload either installs (keeping it) or fails (dropping back to the edited state).
 export function createIncompleteBodyTracker(onChange = () => {}) {
   let jsonIncomplete = false;
   let originalJsonIncomplete = false;
   let binaryIncomplete = false;
   let loadMode = null;
-  const effectiveJsonIncomplete = () => jsonIncomplete || (loadMode === 'revert' && originalJsonIncomplete);
-  const notifyIfChanged = (prevJson, prevBinary, notify = true) => {
-    if (notify && (effectiveJsonIncomplete() !== prevJson || binaryIncomplete !== prevBinary)) {
-      onChange();
-    }
+  const effectiveJson = () => jsonIncomplete || (loadMode === 'revert' && originalJsonIncomplete);
+  const track = (update, notify = true) => {
+    const before = [effectiveJson(), binaryIncomplete];
+    update();
+    if (notify && (effectiveJson() !== before[0] || binaryIncomplete !== before[1])) onChange();
   };
   return {
     markIncomplete(parts = { json: true }) {
@@ -1404,68 +910,51 @@ export function createIncompleteBodyTracker(onChange = () => {}) {
         originalJsonIncomplete = true;
         loadMode = null;
       }
-      if (normalized.binary) {
-        binaryIncomplete = true;
-      }
+      if (normalized.binary) binaryIncomplete = true;
     },
-    parts: () => ({
-      json: effectiveJsonIncomplete(),
-      binary: binaryIncomplete,
-    }),
-    isJsonIncomplete: () => effectiveJsonIncomplete(),
+    parts: () => ({ json: effectiveJson(), binary: binaryIncomplete }),
+    isJsonIncomplete: () => effectiveJson(),
     isBinaryIncomplete: () => binaryIncomplete,
     isOriginalIncomplete: () => originalJsonIncomplete,
     isIncomplete: (bodyFormat = null) => {
-      if (bodyFormat === 'json') return effectiveJsonIncomplete();
+      if (bodyFormat === 'json') return effectiveJson();
       if (bodyFormat === 'binary') return binaryIncomplete;
       if (typeof bodyFormat === 'string' && bodyFormat.length > 0) return false;
-      return effectiveJsonIncomplete() || binaryIncomplete;
+      return effectiveJson() || binaryIncomplete;
     },
     clearJson(notify = false) {
-      const prevJson = effectiveJsonIncomplete();
-      const prevBinary = binaryIncomplete;
-      loadMode = null;
-      jsonIncomplete = false;
-      notifyIfChanged(prevJson, prevBinary, notify);
+      track(() => {
+        loadMode = null;
+        jsonIncomplete = false;
+      }, notify);
     },
     clear(notify = false) {
       this.clearJson(notify);
     },
     clearBinary(notify = false) {
-      const prevJson = effectiveJsonIncomplete();
-      const prevBinary = binaryIncomplete;
-      binaryIncomplete = false;
-      notifyIfChanged(prevJson, prevBinary, notify);
+      track(() => { binaryIncomplete = false; }, notify);
     },
     beginLoad({ clearIncomplete = true, revert = false } = {}) {
-      const prevJson = effectiveJsonIncomplete();
-      const prevBinary = binaryIncomplete;
-      loadMode = revert ? 'revert' : (clearIncomplete ? 'clear' : 'preserve');
-      notifyIfChanged(prevJson, prevBinary, true);
+      track(() => { loadMode = revert ? 'revert' : (clearIncomplete ? 'clear' : 'preserve'); });
     },
     finishLoad(installed) {
-      const prevJson = effectiveJsonIncomplete();
-      const prevBinary = binaryIncomplete;
-      const mode = loadMode;
-      loadMode = null;
-      if (installed) {
-        if (mode === 'clear') {
+      track(() => {
+        if (installed && loadMode === 'clear') {
           originalJsonIncomplete = false;
           jsonIncomplete = false;
-        } else if (mode === 'revert') {
+        } else if (installed && loadMode === 'revert') {
           jsonIncomplete = originalJsonIncomplete;
         }
-      }
-      notifyIfChanged(prevJson, prevBinary, true);
+        loadMode = null;
+      });
     },
     failLoad() {
-      const prevJson = effectiveJsonIncomplete();
-      const prevBinary = binaryIncomplete;
-      loadMode = null;
-      notifyIfChanged(prevJson, prevBinary, true);
+      track(() => { loadMode = null; });
     },
   };
 }
+
+// --- Import dialog session and cross-tab transfer lock ------------------------------------------
 
 export function createPendingImportController() {
   let current = null;
@@ -1483,12 +972,12 @@ export function createPendingImportController() {
       return activeApply === null && id === requestId;
     },
     setReady(id, value) {
-      if (activeApply !== null || id !== requestId) return false;
+      if (!this.isCurrentSelection(id)) return false;
       current = { ...value, requestId: id };
       return true;
     },
     setFailed(id) {
-      if (activeApply !== null || id !== requestId) return false;
+      if (!this.isCurrentSelection(id)) return false;
       current = null;
       return true;
     },
@@ -1497,14 +986,9 @@ export function createPendingImportController() {
       current = null;
       activeApply = null;
     },
+    // A page entering the bfcache drops a queued apply, but never one whose commit already started.
     suspendActiveApply() {
-      if (activeApply === null) {
-        requestId += 1;
-        return null;
-      }
-      if (activeApply.commitStarted) {
-        return null;
-      }
+      if (activeApply?.commitStarted) return null;
       requestId += 1;
       const suspended = activeApply;
       activeApply = null;
@@ -1514,9 +998,8 @@ export function createPendingImportController() {
       if (activeApply !== null || !current) return null;
       requestId += 1;
       current.requestId = requestId;
-      const token = { pending: current, applyRequestId: requestId, mode, commitStarted: false };
-      activeApply = token;
-      return token;
+      activeApply = { pending: current, applyRequestId: requestId, mode, commitStarted: false };
+      return activeApply;
     },
     markCommitStarted(token) {
       if (!this.isCurrentApply(token)) return false;
@@ -1534,30 +1017,16 @@ export function createPendingImportController() {
     },
     finishApply(token, clearPending = false) {
       if (!token || activeApply !== token) return;
-      if (clearPending && current === token.pending) {
-        current = null;
-      }
+      if (clearPending && current === token.pending) current = null;
       activeApply = null;
     },
   };
 }
 
-export function computeCollectionFingerprints({ existingHistory = [], existingArchive = [] } = {}) {
-  const historyFingerprint = existingHistory
-    .map(entry => `${historyEntryId(entry)}:${typeof entry?.revision === 'string' ? entry.revision : ''}`)
-    .sort()
-    .join('\n');
-  const archiveFingerprint = sortArchiveEntries(existingArchive)
-    .map(entry => `${nonEmptyString(entry?.id) ?? nonEmptyString(entry?.uuid) ?? ''}:${typeof entry?.revision === 'string' ? entry.revision : ''}`)
-    .sort()
-    .join('\n');
-  return { historyFingerprint, archiveFingerprint };
-}
+const normalizeTransferKind = kind => (kind === 'import' || kind === 'export' ? kind : 'transfer');
 
-function normalizeTransferKind(kind) {
-  return kind === 'import' || kind === 'export' ? kind : 'transfer';
-}
-
+// Serializes imports and exports across tabs with Web Locks: holders take the main lock plus a
+// kind-tagged lock, and waiting tabs learn the kind from lock state or a BroadcastChannel hint.
 export function createTransferLockCoordinator({
   locks = globalThis.navigator?.locks ?? null,
   windowId = null,
@@ -1578,15 +1047,9 @@ export function createTransferLockCoordinator({
     onRemoteBusyChange(nextKind);
   };
 
-  const emitBroadcast = (active, kind = null) => {
-    if (typeof postMessage !== 'function') return;
+  const emitBroadcast = kind => {
     try {
-      postMessage({
-        type: 'transfer-state',
-        sender: windowId,
-        active: Boolean(active),
-        kind: active ? normalizeTransferKind(kind) : null,
-      });
+      postMessage?.({ type: 'transfer-state', sender: windowId, active: kind !== null, kind });
     } catch {
       // Best-effort cross-window notification only.
     }
@@ -1607,20 +1070,17 @@ export function createTransferLockCoordinator({
       setRemoteBusy(null);
       return null;
     }
-    const held = Array.isArray(snapshot?.held) ? snapshot.held : [];
-    const mainHeld = held.some(entry => entry?.name === TRANSFER_LOCK_NAME);
-    if (!mainHeld) {
+    const held = new Set((Array.isArray(snapshot?.held) ? snapshot.held : []).map(entry => entry?.name));
+    if (!held.has(TRANSFER_LOCK_NAME)) {
       lastBroadcastKind = null;
       setRemoteBusy(null);
       return null;
     }
-    let detectedKind = null;
-    if (held.some(entry => entry?.name === TRANSFER_LOCK_IMPORT_NAME)) detectedKind = 'import';
-    else if (held.some(entry => entry?.name === TRANSFER_LOCK_EXPORT_NAME)) detectedKind = 'export';
-    else detectedKind = lastBroadcastKind ?? 'transfer';
+    const detectedKind = held.has(TRANSFER_LOCK_IMPORT_NAME)
+      ? 'import'
+      : held.has(TRANSFER_LOCK_EXPORT_NAME) ? 'export' : (lastBroadcastKind ?? 'transfer');
     setRemoteBusy(detectedKind);
-
-    if (!waitingForRelease && typeof locks?.request === 'function') {
+    if (!waitingForRelease) {
       waitingForRelease = true;
       void locks.request(TRANSFER_LOCK_NAME, { mode: 'shared' }, () => {}).catch(() => {}).finally(() => {
         waitingForRelease = false;
@@ -1630,64 +1090,51 @@ export function createTransferLockCoordinator({
     return detectedKind;
   };
 
+  const runLocally = async (kind, work) => {
+    localCount += 1;
+    localKind = kind;
+    try {
+      return await work();
+    } finally {
+      localCount -= 1;
+      if (localCount === 0) localKind = null;
+    }
+  };
+
   const runExclusive = async (kind, work) => {
     const normalized = normalizeTransferKind(kind);
-    if (localCount > 0) {
+    invalid(localCount > 0, TRANSFER_BUSY_ERROR);
+    if (!hasWebLocks) return runLocally(normalized, work);
+    const requireLock = lock => {
+      if (lock) return;
+      void syncRemoteState();
       throw new Error(TRANSFER_BUSY_ERROR);
-    }
-    if (!hasWebLocks) {
-      localCount += 1;
-      localKind = normalized;
-      try {
-        return await work();
-      } finally {
-        localCount -= 1;
-        if (localCount === 0) localKind = null;
-      }
-    }
-
+    };
     const tagLock = normalized === 'import' ? TRANSFER_LOCK_IMPORT_NAME : TRANSFER_LOCK_EXPORT_NAME;
     return locks.request(TRANSFER_LOCK_NAME, { ifAvailable: true }, async lock => {
-      if (!lock) {
-        void syncRemoteState();
-        throw new Error(TRANSFER_BUSY_ERROR);
-      }
+      requireLock(lock);
       return locks.request(tagLock, { ifAvailable: true }, async tag => {
-        if (!tag) {
-          void syncRemoteState();
-          throw new Error(TRANSFER_BUSY_ERROR);
-        }
-        localCount += 1;
-        localKind = normalized;
-        lastBroadcastKind = null;
-        setRemoteBusy(null);
-        emitBroadcast(true, normalized);
+        requireLock(tag);
         try {
-          return await work();
+          return await runLocally(normalized, () => {
+            lastBroadcastKind = null;
+            setRemoteBusy(null);
+            emitBroadcast(normalized);
+            return work();
+          });
         } finally {
-          localCount -= 1;
-          if (localCount === 0) {
-            localKind = null;
-            emitBroadcast(false, null);
-          }
+          if (localCount === 0) emitBroadcast(null);
         }
       });
     });
   };
 
   const handleBroadcastMessage = data => {
-    if (!hasWebLocks || disposed || !data || data.type !== 'transfer-state') return;
+    if (!hasWebLocks || disposed || data?.type !== 'transfer-state' || localCount > 0) return;
     if (windowId != null && data.sender === windowId) return;
-    if (localCount > 0) return;
-    if (data.active) {
-      const nextKind = normalizeTransferKind(data.kind);
-      lastBroadcastKind = nextKind;
-      setRemoteBusy(nextKind);
-      void syncRemoteState();
-    } else {
-      lastBroadcastKind = null;
-      void syncRemoteState();
-    }
+    lastBroadcastKind = data.active ? normalizeTransferKind(data.kind) : null;
+    if (lastBroadcastKind) setRemoteBusy(lastBroadcastKind);
+    void syncRemoteState();
   };
 
   return {

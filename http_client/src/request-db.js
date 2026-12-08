@@ -33,6 +33,14 @@ export function formatStorageError(error, fallbackMessage = 'Browser storage err
   return normalized.message;
 }
 
+function closeQuietly(db) {
+  try {
+    db?.close();
+  } catch {
+    // Best-effort cleanup only.
+  }
+}
+
 export function openRequestDatabase(
   idbFactory = globalThis.indexedDB,
   { name = DB_NAME, version = DB_VERSION, blockedTimeoutMs = 5000, onClose = null } = {},
@@ -47,40 +55,19 @@ export function openRequestDatabase(
     let upgradeError = null;
     let request = null;
 
-    const closeLateConnection = () => {
-      const target = request;
-      if (target) target.onsuccess = null;
-      try {
-        target?.result?.close();
-      } catch {
-        // Best-effort cleanup only.
-      }
-    };
-
-    const cleanup = ({ preserveLateSuccessClose = false } = {}) => {
-      if (blockedTimer !== undefined) {
-        clearTimeout(blockedTimer);
-        blockedTimer = undefined;
-      }
+    const detachRequest = (onLateSuccess = null) => {
+      clearTimeout(blockedTimer);
       if (!request) return;
-      request.onupgradeneeded = null;
-      request.onsuccess = preserveLateSuccessClose ? closeLateConnection : null;
-      request.onerror = null;
-      request.onblocked = null;
+      request.onupgradeneeded = request.onerror = request.onblocked = null;
+      request.onsuccess = onLateSuccess;
     };
 
-    const failOpen = (error, options = {}) => {
+    // `closeLate` closes a connection that only opens after the blocked timeout gave up.
+    const failOpen = (error, { closeLate = false } = {}) => {
       if (settled) return;
       settled = true;
-      cleanup(options);
-      if (upgradedDb) {
-        try {
-          upgradedDb.close();
-        } catch {
-          // Best-effort cleanup only.
-        }
-        upgradedDb = null;
-      }
+      detachRequest(closeLate ? () => closeQuietly(request.result) : null);
+      closeQuietly(upgradedDb);
       reject(normalizeStorageError(error, 'Could not open browser storage.'));
     };
 
@@ -93,11 +80,10 @@ export function openRequestDatabase(
 
     request.onupgradeneeded = () => {
       try {
-        const db = request.result;
-        upgradedDb = db;
+        upgradedDb = request.result;
         for (const [storeName, keyPath] of STORE_KEY_PATHS) {
-          if (!db.objectStoreNames.contains(storeName)) {
-            db.createObjectStore(storeName, { keyPath });
+          if (!upgradedDb.objectStoreNames.contains(storeName)) {
+            upgradedDb.createObjectStore(storeName, { keyPath });
           }
         }
       } catch (error) {
@@ -113,9 +99,7 @@ export function openRequestDatabase(
     request.onblocked = () => {
       if (settled || blockedTimer !== undefined) return;
       blockedTimer = setTimeout(() => {
-        failOpen(new Error('Browser storage is blocked by another open tab.'), {
-          preserveLateSuccessClose: true,
-        });
+        failOpen(new Error('Browser storage is blocked by another open tab.'), { closeLate: true });
       }, blockedTimeoutMs);
     };
 
@@ -126,11 +110,7 @@ export function openRequestDatabase(
     request.onsuccess = () => {
       const db = request.result;
       if (settled) {
-        try {
-          db?.close();
-        } catch {
-          // Best-effort cleanup only.
-        }
+        closeQuietly(db);
         return;
       }
       if (upgradeError) {
@@ -138,18 +118,12 @@ export function openRequestDatabase(
         return;
       }
       settled = true;
-      cleanup();
+      detachRequest();
       db.onversionchange = () => {
-        try {
-          db.close();
-        } catch {
-          // Ignore close errors during version change.
-        }
+        closeQuietly(db);
         onClose?.('versionchange', db);
       };
-      db.onclose = () => {
-        onClose?.('close', db);
-      };
+      db.onclose = () => onClose?.('close', db);
       resolve(db);
     };
   });
@@ -167,12 +141,13 @@ function wrapIdbRequest(request, fallbackMessage, onError) {
 }
 
 function wrapObjectStore(store, onError) {
+  const wrap = (method, message) => (...args) => wrapIdbRequest(store[method](...args), message, onError);
   return {
-    get: key => wrapIdbRequest(store.get(key), 'Could not read from browser storage.', onError),
-    getAll: () => wrapIdbRequest(store.getAll(), 'Could not read from browser storage.', onError),
-    put: value => wrapIdbRequest(store.put(value), 'Could not write to browser storage.', onError),
-    delete: key => wrapIdbRequest(store.delete(key), 'Could not delete from browser storage.', onError),
-    clear: () => wrapIdbRequest(store.clear(), 'Could not clear browser storage.', onError),
+    get: wrap('get', 'Could not read from browser storage.'),
+    getAll: wrap('getAll', 'Could not read from browser storage.'),
+    put: wrap('put', 'Could not write to browser storage.'),
+    delete: wrap('delete', 'Could not delete from browser storage.'),
+    clear: wrap('clear', 'Could not clear browser storage.'),
   };
 }
 
@@ -205,13 +180,7 @@ export function createRequestDatabase({
   const close = async () => {
     const pending = dbPromise;
     dbPromise = null;
-    if (!pending) return;
-    try {
-      const db = await pending;
-      db.close();
-    } catch {
-      // Ignore close errors.
-    }
+    closeQuietly(await pending?.catch(() => null));
   };
 
   const runTransaction = async (storeNames, mode, executor) => {
@@ -224,11 +193,7 @@ export function createRequestDatabase({
       } catch (error) {
         if (error?.name === 'InvalidStateError' && attempt === 0) {
           dbPromise = null;
-          try {
-            db.close();
-          } catch {
-            // Ignore close errors.
-          }
+          closeQuietly(db);
           continue;
         }
         throw normalizeStorageError(error, 'Could not start storage transaction.');
@@ -239,43 +204,28 @@ export function createRequestDatabase({
         if (!firstRequestError) firstRequestError = error;
       };
 
+      // A settled promise ignores later resolve/reject calls, so the first transaction event wins.
       const txDone = new Promise((resolve, reject) => {
-        let settled = false;
-        tx.oncomplete = () => {
-          if (settled) return;
-          settled = true;
-          resolve();
-        };
-        tx.onerror = () => {
-          if (settled) return;
-          settled = true;
-          reject(normalizeStorageError(tx.error ?? firstRequestError, 'Browser storage transaction failed.'));
-        };
-        tx.onabort = () => {
-          if (settled) return;
-          settled = true;
-          reject(normalizeStorageError(tx.error ?? firstRequestError, 'Browser storage transaction was aborted.'));
-        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(normalizeStorageError(tx.error ?? firstRequestError, 'Browser storage transaction failed.'));
+        tx.onabort = () => reject(normalizeStorageError(tx.error ?? firstRequestError, 'Browser storage transaction was aborted.'));
       });
       txDone.catch(() => {});
 
-      const stores = {};
-      for (const storeName of names) {
-        stores[storeName] = wrapObjectStore(tx.objectStore(storeName), noteRequestError);
-      }
+      const stores = Object.fromEntries(names.map(storeName =>
+        [storeName, wrapObjectStore(tx.objectStore(storeName), noteRequestError)]));
 
       let result;
       try {
         result = await executor(stores, tx);
       } catch (error) {
-        const executorError = normalizeStorageError(error, 'Browser storage transaction failed.');
         try {
           tx.abort();
         } catch {
           // Ignore if transaction already committed or aborted.
         }
         await txDone.catch(() => {});
-        throw executorError;
+        throw normalizeStorageError(error, 'Browser storage transaction failed.');
       }
 
       await txDone;

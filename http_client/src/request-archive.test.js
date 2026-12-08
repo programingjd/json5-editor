@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  archiveRequest, attachmentToDataUrl, dataUrlToStoredAttachment, listArchivedRequests,
-  readArchive, readArchivedPreview, readArchivedRequest, removeArchivedRequest,
-  restoreBinaryFile, serializeBinaryFile, writeArchive,
+  archiveRequest, attachmentToDataUrl, dataUrlToStoredAttachment, listArchivedRequestsFromEntries,
+  readArchive, readArchivedPreviewFromEntries, readArchivedRequest, removeArchivedRequest,
+  restoreBinaryFile, serializeBinaryFile,
 } from './request-archive.js';
-import { STORE_HISTORY, createRequestDatabase } from './request-db.js';
+import { STORE_ARCHIVE, STORE_HISTORY, createRequestDatabase } from './request-db.js';
 import { createMemoryIndexedDB } from './test-idb.js';
+
+const writeArchive = (db, entries) => db.runTransaction([STORE_ARCHIVE], 'readwrite', async stores => {
+  for (const [index, entry] of entries.entries()) await stores.archive.put({ order: index + 1, ...entry });
+});
+const listArchivedRequests = async db => listArchivedRequestsFromEntries(await readArchive(db));
+const readArchivedPreview = async (db, id, revision) => readArchivedPreviewFromEntries(await readArchive(db), id, revision);
 
 test('rearchiving a restored request adds a new entry and preserves the original', async () => {
   const idb = createMemoryIndexedDB();

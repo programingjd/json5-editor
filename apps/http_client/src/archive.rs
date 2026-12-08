@@ -471,8 +471,12 @@ impl SavedRequestsPane {
         self.search.as_mut()
     }
 
+    fn is_busy(&self) -> bool {
+        self.restoring || self.deleting || self.exporting
+    }
+
     fn run_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.deleting || self.exporting || self.restoring {
+        if self.is_busy() {
             return;
         }
         let Some(search) = &mut self.search else {
@@ -575,7 +579,7 @@ impl SavedRequestsPane {
     }
 
     fn export_results(&mut self, cx: &mut Context<Self>) {
-        if self.exporting || self.restoring || self.deleting || self.entries.is_empty() {
+        if self.is_busy() || self.entries.is_empty() {
             return;
         }
         let Some(search_id) = self.last_search_id else {
@@ -659,8 +663,7 @@ impl SavedRequestsPane {
         } else {
             format!("{count} results")
         };
-        let busy =
-            self.restoring || self.deleting || self.exporting || self.confirm_delete.is_some();
+        let busy = self.is_busy() || self.confirm_delete.is_some();
         div()
             .flex()
             .flex_none()
@@ -741,7 +744,7 @@ impl SavedRequestsPane {
     }
 
     fn restore(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.deleting || self.restoring || self.exporting {
+        if self.is_busy() {
             return;
         }
         let (list, source_id, open_tab, expected_revision) = self.entry_target(id);
@@ -762,7 +765,7 @@ impl SavedRequestsPane {
     }
 
     fn delete(&mut self, id: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        if self.deleting || self.restoring || self.exporting {
+        if self.is_busy() {
             return;
         }
         let Some((confirm_id, confirmed_revision)) = self.confirm_delete.as_ref() else {
@@ -857,8 +860,7 @@ impl SavedRequestsPane {
             .confirm_delete
             .as_ref()
             .is_some_and(|(confirm_id, _)| confirm_id == &id);
-        let busy =
-            self.restoring || self.deleting || self.exporting || self.confirm_delete.is_some();
+        let busy = self.is_busy() || self.confirm_delete.is_some();
         let open_history_tab = entry.open_history_tab_id().is_some();
         let restore_label = if open_history_tab {
             "Switch to open tab"
@@ -1219,12 +1221,7 @@ impl Render for SavedRequestsPane {
                                 Icon::default()
                                     .data(include_bytes!("../../../assets/icons/search.svg")),
                             )
-                            .disabled(
-                                self.restoring
-                                    || self.deleting
-                                    || self.exporting
-                                    || self.confirm_delete.is_some(),
-                            )
+                            .disabled(self.is_busy() || self.confirm_delete.is_some())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.run_search(window, cx)),
                             ),

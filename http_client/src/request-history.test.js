@@ -1,19 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DB_NAME, STORE_HISTORY, createRequestDatabase } from './request-db.js';
+import { removeArchivedRequest } from './request-archive.js';
+import { DB_NAME, STORE_ARCHIVE, STORE_HISTORY } from './request-db.js';
 import {
   ACTIVE_WINDOW_REFRESH_MS,
   ACTIVE_WINDOW_TTL_MS,
   clearOrphanedCloseTokens,
-  clearSharedHistoryArchiveId,
   closeSharedHistoryTab,
-  deleteOpenTabsSnapshot,
   deleteOpenTabsSnapshotIfInactive,
   historyEntryId,
   historyRequestPreview,
   inferIncompleteParts,
   isActiveFormatIncomplete,
-  isClosedTab,
   isWindowActive,
   markSharedHistoryCloseFailed,
   markWindowActive,
@@ -33,40 +31,27 @@ import {
   releaseWindowHistory,
   removeSharedHistory,
   syncSharedRunHistory,
-  tabHasRestoredIncompleteBody,
   tabRestoredIncompleteParts,
   transferOrRemoveRestoredHistory,
   upsertSharedRunHistory,
   visibleSharedHistory,
   writeOpenTabsSnapshot,
-  writeSharedHistoryStrict,
 } from './request-history.js';
 import {
   EXPORT_FORMAT,
   EXPORT_VERSION,
-  INCOMPLETE_BODY_HISTORY_ERROR,
   RECOVERED_INCOMPLETE_HISTORY_ERROR,
-  applyImportData,
-  buildExportPayload,
-  classifyHistoryReopen,
   commitImportToDatabase,
   createIncompleteBodyTracker,
   exportEntriesToPayload,
   findAffectedCloseFailure,
   parseImportPayload,
-  prepareClosedHistoryForSearch,
   resolveArchiveBody,
   resolveSearchTabSnapshot,
-  selectSearchSnapshotForExport,
 } from './request-transfer.js';
-import { searchRequests } from './request-search.js';
-import { createMemoryIndexedDB } from './test-idb.js';
+import { createTestDatabase as makeDb, seedHistory } from './test-idb.js';
 
 const day = 86_400_000;
-const makeDb = (options = {}) => {
-  const idb = createMemoryIndexedDB(options);
-  return { idb, db: createRequestDatabase({ idbFactory: idb }) };
-};
 
 test('the history preview uses the selected body format and the saved header rows', () => {
   const base = {
@@ -150,14 +135,15 @@ test('shared history isolates entries from open tabs, clears deleted archives, a
   assert.equal(pickUnusedTabId(tabBSession, history[1].id), 2);
   assert.equal(pickUnusedTabId({ active_tab: 0, next_tab_id: 1, tabs: [] }, 0), 0);
 
-  await clearSharedHistoryArchiveId(db, 'arch-1', policy);
+  await db.runTransaction([STORE_ARCHIVE], 'readwrite', stores => stores.archive.put({ id: 'arch-1', request: {} }));
+  await removeArchivedRequest(db, 'arch-1');
   assert.equal(
     (await readSharedHistory(db)).find(e => e.name === 'Closed from A').archive_id,
     undefined,
   );
 
   const bEntry = history.find(e => e.name === 'Closed from B');
-  await removeSharedHistory(db, historyEntryId(bEntry), policy);
+  await removeSharedHistory(db, historyEntryId(bEntry));
   assert.deepEqual((await readSharedHistory(db)).map(e => e.name), ['Closed from A']);
   assert.deepEqual(tabBSession.tabs.map(t => t.name), ['Tab B 0', 'Tab B 1']);
 
@@ -166,21 +152,20 @@ test('shared history isolates entries from open tabs, clears deleted archives, a
   idb.setFailRead(null);
 });
 
-test('writeOpenTabsSnapshot omits Blob attachments when IDB hits quota and marks those tabs incomplete', async () => {
-  const { db } = makeDb({ quotaBytes: 500 });
+test('writeOpenTabsSnapshot fails strictly on quota and inactive snapshots are pruned', async () => {
+  const { idb, db } = makeDb({ quotaBytes: 500 });
   const bigBlob = new Blob([new Uint8Array(1000)], { type: 'application/octet-stream' });
   const tabWithAttachment = { id: 0, attachment: { name: 'big.bin', type: 'application/octet-stream', last_modified: 1000, blob: bigBlob } };
   const plainTab = { id: 1, name: 'Plain' };
 
-  const result = await writeOpenTabsSnapshot(db, 'win-q', { active_tab: 0, tabs: [tabWithAttachment, plainTab] }, [], 1000);
-  assert.equal(result.omittedAttachments, true);
-  const stored = await readOpenTabsSnapshot(db, 'win-q');
-  assert.equal(stored.tabs[0].attachment, undefined);
-  assert.equal(stored.tabs[0].incomplete_body, true);
-  assert.deepEqual(stored.tabs[0].incomplete_parts, ['binary']);
-  assert.deepEqual(tabRestoredIncompleteParts(stored.tabs[0]), { json: false, binary: true });
-  assert.equal(tabHasRestoredIncompleteBody(stored.tabs[0]), true);
-  assert.equal(stored.tabs[1].incomplete_body, undefined);
+  await assert.rejects(
+    writeOpenTabsSnapshot(db, 'win-q', { active_tab: 0, tabs: [tabWithAttachment, plainTab] }, [], 1000),
+    error => error.name === 'QuotaExceededError',
+  );
+  assert.equal(await readOpenTabsSnapshot(db, 'win-q'), undefined);
+  idb.setQuota(Infinity);
+  await writeOpenTabsSnapshot(db, 'win-q', { active_tab: 0, tabs: [plainTab] }, [], 1000);
+  assert.deepEqual(tabRestoredIncompleteParts({ ...plainTab, incomplete_parts: ['binary'] }), { json: false, binary: true });
 
   // Deleting & pruning inactive open_tabs cleans stale crashed snapshots while keeping active ones.
   await writeOpenTabsSnapshot(db, 'win-active', { active_tab: 0, tabs: [plainTab] }, [], 1000 + 9 * day);
@@ -189,8 +174,6 @@ test('writeOpenTabsSnapshot omits Blob attachments when IDB hits quota and marks
   assert.deepEqual(pruned, ['win-q']);
   assert.equal(await readOpenTabsSnapshot(db, 'win-q'), undefined);
   assert.equal((await readOpenTabsSnapshot(db, 'win-active')).tabs.length, 1);
-  await deleteOpenTabsSnapshot(db, 'win-active');
-  assert.equal(await readOpenTabsSnapshot(db, 'win-active'), undefined);
 });
 
 test('run open tabs participate in other windows history without duplicating locally and persist on close', async () => {
@@ -232,17 +215,17 @@ test('run open tabs participate in other windows history without duplicating loc
   assert.equal(afterSync[0].json_body, '{"v":2}');
   assert.equal(afterSync[0].closed_at, 2000);
 
-  await releaseWindowHistory(db, winA, policy);
+  await releaseWindowHistory(db, winA);
   const afterRelease = await readSharedHistory(db);
   assert.equal(afterRelease[0].active_in_window, false);
   assert.deepEqual(visibleSharedHistory(afterRelease, winB, new Set()).map(e => e.json_body), ['{"v":2}']);
 
   const winA2 = 'window-a-reloaded';
-  await reclaimWindowHistory(db, winA, winA2, new Set([0]), policy);
+  await reclaimWindowHistory(db, winA, winA2, new Set([0]));
   assert.deepEqual(visibleSharedHistory(await readSharedHistory(db), winA2, new Set([0])), []);
   assert.equal(visibleSharedHistory(await readSharedHistory(db), winB, new Set()).length, 1);
 
-  await reclaimWindowHistory(db, winA2, winB, new Set([0]), policy);
+  await reclaimWindowHistory(db, winA2, winB, new Set([0]));
   assert.equal((await readSharedHistory(db))[0].owner_window_id, winA2);
 
   await closeSharedHistoryTab(db, { ...runTab, name: 'Closed version', closed_at: 3000 }, winA2, policy);
@@ -252,11 +235,11 @@ test('run open tabs participate in other windows history without duplicating loc
   assert.equal(visibleSharedHistory(afterInternalClose, winA2, new Set()).length, 1);
 
   const id = historyEntryId(afterInternalClose[0]);
-  await transferOrRemoveRestoredHistory(db, id, 2, winB, true, policy);
+  await transferOrRemoveRestoredHistory(db, id, { tabId: 2, windowId: winB, hasBeenRun: true });
   assert.deepEqual(visibleSharedHistory(await readSharedHistory(db), winB, new Set([0, 2])), []);
   assert.equal(visibleSharedHistory(await readSharedHistory(db), winC, new Set()).length, 1);
 
-  await removeSharedHistory(db, id, policy);
+  await removeSharedHistory(db, id);
   await syncSharedRunHistory(db, [{ ...runTab, id: 2 }], winB, policy);
   assert.equal((await readSharedHistory(db)).length, 0);
 });
@@ -283,13 +266,13 @@ test('open-tab uuid propagates through run history, close, restore, and visibleS
   stored = await readSharedHistory(db);
   assert.equal(stored[0].active_in_window, undefined);
 
-  await transferOrRemoveRestoredHistory(db, tabUuid, 3, 'win-b', true, policy);
+  await transferOrRemoveRestoredHistory(db, tabUuid, { tabId: 3, windowId: 'win-b', hasBeenRun: true });
   stored = await readSharedHistory(db);
   assert.equal(stored[0].owner_tab_id, 3);
   assert.equal(stored[0].owner_window_id, 'win-b');
 
-  await releaseWindowHistory(db, 'win-b', policy);
-  await reclaimWindowHistory(db, 'win-b', 'win-b2', new Set(), policy);
+  await releaseWindowHistory(db, 'win-b');
+  await reclaimWindowHistory(db, 'win-b', 'win-b2', new Set());
   const collidingClose = await closeSharedHistoryTab(db, {
     id: 0,
     uuid: tabUuid,
@@ -309,14 +292,14 @@ test('cross-window import and run/close never overwrite unowned inactive duplica
   const policy = { mode: 'entries', entries: 20 };
   const sharedUuid = '00000000-0000-4000-8000-0000000000aa';
 
-  await writeSharedHistoryStrict(db, [{
+  await seedHistory(db, [{
     id: 0,
     uuid: sharedUuid,
     history_id: sharedUuid,
     name: 'Imported or reopened in B',
     closed_at: 1000,
     request: { method: 'GET', url: 'https://api.example/unsaved' },
-  }], policy, 1000);
+  }]);
 
   const ran = await upsertSharedRunHistory(db, {
     id: 3,
@@ -341,22 +324,7 @@ test('cross-window import and run/close never overwrite unowned inactive duplica
   assert.equal(stored.find(entry => historyEntryId(entry) === ran.entryId).name, 'Closed in win-a');
 });
 
-test('writeSharedHistoryStrict and strict patches fail on QuotaExceededError without silent eviction', async () => {
-  const { idb, db } = makeDb();
-  const policy = { mode: 'entries', entries: 10 };
-  const existingUuid = '00000000-0000-4000-8000-0000000000b1';
-  await writeSharedHistoryStrict(db, [{ id: 1, uuid: existingUuid, history_id: existingUuid, closed_at: 10, request: { method: 'GET', url: 'https://old' } }], policy, 100);
-
-  idb.setQuota(10);
-  await assert.rejects(
-    writeSharedHistoryStrict(db, [{ id: 2, uuid: '00000000-0000-4000-8000-0000000000b2', history_id: '00000000-0000-4000-8000-0000000000b2', closed_at: 20, request: { method: 'GET', url: 'https://new' } }], policy, 100),
-    error => error.name === 'QuotaExceededError',
-  );
-  idb.setQuota(Infinity);
-  assert.deepEqual((await readSharedHistory(db)).map(e => e.uuid), [existingUuid]);
-});
-
-test('patchSharedHistoryEntryWithRevision fills Blob attachment and respects active rows and strict vs evicting quota', async () => {
+test('patchSharedHistoryEntryWithRevision fills Blob attachment, respects active rows, and fails strictly on quota', async () => {
   const { idb, db } = makeDb();
   const policy = { mode: 'entries', entries: 20 };
   const sharedUuid = '00000000-0000-4000-8000-0000000000bb';
@@ -401,7 +369,6 @@ test('patchSharedHistoryEntryWithRevision fills Blob attachment and respects act
   assert.equal((await patchSharedHistoryEntryWithRevision(db, closed.entryId, { attachment: secondAttachment })).patched, false);
   assert.equal((await readSharedHistory(db)).find(e => e.uuid === closed.entryId).attachment.name, 'first.bin');
 
-  // Strict mode rejects on quota without evicting.
   idb.setQuota(10);
   await assert.rejects(
     patchSharedHistoryEntryWithRevision(db, closed.entryId, { json_body: '{"updated":true}' }),
@@ -409,62 +376,6 @@ test('patchSharedHistoryEntryWithRevision fills Blob attachment and respects act
   );
   idb.setQuota(Infinity);
   assert.equal((await readSharedHistory(db)).find(e => e.uuid === closed.entryId).json_body, '{"ready":true}');
-});
-
-test('patchSharedHistoryEntryWithRevision with allowEvictOnQuota evicts older history instead of leaving active attachment incomplete', async () => {
-  const { idb, db } = makeDb();
-  const policy = { mode: 'entries', entries: 20 };
-  const olderUuid = '00000000-0000-4000-8000-000000000251';
-  const targetUuid = '00000000-0000-4000-8000-000000000252';
-  const bigAttachment = {
-    name: 'large.bin',
-    type: 'application/octet-stream',
-    last_modified: 1000,
-    blob: new Blob([new Uint8Array(1000)], { type: 'application/octet-stream' }),
-    blob_id: 'blob-large',
-  };
-
-  await closeSharedHistoryTab(db, {
-    id: 0,
-    uuid: olderUuid,
-    history_id: olderUuid,
-    closed_at: 1000,
-    json_body: `{"older":"${'a'.repeat(800)}"}`,
-    request: { method: 'GET', url: 'https://api.example/older', body_format: 'json', headers: { rows: [] }, last_run_at: 1000 },
-  }, 'win-a', policy);
-
-  await closeSharedHistoryTab(db, {
-    id: 1,
-    uuid: targetUuid,
-    history_id: targetUuid,
-    close_token: 'tok-evict-patch',
-    incomplete_parts: ['binary'],
-    closed_at: 2000,
-    json_body: '',
-    request: { method: 'POST', url: 'https://api.example/bin', body_format: 'binary', headers: { rows: [] }, last_run_at: 2000 },
-  }, 'win-a', policy);
-
-  // Measure target-only patched size; allow target + attachment while rejecting older + target + attachment.
-  const singleEntryEstimate = 1800;
-  idb.setQuota(singleEntryEstimate);
-
-  const patched = await patchSharedHistoryEntryWithRevision(
-    db,
-    targetUuid,
-    { attachment: bigAttachment },
-    'tok-evict-patch',
-    null,
-    [],
-    policy,
-    { allowEvictOnQuota: true },
-  );
-  assert.equal(patched.patched, true);
-  const stored = await readSharedHistory(db);
-  assert.equal(stored.length, 1);
-  assert.equal(stored[0].uuid, targetUuid);
-  assert.equal(stored[0].attachment.blob.size, 1000);
-  assert.equal(stored[0].close_token, undefined);
-  assert.equal(stored[0].incomplete_close, undefined);
 });
 
 test('reconcileRestoredTabUuids and history writes avoid active cross-window uuid collisions', async () => {
@@ -506,12 +417,12 @@ test('reconcileRestoredTabUuids and history writes avoid active cross-window uui
   assert.equal(visible.length, 3);
   assert.equal(new Set(visible.map(historyEntryId)).size, 3);
 
-  await releaseWindowHistory(db, 'win-a', policy);
+  await releaseWindowHistory(db, 'win-a');
   const reloadedTabs = reconcileRestoredTabUuids([{ id: 0 }], await readSharedHistory(db), 'win-a');
   assert.equal(reloadedTabs[0].uuid, sharedUuid);
 });
 
-test('writeSharedHistoryStrict and pruneClosedTabs accept explicit now clock for day retention', async () => {
+test('pruneSharedHistory and pruneClosedTabs accept explicit now clock for day retention', async () => {
   const { db } = makeDb();
   const policy = { mode: 'days', days: 1 };
   const baseNow = 100 * day;
@@ -522,9 +433,11 @@ test('writeSharedHistoryStrict and pruneClosedTabs accept explicit now clock for
     closed_at: baseNow - day + 1,
     request: { method: 'GET', url: 'https://api.example/boundary' },
   };
-  const sharedResult = await writeSharedHistoryStrict(db, [boundaryEntry], policy, baseNow);
-  assert.equal(sharedResult.retained.length, 1);
-  assert.equal((await readSharedHistory(db)).length, 1);
+  await seedHistory(db, [boundaryEntry]);
+  assert.equal(pruneClosedTabs([boundaryEntry], policy, baseNow).length, 1);
+  assert.equal((await pruneSharedHistory(db, policy, baseNow)).retained.length, 1);
+  assert.equal((await pruneSharedHistory(db, policy, baseNow + day)).retained.length, 0);
+  assert.equal((await readSharedHistory(db)).length, 0);
 });
 
 test('active-window tracking detects never-run duplicated browser tabs while reload preserves uuids', async () => {
@@ -591,21 +504,21 @@ test('transferOrRemoveRestoredHistory skips entries replaced concurrently, handl
     closed_at: 2000,
     request: { method: 'GET', url: 'https://api.example/new' },
   };
-  await writeSharedHistoryStrict(db, [replacement], policy, 2000);
+  await seedHistory(db, [replacement]);
 
-  const staleRunResult = await transferOrRemoveRestoredHistory(db, uuid, 1, 'win-a', true, policy, JSON.stringify(original));
+  const staleRunResult = await transferOrRemoveRestoredHistory(db, uuid, { tabId: 1, windowId: 'win-a', hasBeenRun: true, expectedEntryJson: JSON.stringify(original) });
   assert.equal(staleRunResult.matched, false);
   assert.equal((await readSharedHistory(db))[0].json_body, '{"replacement":true}');
 
   const currentRow = (await readSharedHistory(db))[0];
   idb.setQuota(10);
   await assert.rejects(
-    transferOrRemoveRestoredHistory(db, uuid, 1, 'win-a-long', true, policy, JSON.stringify(currentRow), currentRow.revision),
+    transferOrRemoveRestoredHistory(db, uuid, { tabId: 1, windowId: 'win-a-long', hasBeenRun: true, expectedEntryJson: JSON.stringify(currentRow), expectedRevision: currentRow.revision }),
     error => error.name === 'QuotaExceededError',
   );
   idb.setQuota(Infinity);
 
-  const matchedResult = await transferOrRemoveRestoredHistory(db, uuid, 2, 'win-a', false, policy, JSON.stringify(currentRow), currentRow.revision);
+  const matchedResult = await transferOrRemoveRestoredHistory(db, uuid, { tabId: 2, windowId: 'win-a', hasBeenRun: false, expectedEntryJson: JSON.stringify(currentRow), expectedRevision: currentRow.revision });
   assert.equal(matchedResult.matched, true);
   assert.equal((await readSharedHistory(db)).length, 0);
   assert.equal(pickUnusedTabId({ active_tab: 0, next_tab_id: 4, tabs: [{ id: 0 }, { id: 2 }] }), 4);
@@ -660,7 +573,7 @@ test('history writes stamp distinct revisions, reject byte-identical reimports, 
   const replacementRow = (await readSharedHistory(db))[0];
   assert.notEqual(replacementRow.revision, initialRow.revision);
 
-  const staleAttempt = await transferOrRemoveRestoredHistory(db, uuid, 1, 'win-b', true, policy, initialExpectedJson, initialRow.revision);
+  const staleAttempt = await transferOrRemoveRestoredHistory(db, uuid, { tabId: 1, windowId: 'win-b', hasBeenRun: true, expectedEntryJson: initialExpectedJson, expectedRevision: initialRow.revision });
   assert.equal(staleAttempt.matched, false);
 
   // Concurrent import + upsertSharedRunHistory both preserve their rows via IDB transactions.
@@ -704,16 +617,17 @@ test('removeSharedHistory, close transitions, and intervening archive unlinks tr
     json_body: '',
   }, 'win-a', policy);
 
-  await clearSharedHistoryArchiveId(db, 'arch-1', policy);
+  await db.runTransaction([STORE_ARCHIVE], 'readwrite', stores => stores.archive.put({ id: 'arch-1', request: {} }));
+  await removeArchivedRequest(db, 'arch-1');
   const intermediateRev = (await readSharedHistory(db))[0].revision;
   assert.notEqual(intermediateRev, stored.revision);
 
   const patched = await patchSharedHistoryEntryWithRevision(db, uuid, { json_body: '{"restored":true}' }, closeToken, toRevision);
   assert.deepEqual(patched, { patched: true, fromRevision: intermediateRev, toRevision });
 
-  assert.equal((await removeSharedHistory(db, uuid, policy, stored.revision)).matched, false);
-  assert.equal((await removeSharedHistory(db, uuid, policy, '')).matched, false);
-  assert.equal((await removeSharedHistory(db, uuid, policy, toRevision)).matched, true);
+  assert.equal((await removeSharedHistory(db, uuid, stored.revision)).matched, false);
+  assert.equal((await removeSharedHistory(db, uuid, '')).matched, false);
+  assert.equal((await removeSharedHistory(db, uuid, toRevision)).matched, true);
   assert.equal((await readSharedHistory(db)).length, 0);
 });
 
@@ -723,7 +637,7 @@ test('reconcileLiveTabUuids updates displaced open-tab UUIDs for live sent tabs 
   const inactiveUuid = '00000000-0000-4000-8000-0000000000b1';
   const sampleReq = { method: 'POST', url: 'https://api.example/reopened', body_format: 'json', headers: { rows: [] }, last_run_at: 2000 };
 
-  await writeSharedHistoryStrict(db, [{
+  await seedHistory(db, [{
     id: 0,
     uuid: inactiveUuid,
     history_id: inactiveUuid,
@@ -732,7 +646,7 @@ test('reconcileLiveTabUuids updates displaced open-tab UUIDs for live sent tabs 
     closed_at: 2000,
     request: sampleReq,
     json_body: '{"from":"B"}',
-  }], policy, 2000);
+  }]);
 
   const resumedOpenInA = [{ id: 0, uuid: inactiveUuid, name: 'A open copy', color: 0, request: sampleReq, json_body: '{"from":"A"}' }];
   const remint = reconcileLiveTabUuids(resumedOpenInA, await readSharedHistory(db), 'win-a');
@@ -793,9 +707,9 @@ test('inactive window recovery, recoverPendingCloseTab, and clearOrphanedCloseTo
   }, 'win-dead', policy);
 
   // While win-dead is active, clearOrphanedCloseTokens preserves tok-orphan.
-  assert.deepEqual((await clearOrphanedCloseTokens(db, policy, 1500)).healed, []);
+  assert.deepEqual((await clearOrphanedCloseTokens(db, 1500)).healed, []);
   await markWindowInactive(db, 'win-dead');
-  const cleared = await clearOrphanedCloseTokens(db, policy, 2000);
+  const cleared = await clearOrphanedCloseTokens(db, 2000);
   assert.equal(cleared.healed.length, 1);
   assert.equal(cleared.healed[0].id, uuidOrphan);
   const orphanRow = (await readSharedHistory(db)).find(item => item.uuid === uuidOrphan);
@@ -879,7 +793,7 @@ test('markSharedHistoryCloseFailed and incomplete_parts persist per-part incompl
 
   // Repairing attachment in active row clears incomplete state.
   const repairedBlob = new Blob([new Uint8Array([1, 2, 3])], { type: 'application/octet-stream' });
-  await transferOrRemoveRestoredHistory(db, uuidFailed, 4, 'win-b', true, policy, JSON.stringify(failedRow), failedRow.revision);
+  await transferOrRemoveRestoredHistory(db, uuidFailed, { tabId: 4, windowId: 'win-b', hasBeenRun: true, expectedEntryJson: JSON.stringify(failedRow), expectedRevision: failedRow.revision });
   await syncSharedRunHistory(db, [{
     id: 4,
     uuid: uuidFailed,
@@ -891,19 +805,9 @@ test('markSharedHistoryCloseFailed and incomplete_parts persist per-part incompl
   assert.equal(findAffectedCloseFailure([repaired]), null);
 });
 
-test('closeSharedHistoryTab strips large inactive JSON draft instead of dropping the row under tight quota, allowing pending binary patch to commit', async () => {
+test('closeSharedHistoryTab fails strictly on quota without wiping history', async () => {
   const { idb, db } = makeDb();
   const existingUuid = '00000000-0000-4000-8000-000000000241';
-  const targetUuid = '00000000-0000-4000-8000-000000000242';
-  const thirdUuid = '00000000-0000-4000-8000-000000000243';
-  const staleJson = `{"stale":"${'s'.repeat(1000)}"}`;
-  const binaryAttachment = {
-    name: 'upload.bin',
-    type: 'application/octet-stream',
-    last_modified: 1000,
-    blob: new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'application/octet-stream' }),
-    blob_id: 'bin-1',
-  };
   const policy = { mode: 'entries', entries: 20 };
 
   await closeSharedHistoryTab(db, {
@@ -915,61 +819,20 @@ test('closeSharedHistoryTab strips large inactive JSON draft instead of dropping
     request: { method: 'GET', url: 'https://api.example/old', body_format: 'json', headers: { rows: [] } },
   }, 'win-a', policy);
 
-  // Set quota so unstripped target (carrying staleJson) fails even alone, while stripped target + attachment fits.
-  idb.setQuota(750);
-
-  const closed = await closeSharedHistoryTab(db, {
-    id: 1,
-    uuid: targetUuid,
-    history_id: targetUuid,
-    close_token: 'tok-strip-quota',
-    incomplete_parts: ['binary'],
-    closed_at: 2000,
-    json_body: staleJson,
-    request: { method: 'POST', url: 'https://api.example/bin', body_format: 'binary', headers: { rows: [] } },
-  }, 'win-a', policy);
-  assert.equal(closed.entryId, targetUuid);
-  const provisional = await readSharedHistory(db);
-  assert.equal(provisional.length, 1);
-  assert.equal(historyEntryId(provisional[0]), targetUuid);
-  assert.equal(provisional[0].json_body, '');
-  assert.deepEqual(provisional[0].incomplete_parts, ['json', 'binary']);
-
-  const patched = await patchSharedHistoryEntryWithRevision(
-    db,
-    targetUuid,
-    { attachment: binaryAttachment },
-    'tok-strip-quota',
-    null,
-    [],
-    policy,
-    { allowEvictOnQuota: true },
-  );
-  assert.equal(patched.patched, true);
-  const stored = (await readSharedHistory(db))[0];
-  assert.equal(stored.attachment.blob.size, 4);
-  assert.equal(stored.json_body, '');
-  assert.equal(stored.close_token, undefined);
-  assert.equal(stored.incomplete_close, undefined);
-  assert.deepEqual(stored.incomplete_parts, ['json']);
-
-  // If even the stripped target row exceeds quota, closeSharedHistoryTab throws QuotaExceededError without wiping history.
-  const beforeTinyQuota = idb.getStoreSnapshot(DB_NAME, STORE_HISTORY);
   idb.setQuota(20);
   await assert.rejects(
     closeSharedHistoryTab(db, {
-      id: 2,
-      uuid: thirdUuid,
-      history_id: thirdUuid,
+      id: 1,
+      uuid: '00000000-0000-4000-8000-000000000243',
       close_token: 'tok-tiny',
       incomplete_parts: ['binary'],
       closed_at: 3000,
-      json_body: staleJson,
+      json_body: `{"stale":"${'s'.repeat(1000)}"}`,
       request: { method: 'POST', url: 'https://api.example/tiny', body_format: 'binary', headers: { rows: [] } },
     }, 'win-a', policy),
     error => error.name === 'QuotaExceededError',
   );
-  assert.equal(idb.getStoreSnapshot(DB_NAME, STORE_HISTORY).length, beforeTinyQuota.length);
+  assert.deepEqual(idb.getStoreSnapshot(DB_NAME, STORE_HISTORY).map(historyEntryId), [existingUuid]);
 });
 
 test('pruneSharedHistory prunes atomically without deleting concurrent saves from another window', async () => {
@@ -1010,10 +873,10 @@ test('pruneSharedHistory prunes atomically without deleting concurrent saves fro
   ]);
   const storedIds = (await readSharedHistory(db)).map(e => e.uuid);
   assert.ok(storedIds.includes(concurrentUuid));
-  assert.equal(pruned.droppedForSpace, 0);
+  assert.ok(pruned.retained.length <= 2);
 });
 
-test('upsertSharedRunHistory refuses quota eviction while closeSharedHistoryTab never evicts another live window row', async () => {
+test('upsertSharedRunHistory and closeSharedHistoryTab fail strictly on quota without evicting rows', async () => {
   const { idb, db } = makeDb();
   const policy = { mode: 'entries', entries: 20 };
   const liveOtherUuid = '00000000-0000-4000-8000-000000000311';
@@ -1058,19 +921,16 @@ test('upsertSharedRunHistory refuses quota eviction while closeSharedHistoryTab 
   const afterFailedSend = (await readSharedHistory(db)).map(e => e.uuid);
   assert.deepEqual(afterFailedSend.sort(), [liveOtherUuid, closedOldUuid].sort());
 
-  // Closing a tab under quota evicts closedOldUuid, yet keeps liveOtherUuid intact (and fails if liveOther + target exceeds quota).
   idb.setQuota(bytesBeforeSend);
-  const closedOk = await closeSharedHistoryTab(db, {
+  await assert.rejects(closeSharedHistoryTab(db, {
     id: 3,
     uuid: closeTargetUuid,
     history_id: closeTargetUuid,
     closed_at: 3000,
     json_body: '{"compact":true}',
     request: { method: 'POST', url: 'https://api.example/close', body_format: 'json', headers: { rows: [] }, last_run_at: 3000 },
-  }, 'win-a', policy, 3000);
-  assert.equal(closedOk.entryId, closeTargetUuid);
-  const afterCloseUuids = (await readSharedHistory(db)).map(e => e.uuid).sort();
-  assert.deepEqual(afterCloseUuids, [liveOtherUuid, closeTargetUuid].sort());
+  }, 'win-a', policy, 3000), error => error.name === 'QuotaExceededError');
+  assert.deepEqual((await readSharedHistory(db)).map(e => e.uuid).sort(), [liveOtherUuid, closedOldUuid].sort());
 });
 
 test('reclaimWindowHistory and deleteOpenTabsSnapshotIfInactive guard against active window heartbeats inside IDB transactions', async () => {
@@ -1088,7 +948,7 @@ test('reclaimWindowHistory and deleteOpenTabsSnapshotIfInactive guard against ac
   await writeOpenTabsSnapshot(db, 'win-prev', { active_tab: 0, tabs: [{ id: 0, name: 'Prev tab' }] }, [], now);
 
   // While win-prev has a fresh heartbeat, another window must not reclaim its history or delete its open_tabs snapshot.
-  const skippedReclaim = await reclaimWindowHistory(db, 'win-prev', 'win-new', new Set([0]), policy, true, now + 100);
+  const skippedReclaim = await reclaimWindowHistory(db, 'win-prev', 'win-new', new Set([0]), true, now + 100);
   assert.equal(skippedReclaim.changed, false);
   assert.equal(skippedReclaim.skippedActiveWindow, true);
   assert.equal((await readSharedHistory(db))[0].owner_window_id, 'win-prev');
@@ -1098,12 +958,12 @@ test('reclaimWindowHistory and deleteOpenTabsSnapshotIfInactive guard against ac
   assert.ok(await readOpenTabsSnapshot(db, 'win-prev'));
 
   // Reclaiming our own window on pageshow still runs even while our own heartbeat is active.
-  const selfReclaim = await reclaimWindowHistory(db, 'win-prev', 'win-prev', new Set([0]), policy, true, now + 100);
+  const selfReclaim = await reclaimWindowHistory(db, 'win-prev', 'win-prev', new Set([0]), true, now + 100);
   assert.equal(selfReclaim.skippedActiveWindow, undefined);
 
   // Once win-prev becomes inactive, reclaim and snapshot cleanup succeed atomically.
   await markWindowInactive(db, 'win-prev');
-  const reclaimed = await reclaimWindowHistory(db, 'win-prev', 'win-new', new Set([0]), policy, true, now + 200);
+  const reclaimed = await reclaimWindowHistory(db, 'win-prev', 'win-new', new Set([0]), true, now + 200);
   assert.equal(reclaimed.changed, true);
   assert.equal((await readSharedHistory(db))[0].owner_window_id, 'win-new');
 

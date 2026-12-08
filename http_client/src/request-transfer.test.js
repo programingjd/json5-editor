@@ -14,30 +14,26 @@ import {
   buildExportPayload,
   classifyHistoryReopen,
   commitImportToDatabase,
-  commitPendingClosePatchWithQuotaFallback,
   computeCollectionFingerprints,
   computeImportPreview,
-  computeReplacePreviewCounts,
   createIncompleteBodyTracker,
   createPendingImportController,
   createTransferLockCoordinator,
   ensurePendingJsonBody,
-  ensurePendingJsonBodySnapshot,
   exportEntriesToPayload,
   exportFileName,
   findAffectedCloseFailure,
   parseImportPayload,
   prepareClosedHistoryForSearch,
-  prepareImportForStorage,
   resolveArchiveBody,
   resolvePendingClosePatch,
   resolveSearchTabSnapshot,
   selectSearchSnapshotForExport,
   selectSearchSnapshotItem,
 } from './request-transfer.js';
-import { DB_NAME, STORE_ARCHIVE, STORE_HISTORY, createRequestDatabase } from './request-db.js';
-import { createMemoryIndexedDB } from './test-idb.js';
-import { archiveRequest, readArchive } from './request-archive.js';
+import { STORE_ARCHIVE, STORE_HISTORY } from './request-db.js';
+import { createTestDatabase as makeDb, seedHistory } from './test-idb.js';
+import { archiveRequest, dataUrlToStoredAttachment, readArchive } from './request-archive.js';
 import {
   closeSharedHistoryTab,
   isWindowActive,
@@ -49,14 +45,9 @@ import {
   reconcileLiveTabUuids,
   upsertSharedRunHistory,
   visibleSharedHistory,
-  writeSharedHistoryStrict,
+  pruneSharedHistory,
 } from './request-history.js';
 import { searchRequests } from './request-search.js';
-
-function makeDb(options = {}) {
-  const idb = createMemoryIndexedDB(options);
-  return { idb, db: createRequestDatabase({ idbFactory: idb }) };
-}
 
 function createMutex() {
   let tail = Promise.resolve();
@@ -135,7 +126,7 @@ test('exportFileName formats local calendar date', () => {
   assert.equal(exportFileName('http-client-search-export', date), 'http-client-search-export-2026-12-06.json');
 });
 
-test('buildExportPayload toggles sections, includes open unsaved tabs, deduplicates against run history, strips window fields, and syncs tag colors', () => {
+test('buildExportPayload toggles sections, deduplicates history by uuid, strips window fields, and syncs tag colors', () => {
   const now = 100 * DAY_MS;
   const openUnsaved = {
     id: 0,
@@ -181,15 +172,12 @@ test('buildExportPayload toggles sections, includes open unsaved tabs, deduplica
     { id: UUID_ARCH_1, archived_at: '2026-12-01T00:00:00.000Z', request: sampleArchivedRequest() },
   ];
   const tagColors = JSON.stringify([{ name: 'auth', color: '#ABCDEF' }]);
-  const retention = { mode: 'entries', entries: 50 };
 
   const both = buildExportPayload({
     includeHistory: true,
     includeArchive: true,
-    openTabs: [openUnsaved, openRun],
-    storedHistory: [storedDuplicateRun, storedClosed],
+    storedHistory: [openUnsaved, openRun, storedDuplicateRun, storedClosed],
     archived,
-    retention,
     tagColors,
     now,
   });
@@ -213,9 +201,8 @@ test('buildExportPayload toggles sections, includes open unsaved tabs, deduplica
   const historyOnly = buildExportPayload({
     includeHistory: true,
     includeArchive: false,
-    openTabs: [openUnsaved],
+    storedHistory: [openUnsaved],
     archived,
-    retention,
     now,
   });
   assert.equal(Object.hasOwn(historyOnly, 'history'), true);
@@ -224,22 +211,18 @@ test('buildExportPayload toggles sections, includes open unsaved tabs, deduplica
   const archiveOnly = buildExportPayload({
     includeHistory: false,
     includeArchive: true,
-    openTabs: [openUnsaved],
+    storedHistory: [openUnsaved],
     archived,
-    retention,
     now,
   });
   assert.equal(Object.hasOwn(archiveOnly, 'history'), false);
   assert.equal(Object.hasOwn(archiveOnly, 'archive'), true);
 
-  // Search export with pruneHistory=false preserves old closed items even past retention limit.
+  // Export never prunes; callers choose which stored rows to pass.
   const searchExport = buildExportPayload({
     includeHistory: true,
     includeArchive: false,
-    openTabs: [],
     storedHistory: [{ ...storedClosed, closed_at: 100 }],
-    retention: { mode: 'days', days: 1 },
-    pruneHistory: false,
     now,
   });
   assert.equal(searchExport.history.length, 1);
@@ -249,7 +232,7 @@ test('parseImportPayload round-trips valid exports and rejects malformed payload
   const payload = buildExportPayload({
     includeHistory: true,
     includeArchive: true,
-    openTabs: [{
+    storedHistory: [{
       id: 0,
       uuid: UUID_BIN_TAB,
       name: 'Upload',
@@ -370,11 +353,9 @@ test('applyImportData add mode deduplicates by uuid across open tabs, history, a
   const rawImport = buildExportPayload({
     includeHistory: true,
     includeArchive: true,
-    openTabs: [
+    storedHistory: [
       openTab,
       { id: 0, uuid: UUID_NEW_HIST, name: 'New imported', color: 2, archive_id: UUID_NEW_ARCH, request: sampleSavedRequest({ tags: [{ name: 'ImportedTag', color: '#22C55E' }] }), json_body: '{"new":true}' },
-    ],
-    storedHistory: [
       existingClosed,
       { ...existingClosed, uuid: UUID_NEW_HIST, history_id: UUID_NEW_HIST },
     ],
@@ -469,7 +450,7 @@ test('applyImportData replace mode replaces only included sections, clears stale
   const historyOnlyParsed = parseImportPayload(JSON.stringify(buildExportPayload({
     includeHistory: true,
     includeArchive: false,
-    openTabs: [
+    storedHistory: [
       openTab,
       { id: 0, uuid: UUID_KEPT_RETENTION, color: 1, request: sampleSavedRequest({ tags: [{ name: 'KeptTag', color: '#111111' }] }), json_body: '{}', closed_at: now },
       { id: 1, uuid: UUID_DROPPED_RETENTION, color: 2, request: sampleSavedRequest({ tags: [{ name: 'DroppedTag', color: '#222222' }] }), json_body: '{}', closed_at: now - 10 * DAY_MS },
@@ -566,7 +547,7 @@ test('parseImportPayload rejects u32-overflowing colors and header indices that 
   })), /Invalid dismissed header index/);
 });
 
-test('applyImportData and writeSharedHistoryStrict share one retention clock across day cutoffs', async () => {
+test('applyImportData and pruneSharedHistory share one retention clock across day cutoffs', async () => {
   const importNow = 100 * DAY_MS;
   const retention = { mode: 'days', days: 1 };
   const parsed = parseImportPayload(JSON.stringify({
@@ -589,7 +570,8 @@ test('applyImportData and writeSharedHistoryStrict share one retention clock acr
     now: importNow,
   });
   const { db } = makeDb();
-  const committed = await writeSharedHistoryStrict(db, plan.nextHistory, retention, importNow);
+  await seedHistory(db, plan.nextHistory);
+  const committed = await pruneSharedHistory(db, retention, importNow);
 
   assert.equal(plan.counts.pruned_history, 0);
   assert.deepEqual(plan.importedTags.map(tag => tag.name), ['BoundaryTag']);
@@ -693,7 +675,6 @@ test('findAffectedCloseFailure ignores retention-expired rows, survives archive-
     includeHistory: true,
     includeArchive: false,
     storedHistory: [retainedEntry],
-    pruneHistory: false,
     now: exportNow,
   });
   assert.equal(Object.hasOwn(payload.history[0], 'close_token'), false);
@@ -760,7 +741,7 @@ test('incomplete close_token rows block cross-window export and high foreign tab
   assert.equal(shared.nextHistory[0].id, 3);
 });
 
-test('computeReplacePreviewCounts deduplicates archive and tracks retention changes; revision stays internal to storage', () => {
+test('computeImportPreview deduplicates archive and tracks retention changes; revision stays internal to storage', () => {
   const t0 = 100 * DAY_MS;
   const retention = { mode: 'days', days: 1 };
   const parsed = parseImportPayload(JSON.stringify({
@@ -777,16 +758,16 @@ test('computeReplacePreviewCounts deduplicates archive and tracks retention chan
     ],
   }), t0);
 
-  const previewAtT0 = computeReplacePreviewCounts({ parsed, openTabs: [], retention, now: t0 });
-  assert.deepEqual(previewAtT0, { replaceHistoryCount: 2, replaceArchiveCount: 2 });
+  const previewAtT0 = computeImportPreview({ parsed, openTabs: [], retention, now: t0 });
+  assert.deepEqual(previewAtT0, { replaceHistoryCount: 2, replaceArchiveCount: 2, addEvictedHistoryCount: 0 });
 
-  const previewExpired = computeReplacePreviewCounts({
+  const previewExpired = computeImportPreview({
     parsed,
     openTabs: [{ id: 0, uuid: UUID_KEPT_RETENTION }],
     retention,
     now: t0 + 5000,
   });
-  assert.deepEqual(previewExpired, { replaceHistoryCount: 0, replaceArchiveCount: 2 });
+  assert.deepEqual(previewExpired, { replaceHistoryCount: 0, replaceArchiveCount: 2, addEvictedHistoryCount: 0 });
 
   // Repeated replace imports stamp fresh revision strings that never leak into exports.
   const firstApply = applyImportData({ parsed, mode: 'replace', openTabs: [], retention, now: t0 });
@@ -798,7 +779,6 @@ test('computeReplacePreviewCounts deduplicates archive and tracks retention chan
     includeHistory: true,
     includeArchive: false,
     storedHistory: firstApply.nextHistory,
-    pruneHistory: false,
     now: t0,
   });
   assert.equal(Object.hasOwn(reExport.history[0], 'revision'), false);
@@ -989,11 +969,11 @@ test('commitImportToDatabase commits and rolls back archive + history atomically
   assert.equal(reExport.history[0].attachment.blob, undefined);
   assert.ok(reExport.history[0].attachment.data.startsWith('data:'));
 
-  // Round-trip prepareImportForStorage back to Blob.
+  // Round-trip the exported data URL back to a Blob.
   const reparsed = parseImportPayload(JSON.stringify(reExport), now);
-  const reprepared = prepareImportForStorage(reparsed);
-  assert.ok(reprepared.history[0].attachment.blob instanceof Blob);
-  assert.deepEqual(new Uint8Array(await reprepared.history[0].attachment.blob.arrayBuffer()), binBytes);
+  const restoredAttachment = dataUrlToStoredAttachment(reparsed.history[0].attachment);
+  assert.ok(restoredAttachment.blob instanceof Blob);
+  assert.deepEqual(new Uint8Array(await restoredAttachment.blob.arrayBuffer()), binBytes);
 
   // 3. Stale preview detection returns stalePreview without modifying IDB.
   const staleResult = await commitImportToDatabase(db, {
@@ -1079,7 +1059,7 @@ test('archive-only Replace rolls back archive replacement and history link clean
     request: sampleSavedRequest(),
     json_body: '{}',
   }];
-  await writeSharedHistoryStrict(db, linkedHistory, { mode: 'entries', entries: 20 }, now);
+  await seedHistory(db, linkedHistory);
 
   const parsed = parseImportPayload(JSON.stringify({
     format: EXPORT_FORMAT,
@@ -2155,11 +2135,10 @@ test('failed Revert during pending attachment encoding does not leak stale incom
     hasPendingRequestRead: () => false,
     hasBinaryFile: () => true,
     ensureJsonBody: async editorBody => ensurePendingJsonBody(() => undefined, () => pendingRequestBody ?? editorBody),
-    ensureJsonBodySnapshot: async editorBody => ensurePendingJsonBodySnapshot(
-      () => undefined,
-      () => pendingRequestBody ?? editorBody,
-      () => tracker.isIncomplete('json'),
-    ),
+    ensureJsonBodySnapshot: editorBody => ensurePendingJsonBody(() => undefined, () => ({
+      body: pendingRequestBody ?? editorBody,
+      incomplete: tracker.isIncomplete('json'),
+    })),
     ensureAttachment: () => attachmentPromise,
   };
 
@@ -2321,179 +2300,6 @@ test('resolvePendingClosePatch commits completed JSON body even when binary atta
   assert.equal(undefinedBin.errors.length, 1);
 });
 
-test('commitPendingClosePatchWithQuotaFallback prioritizes active Binary attachment over inactive JSON under tight quota, and falls back to the other part if needed', async () => {
-  const policy = { mode: 'entries', entries: 20 };
-
-  const attachment = {
-    name: 'payload.bin',
-    type: 'application/octet-stream',
-    last_modified: 1000,
-    blob: new Blob([new Uint8Array(400)], { type: 'application/octet-stream' }),
-    blob_id: 'bin-small',
-  };
-  const largeAttachment = {
-    name: 'large-payload.bin',
-    type: 'application/octet-stream',
-    last_modified: 1000,
-    blob: new Blob([new Uint8Array(500)], { type: 'application/octet-stream' }),
-    blob_id: 'bin-large',
-  };
-  const hugeAttachment = {
-    name: 'huge-payload.bin',
-    type: 'application/octet-stream',
-    last_modified: 1000,
-    blob: new Blob([new Uint8Array(800)], { type: 'application/octet-stream' }),
-    blob_id: 'bin-huge',
-  };
-  const jsonBody = `{"inactive":"${'x'.repeat(420)}"}`;
-  const staleJsonBody = `{"stale":"${'s'.repeat(900)}"}`;
-  const smallJsonBody = '{"small":true}';
-  const mediumJsonBody = `{"fresh":"${'y'.repeat(200)}"}`;
-
-  const setupCase = async (
-    bodyFormat,
-    quotaOffset = 580,
-    {
-      uuid = bodyFormat === 'binary'
-        ? '00000000-0000-4000-8000-000000000211'
-        : '00000000-0000-4000-8000-000000000212',
-      initialJsonBody = '',
-      initialAttachment = undefined,
-      initialIncompleteParts = ['json', 'binary'],
-    } = {},
-  ) => {
-    const { idb, db } = makeDb();
-    await closeSharedHistoryTab(db, {
-      id: 0,
-      uuid,
-      history_id: uuid,
-      close_token: 'tok-quota',
-      incomplete_parts: initialIncompleteParts,
-      closed_at: 1000,
-      json_body: initialJsonBody,
-      ...(initialAttachment !== undefined && { attachment: initialAttachment }),
-      request: { method: 'POST', url: 'https://api.example/quota', body_format: bodyFormat, headers: { rows: [] } },
-    }, 'win-a', policy);
-    const baselineBytes = idb.getTotalBytes(DB_NAME);
-    idb.setQuota(baselineBytes + quotaOffset);
-    const commit = (nextPatch, nextRemaining) => patchSharedHistoryEntryWithRevision(
-      db,
-      uuid,
-      nextPatch,
-      'tok-quota',
-      null,
-      nextRemaining,
-    );
-    return { idb, db, commit };
-  };
-
-  // 1. Active format is binary -> keeps attachment, drops json_body, leaves row exportable in binary mode.
-  const binCase = await setupCase('binary');
-  const binResult = await commitPendingClosePatchWithQuotaFallback({
-    patch: { json_body: jsonBody, attachment },
-    remainingParts: [],
-    bodyFormat: 'binary',
-    commit: binCase.commit,
-  });
-  assert.equal(binResult.patched, true);
-  const storedBin = (await readSharedHistory(binCase.db))[0];
-  assert.equal(storedBin.attachment.blob.size, 400);
-  assert.equal(storedBin.json_body, '');
-  assert.equal(storedBin.incomplete_close, undefined);
-  assert.deepEqual(storedBin.incomplete_parts, ['json']);
-  assert.equal(findAffectedCloseFailure([storedBin]), null);
-
-  // 2. Active format is json -> keeps json_body, drops attachment, leaves row exportable in json mode.
-  const jsonCase = await setupCase('json');
-  const jsonResult = await commitPendingClosePatchWithQuotaFallback({
-    patch: { json_body: jsonBody, attachment },
-    remainingParts: [],
-    bodyFormat: 'json',
-    commit: jsonCase.commit,
-  });
-  assert.equal(jsonResult.patched, true);
-  const storedJson = (await readSharedHistory(jsonCase.db))[0];
-  assert.equal(storedJson.json_body, jsonBody);
-  assert.equal(storedJson.attachment, undefined);
-  assert.equal(storedJson.incomplete_close, undefined);
-  assert.deepEqual(storedJson.incomplete_parts, ['binary']);
-  assert.equal(findAffectedCloseFailure([storedJson]), null);
-
-  // 3. Active format is binary, but even attachment alone exceeds quota while smallJsonBody fits -> falls back to smallJsonBody.
-  const fallbackCase = await setupCase('binary', 100);
-  const fallbackResult = await commitPendingClosePatchWithQuotaFallback({
-    patch: { json_body: smallJsonBody, attachment },
-    remainingParts: [],
-    bodyFormat: 'binary',
-    commit: fallbackCase.commit,
-  });
-  assert.equal(fallbackResult.patched, true);
-  const storedFallback = (await readSharedHistory(fallbackCase.db))[0];
-  assert.equal(storedFallback.json_body, smallJsonBody);
-  assert.equal(storedFallback.attachment, undefined);
-  assert.equal(storedFallback.incomplete_close, true);
-  assert.deepEqual(storedFallback.incomplete_parts, ['binary']);
-
-  // 4. Provisional row has a large stale json_body + both replacement parts -> binary fallback clears stale json_body to fit attachment.
-  const staleBinCase = await setupCase('binary', -150, {
-    uuid: '00000000-0000-4000-8000-000000000213',
-    initialJsonBody: staleJsonBody,
-  });
-  const staleBinResult = await commitPendingClosePatchWithQuotaFallback({
-    patch: { json_body: jsonBody, attachment: largeAttachment },
-    remainingParts: [],
-    bodyFormat: 'binary',
-    commit: staleBinCase.commit,
-  });
-  assert.equal(staleBinResult.patched, true);
-  const storedStaleBin = (await readSharedHistory(staleBinCase.db))[0];
-  assert.equal(storedStaleBin.attachment.blob.size, 500);
-  assert.equal(storedStaleBin.json_body, '');
-  assert.equal(storedStaleBin.incomplete_close, undefined);
-  assert.deepEqual(storedStaleBin.incomplete_parts, ['json']);
-  assert.equal(findAffectedCloseFailure([storedStaleBin]), null);
-
-  // 5. Single-part binary patch on a provisional row with large stale json_body clears stale json_body so attachment fits.
-  const singleBinCase = await setupCase('binary', -150, {
-    uuid: '00000000-0000-4000-8000-000000000214',
-    initialJsonBody: staleJsonBody,
-    initialIncompleteParts: ['binary'],
-  });
-  const singleBinResult = await commitPendingClosePatchWithQuotaFallback({
-    patch: { attachment: largeAttachment },
-    remainingParts: ['json'],
-    bodyFormat: 'binary',
-    commit: singleBinCase.commit,
-  });
-  assert.equal(singleBinResult.patched, true);
-  const storedSingleBin = (await readSharedHistory(singleBinCase.db))[0];
-  assert.equal(storedSingleBin.attachment.blob.size, 500);
-  assert.equal(storedSingleBin.json_body, '');
-  assert.equal(storedSingleBin.incomplete_close, undefined);
-  assert.deepEqual(storedSingleBin.incomplete_parts, ['json']);
-  assert.equal(findAffectedCloseFailure([storedSingleBin]), null);
-
-  // 6. Symmetric single-part json patch on a provisional row with a large stale attachment clears stale attachment so json_body fits.
-  const singleJsonCase = await setupCase('json', -400, {
-    uuid: '00000000-0000-4000-8000-000000000215',
-    initialAttachment: hugeAttachment,
-    initialIncompleteParts: ['json'],
-  });
-  const singleJsonResult = await commitPendingClosePatchWithQuotaFallback({
-    patch: { json_body: mediumJsonBody },
-    remainingParts: [],
-    bodyFormat: 'json',
-    commit: singleJsonCase.commit,
-  });
-  assert.equal(singleJsonResult.patched, true);
-  const storedSingleJson = (await readSharedHistory(singleJsonCase.db))[0];
-  assert.equal(storedSingleJson.json_body, mediumJsonBody);
-  assert.equal(storedSingleJson.attachment, undefined);
-  assert.equal(storedSingleJson.incomplete_close, undefined);
-  assert.deepEqual(storedSingleJson.incomplete_parts, ['binary']);
-  assert.equal(findAffectedCloseFailure([storedSingleJson]), null);
-});
-
 test('unreadable inactive attachment does not hide a matching JSON request in search or fail JSON export, and vice versa', async () => {
   const validAttachment = {
     name: 'upload.bin',
@@ -2612,11 +2418,10 @@ test('reopening a byte-identical JSON file during archive or search resolves as 
     hasPendingRequestRead: () => Boolean(pendingRead),
     hasBinaryFile: () => false,
     ensureJsonBody: editorBody => ensurePendingJsonBody(() => pendingRead, () => pendingBody ?? editorBody),
-    ensureJsonBodySnapshot: editorBody => ensurePendingJsonBodySnapshot(
-      () => pendingRead,
-      () => pendingBody ?? editorBody,
-      () => tracker.isIncomplete('json'),
-    ),
+    ensureJsonBodySnapshot: editorBody => ensurePendingJsonBody(() => pendingRead, () => ({
+      body: pendingBody ?? editorBody,
+      incomplete: tracker.isIncomplete('json'),
+    })),
     ensureAttachment: async () => undefined,
   };
 
@@ -2764,7 +2569,7 @@ test('export and import preserve distinct colors for non-ASCII case-differing ta
   const exported = buildExportPayload({
     includeHistory: true,
     includeArchive: true,
-    openTabs: [{
+    storedHistory: [{
       id: 0,
       uuid: UUID_OPEN_UNSAVED,
       name: 'Unicode tagged open request',

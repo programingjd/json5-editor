@@ -24,16 +24,15 @@ use gpui_kit::component::{
     tooltip::Tooltip,
 };
 use gpui_kit::{
-    Action, Along, Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Axis,
-    BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, DispatchPhase, Div,
-    DragMoveEvent, Edges, Element, ElementId, EmptyView, Entity, FocusHandle, Focusable as _,
-    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, InteractiveElement as _,
-    IntoElement, KeyBinding, KeyDownEvent, LayoutId, MouseButton, MouseMoveEvent, MouseUpEvent,
-    NoAction, PaintQuad, ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledText,
-    Subscription, TextLayout, TextStyleRefinement, Transformation, WeakEntity, Window,
-    accesskit::Role, canvas, deferred, div, percentage, prelude::FluentBuilder as _, px, relative,
-    rems, transparent_black,
+    Action, Along, Anchor, AnyElement, App, AppContext as _, Axis, BorderStyle, Bounds,
+    ClipboardItem, Context, Corners, CursorStyle, DispatchPhase, Div, DragMoveEvent, Edges,
+    Element, ElementId, EmptyView, Entity, FocusHandle, Focusable as _, GlobalElementId, Hitbox,
+    HitboxBehavior, Hsla, InspectorElementId, InteractiveElement as _, IntoElement, KeyBinding,
+    KeyDownEvent, LayoutId, MouseButton, MouseMoveEvent, MouseUpEvent, NoAction, PaintQuad,
+    ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledText, Subscription,
+    TextLayout, TextStyleRefinement, WeakEntity, Window, accesskit::Role, canvas, deferred, div,
+    prelude::FluentBuilder as _, px, relative, rems, transparent_black,
 };
 use js_sys::Function;
 use serde::{Deserialize, Serialize};
@@ -47,8 +46,8 @@ use crate::{
     },
     body_toolbar::{BodyAction, toolbar_button_style},
     buttons::{
-        ARCHIVE_ICON, action_button, checked_menu_item, field_button, field_button_icon,
-        field_button_label, small_icon,
+        ARCHIVE_ICON, action_button, busy_spinner, checked_menu_item, field_button,
+        field_button_icon, field_button_label, small_icon,
     },
     curl::{CurlBody, CurlRequest, CurlShell, format_curl},
     curl_import::{ParsedCurlRequest, parse_curl},
@@ -1092,9 +1091,6 @@ pub(super) fn should_reduce_motion(cx: &App) -> bool {
     cx.reduce_motion() || prefers_reduced_motion()
 }
 
-const PASTE_SPINNER_TRACK_SVG: &[u8] = br#"<svg width="14" height="14" viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="7" cy="7" r="6" stroke="white" stroke-width="2"/></svg>"#;
-const PASTE_SPINNER_ARC_SVG: &[u8] = br#"<svg width="14" height="14" viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M2.757 2.757A6 6 0 0 1 11.243 2.757" stroke="white" stroke-width="2"/></svg>"#;
-
 fn editor_busy_label(editor: &EditorState) -> Option<&'static str> {
     if editor.is_paste_busy() {
         Some("Indenting pasted content")
@@ -1108,25 +1104,6 @@ fn editor_busy_label(editor: &EditorState) -> Option<&'static str> {
 }
 
 fn editor_busy_spinner(label: &'static str, palette: &palette::Palette, cx: &App) -> AnyElement {
-    let track = Icon::default()
-        .data(PASTE_SPINNER_TRACK_SVG)
-        .with_size(Size::Size(px(14.)))
-        .text_color(palette.border);
-    let arc = Icon::default()
-        .data(PASTE_SPINNER_ARC_SVG)
-        .with_size(Size::Size(px(14.)))
-        .text_color(palette.ui_foreground);
-    let arc = if cx.reduce_motion() || prefers_reduced_motion() {
-        arc.into_any_element()
-    } else {
-        arc.with_animation(
-            "request-paste-busy-spinner",
-            Animation::new(Duration::from_millis(800)).repeat(),
-            |this, delta| this.transform(Transformation::rotate(percentage(delta))),
-        )
-        .into_any_element()
-    };
-
     div()
         .id("request-paste-busy-status")
         .role(Role::Status)
@@ -1138,13 +1115,12 @@ fn editor_busy_spinner(label: &'static str, palette: &palette::Palette, cx: &App
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            div()
-                .relative()
-                .size(px(14.))
-                .child(div().absolute().inset_0().child(track))
-                .child(div().absolute().inset_0().child(arc)),
-        )
+        .child(busy_spinner(
+            "request-paste-busy-spinner",
+            px(14.),
+            palette.ui_foreground,
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -5313,11 +5289,7 @@ impl Workspace {
 
     pub(super) fn close_transfer_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.transfer_dialog, Some(TransferDialog::Import(_))) {
-            let _ = self.callbacks.apply_import.call2(
-                &JsValue::UNDEFINED,
-                &JsValue::from_str("cancel"),
-                &JsValue::UNDEFINED,
-            );
+            self.cancel_pending_import();
         }
         self.transfer_dialog = None;
         if let Some(previous) = self.transfer_previous_focus.take() {
@@ -5335,21 +5307,12 @@ impl Workspace {
         if !include_history && !include_archive {
             return Err("Select at least one collection to export.".into());
         }
-        if self.export_in_progress {
-            return Err("An export is already in progress.".into());
-        }
         let payload = serde_json::json!({
             "kind": "workspace",
             "include_history": include_history,
             "include_archive": include_archive,
-        })
-        .to_string();
-        self.callbacks
-            .export_requests
-            .call1(&JsValue::UNDEFINED, &JsValue::from_str(&payload))
-            .map_err(|error| format!("Could not export requests: {error:?}"))?;
-        self.export_in_progress = true;
-        Ok(())
+        });
+        self.start_export(payload, "Could not export requests")
     }
 
     pub(super) fn export_search_results(
@@ -5357,21 +5320,33 @@ impl Workspace {
         search_id: u32,
         row_ids: &[&str],
     ) -> Result<(), String> {
-        if self.export_in_progress {
-            return Err("An export is already in progress.".into());
-        }
         let payload = serde_json::json!({
             "kind": "search",
             "search_id": search_id,
             "row_ids": row_ids,
-        })
-        .to_string();
+        });
+        self.start_export(payload, "Could not export search results")
+    }
+
+    fn start_export(&mut self, payload: serde_json::Value, failure: &str) -> Result<(), String> {
+        if self.export_in_progress {
+            return Err("An export is already in progress.".into());
+        }
+        let payload = payload.to_string();
         self.callbacks
             .export_requests
             .call1(&JsValue::UNDEFINED, &JsValue::from_str(&payload))
-            .map_err(|error| format!("Could not export search results: {error:?}"))?;
+            .map_err(|error| format!("{failure}: {error:?}"))?;
         self.export_in_progress = true;
         Ok(())
+    }
+
+    fn cancel_pending_import(&self) {
+        let _ = self.callbacks.apply_import.call2(
+            &JsValue::UNDEFINED,
+            &JsValue::from_str("cancel"),
+            &JsValue::UNDEFINED,
+        );
     }
 
     pub(super) fn finish_export(
@@ -5428,11 +5403,7 @@ impl Workspace {
             return;
         }
         if self.has_modal() {
-            let _ = self.callbacks.apply_import.call2(
-                &JsValue::UNDEFINED,
-                &JsValue::from_str("cancel"),
-                &JsValue::UNDEFINED,
-            );
+            self.cancel_pending_import();
             return;
         }
         let owner = cx.weak_entity();

@@ -368,12 +368,8 @@ pub fn open_import_dialog(summary: &str) {
     let summary =
         serde_json::from_str(summary).unwrap_or_else(|error| transfer_dialogs::ImportSummary {
             file_name: "Selected file".into(),
-            history_count: None,
-            replace_history_count: None,
-            archive_count: None,
-            replace_archive_count: None,
-            add_evicted_history_count: 0,
             error: Some(format!("Could not read import summary: {error}").into()),
+            ..Default::default()
         });
     update_workspace_in_window(|view, window, cx| view.open_import_dialog(summary, window, cx));
 }
@@ -382,21 +378,8 @@ pub fn open_import_dialog(summary: &str) {
 pub fn finish_import(result: &str) {
     let result =
         serde_json::from_str(result).unwrap_or_else(|error| transfer_dialogs::ImportResult {
-            mode: transfer_dialogs::ImportMode::Add,
-            has_history: false,
-            has_archive: false,
-            added_history: 0,
-            skipped_history: 0,
-            pruned_history: 0,
-            evicted_history: 0,
-            dropped_history: 0,
-            added_archive: 0,
-            skipped_archive: 0,
-            imported_tags: Vec::new(),
-            updated_replace_history_count: None,
-            updated_replace_archive_count: None,
-            updated_add_evicted_history_count: None,
             error: Some(format!("Could not read import result: {error}").into()),
+            ..Default::default()
         });
     update_workspace_in_window(|view, window, cx| view.finish_import(result, window, cx));
 }

@@ -6,8 +6,8 @@ use gpui_kit::component::{
     scroll::ScrollableElement as _,
 };
 use gpui_kit::{
-    App, Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Point, Render, ScrollHandle, SharedString,
+    App, Context, Div, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Point, Render, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, accesskit::Role, div,
     prelude::FluentBuilder as _, px, rems,
 };
@@ -22,9 +22,10 @@ use crate::{
 
 const CLOSE_ICON: &[u8] = include_bytes!("../../../assets/icons/close.svg");
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum ImportMode {
+    #[default]
     Add,
     Replace,
 }
@@ -38,7 +39,7 @@ impl ImportMode {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub(super) struct ImportSummary {
     pub(super) file_name: SharedString,
     #[serde(default)]
@@ -55,7 +56,7 @@ pub(super) struct ImportSummary {
     pub(super) error: Option<SharedString>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub(super) struct ImportResult {
     pub(super) mode: ImportMode,
     #[serde(default)]
@@ -167,47 +168,37 @@ impl Focusable for TransferBusyOverlay {
 impl Render for TransferBusyOverlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = palette::get(cx);
-        let viewport = window.viewport_size();
         let title = self.activity.title();
-        let description = self.activity.description();
-        let dialog = div()
-            .id("transfer-busy-dialog")
-            .role(Role::AlertDialog)
-            .aria_label(title)
-            .track_focus(&self.focus)
-            .on_key_down(|_, _, cx| cx.stop_propagation())
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w(rems(24.))
-            .max_w(viewport.width * 0.9)
-            .p_4()
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(palette.background)
-            .text_color(palette.foreground)
-            .text_sm()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(busy_spinner(
-                        "transfer-busy-spinner",
-                        px(16.),
-                        palette.foreground,
-                        crate::client::should_reduce_motion(cx),
-                        cx,
-                    ))
-                    .child(div().font_semibold().child(title)),
-            )
-            .child(
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(description),
-            )
-            .focus_trap("transfer-busy-focus-trap", &self.focus);
+        let dialog = dialog_surface(
+            "transfer-busy-dialog",
+            Role::AlertDialog,
+            title,
+            24.,
+            window,
+            cx,
+        )
+        .track_focus(&self.focus)
+        .on_key_down(|_, _, cx| cx.stop_propagation())
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(busy_spinner(
+                    "transfer-busy-spinner",
+                    px(16.),
+                    palette.foreground,
+                    cx,
+                ))
+                .child(div().font_semibold().child(title)),
+        )
+        .child(
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .child(self.activity.description()),
+        )
+        .focus_trap("transfer-busy-focus-trap", &self.focus);
         modal_overlay_with_priority("transfer-busy-backdrop", 3, dialog, window, cx)
     }
 }
@@ -218,20 +209,16 @@ pub(super) enum TransferDialog {
     Import(Entity<ImportDialog>),
 }
 
-fn item_count_label(count: usize) -> String {
+fn count_label(count: usize, noun: &str) -> String {
     if count == 1 {
-        "1 item".to_owned()
+        format!("1 {noun}")
     } else {
-        format!("{count} items")
+        format!("{count} {noun}s")
     }
 }
 
-fn duplicate_count_label(count: usize) -> String {
-    if count == 1 {
-        "1 duplicate".to_owned()
-    } else {
-        format!("{count} duplicates")
-    }
+fn item_count_label(count: usize) -> String {
+    count_label(count, "item")
 }
 
 fn import_contents_summary(
@@ -239,59 +226,32 @@ fn import_contents_summary(
     history_count: Option<usize>,
     archive_count: Option<usize>,
 ) -> String {
-    match (history_count, archive_count) {
+    let contents = match (history_count, archive_count) {
         (Some(history), Some(archive)) => format!(
-            "“{file_name}” contains {} in history and {} in archive.",
+            "{} in history and {} in archive",
             item_count_label(history),
             item_count_label(archive)
         ),
-        (Some(history), None) => {
-            format!(
-                "“{file_name}” contains {} in history.",
-                item_count_label(history)
-            )
-        }
-        (None, Some(archive)) => {
-            format!(
-                "“{file_name}” contains {} in archive.",
-                item_count_label(archive)
-            )
-        }
-        (None, None) => format!("“{file_name}” contains no importable collections."),
-    }
+        (Some(history), None) => format!("{} in history", item_count_label(history)),
+        (None, Some(archive)) => format!("{} in archive", item_count_label(archive)),
+        (None, None) => "no importable collections".to_owned(),
+    };
+    format!("“{file_name}” contains {contents}.")
 }
 
-fn import_scope_hint(
-    has_history: bool,
-    has_archive: bool,
-    add_evicted_history: usize,
-) -> &'static str {
-    if add_evicted_history > 0 {
-        return match (has_history, has_archive) {
-            (true, true) => {
-                "Add skips matching IDs. Replace overwrites existing history and archived items after confirmation."
-            }
-            (true, false) => {
-                "Add skips matching IDs. Replace overwrites existing history after confirmation."
-            }
-            (false, true) => {
-                "Add keeps existing items and skips matching IDs. Replace overwrites existing archived items after confirmation."
-            }
-            (false, false) => "Choose whether to add to existing items or replace them.",
-        };
-    }
-    match (has_history, has_archive) {
-        (true, true) => {
-            "Add keeps existing items and skips matching IDs. Replace overwrites existing history and archived items after confirmation."
-        }
-        (true, false) => {
-            "Add keeps existing items and skips matching IDs. Replace overwrites existing history after confirmation."
-        }
-        (false, true) => {
-            "Add keeps existing items and skips matching IDs. Replace overwrites existing archived items after confirmation."
-        }
-        (false, false) => "Choose whether to add to existing items or replace them.",
-    }
+fn import_scope_hint(has_history: bool, has_archive: bool, add_evicted_history: usize) -> String {
+    let target = match (has_history, has_archive) {
+        (true, true) => "history and archived items",
+        (true, false) => "history",
+        (false, true) => "archived items",
+        (false, false) => return "Choose whether to add to existing items or replace them.".into(),
+    };
+    let add = if add_evicted_history > 0 && has_history {
+        "Add skips matching IDs."
+    } else {
+        "Add keeps existing items and skips matching IDs."
+    };
+    format!("{add} Replace overwrites existing {target} after confirmation.")
 }
 
 fn add_eviction_warning(add_evicted_history: usize) -> Option<String> {
@@ -331,23 +291,19 @@ fn replace_history_phrase(
         return Some("permanently clear all saved history (the file list is empty)".to_owned());
     }
     let kept = effective_replace_count(history_count, replace_history_count).unwrap_or(file_count);
-    if kept == 0 {
-        Some(format!(
-            "permanently clear all saved history (0 of {} in the file will be retained under current history retention limits, open tabs, or duplicate IDs)",
-            item_count_label(file_count)
-        ))
+    let file_items = item_count_label(file_count);
+    Some(if kept == 0 {
+        format!(
+            "permanently clear all saved history (0 of {file_items} in the file will be retained under current history retention limits, open tabs, or duplicate IDs)"
+        )
     } else if kept < file_count {
         let omitted = file_count - kept;
-        Some(format!(
-            "replace all saved history with {kept} of {} in the file ({omitted} omitted by current history retention limits, open tabs, or duplicate IDs)",
-            item_count_label(file_count)
-        ))
+        format!(
+            "replace all saved history with {kept} of {file_items} in the file ({omitted} omitted by current history retention limits, open tabs, or duplicate IDs)"
+        )
     } else {
-        Some(format!(
-            "replace all saved history with {}",
-            item_count_label(file_count)
-        ))
-    }
+        format!("replace all saved history with {file_items}")
+    })
 }
 
 fn replace_archive_phrase(
@@ -359,21 +315,17 @@ fn replace_archive_phrase(
         return Some("permanently clear all archived requests (the file list is empty)".to_owned());
     }
     let kept = effective_replace_count(archive_count, replace_archive_count).unwrap_or(file_count);
-    if kept == 0 {
-        Some("permanently clear all archived requests".to_owned())
+    let file_items = item_count_label(file_count);
+    Some(if kept == 0 {
+        "permanently clear all archived requests".to_owned()
     } else if kept < file_count {
-        let omitted = file_count - kept;
-        Some(format!(
-            "replace all archived requests with {kept} of {} in the file ({} omitted)",
-            item_count_label(file_count),
-            duplicate_count_label(omitted)
-        ))
+        format!(
+            "replace all archived requests with {kept} of {file_items} in the file ({} omitted)",
+            count_label(file_count - kept, "duplicate")
+        )
     } else {
-        Some(format!(
-            "replace all archived requests with {}",
-            item_count_label(file_count)
-        ))
-    }
+        format!("replace all archived requests with {file_items}")
+    })
 }
 
 fn replace_confirmation_copy(file_name: &str, counts: ImportCounts) -> String {
@@ -413,54 +365,55 @@ fn section_result_line(label: &str, mode: ImportMode, added: usize, skipped: usi
         ImportMode::Add => "added",
         ImportMode::Replace => "replaced with",
     };
+    let added = item_count_label(added);
     if skipped > 0 {
         format!(
-            "{label}: {verb} {}, skipped {}.",
-            item_count_label(added),
-            duplicate_count_label(skipped)
+            "{label}: {verb} {added}, skipped {}.",
+            count_label(skipped, "duplicate")
         )
     } else {
-        format!("{label}: {verb} {}.", item_count_label(added))
+        format!("{label}: {verb} {added}.")
     }
 }
 
 fn import_completion_lines(result: &ImportResult) -> (Vec<String>, Option<String>) {
-    let mut lines = Vec::new();
-    if result.has_history {
-        lines.push(section_result_line(
+    let sections = [
+        (
+            result.has_history,
             "History",
-            result.mode,
             result.added_history,
             result.skipped_history,
-        ));
-    }
-    if result.has_archive {
-        lines.push(section_result_line(
+        ),
+        (
+            result.has_archive,
             "Archive",
-            result.mode,
             result.added_archive,
             result.skipped_archive,
-        ));
-    }
-    let mut notes = Vec::new();
-    if result.evicted_history > 0 {
-        notes.push(format!(
-            "{} removed from existing history by current history retention limits",
-            item_count_label(result.evicted_history)
-        ));
-    }
-    if result.pruned_history > 0 {
-        notes.push(format!(
-            "{} omitted by current history retention limits",
-            item_count_label(result.pruned_history)
-        ));
-    }
-    if result.dropped_history > 0 {
-        notes.push(format!(
-            "{} dropped because browser storage is full",
-            item_count_label(result.dropped_history)
-        ));
-    }
+        ),
+    ];
+    let lines = sections
+        .into_iter()
+        .filter(|(included, ..)| *included)
+        .map(|(_, label, added, skipped)| section_result_line(label, result.mode, added, skipped))
+        .collect();
+    let notes: Vec<String> = [
+        (
+            result.evicted_history,
+            "removed from existing history by current history retention limits",
+        ),
+        (
+            result.pruned_history,
+            "omitted by current history retention limits",
+        ),
+        (
+            result.dropped_history,
+            "dropped because browser storage is full",
+        ),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, reason)| format!("{} {reason}", item_count_label(count)))
+    .collect();
     let note = (!notes.is_empty()).then(|| format!("{}.", notes.join("; ")));
     (lines, note)
 }
@@ -472,29 +425,103 @@ fn ghost_dialog_button(cx: &App) -> ButtonCustomVariant {
         .active(palette.active)
 }
 
-fn dialog_scroll_body(
+/// The bordered dialog surface shared by the transfer dialogs.
+fn dialog_surface(
     id: &'static str,
+    role: Role,
+    title: &'static str,
+    width_rems: f32,
+    window: &Window,
+    cx: &App,
+) -> Stateful<Div> {
+    let palette = palette::get(cx);
+    div()
+        .id(id)
+        .role(role)
+        .aria_label(title)
+        .flex()
+        .flex_col()
+        .w(rems(width_rems))
+        .max_w(window.viewport_size().width * 0.9)
+        .p_4()
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(palette.background)
+        .text_color(palette.foreground)
+        .text_sm()
+}
+
+/// A titled dialog with a close button, a scrollable body and a row of actions.
+#[allow(clippy::too_many_arguments)]
+fn titled_dialog(
+    id: &'static str,
+    role: Role,
+    title: &'static str,
+    width_rems: f32,
+    close_button: Button,
+    body: impl IntoElement,
+    actions: Div,
     scroll: &ScrollHandle,
     window: &Window,
-    body: impl IntoElement,
-) -> impl IntoElement {
-    let max_height = (window.viewport_size().height * 0.9 - window.rem_size() * 8.5).max(px(48.));
-    div()
-        .relative()
-        .w_full()
+    cx: &App,
+) -> Stateful<Div> {
+    let max_body_height =
+        (window.viewport_size().height * 0.9 - window.rem_size() * 8.5).max(px(48.));
+    dialog_surface(id, role, title, width_rems, window, cx)
+        .gap_3()
+        .max_h(window.viewport_size().height * 0.9)
         .min_h_0()
         .child(
             div()
-                .id(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().font_semibold().child(title))
+                .child(
+                    close_button
+                        .custom(ghost_dialog_button(cx))
+                        .with_size(Size::Small)
+                        .icon(Icon::default().data(CLOSE_ICON)),
+                ),
+        )
+        .child(
+            div()
+                .relative()
                 .w_full()
                 .min_h_0()
-                .max_h(max_height)
-                .overflow_y_scroll()
-                .track_scroll(scroll)
-                .pr_3()
-                .child(body),
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id}-body")))
+                        .w_full()
+                        .min_h_0()
+                        .max_h(max_body_height)
+                        .overflow_y_scroll()
+                        .track_scroll(scroll)
+                        .pr_3()
+                        .child(body),
+                )
+                .vertical_scrollbar(scroll),
         )
-        .vertical_scrollbar(scroll)
+        .child(actions.flex_none())
+}
+
+fn dialog_actions() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_end()
+        .flex_wrap()
+        .gap_2()
+}
+
+fn dialog_button(id: &'static str, label: &'static str, cx: &App) -> Button {
+    Button::new(id)
+        .custom(ghost_dialog_button(cx))
+        .with_size(Size::Small)
+        .label(label)
 }
 
 pub(super) struct ExportDialog {
@@ -572,6 +599,41 @@ impl ExportDialog {
         }
         cx.notify();
     }
+
+    fn collection_option(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        count: usize,
+        checked: bool,
+        set: fn(&mut Self, bool),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                Checkbox::new(id)
+                    .indicator_color(palette::get(cx).foreground)
+                    .with_size(Size::Small)
+                    .disabled(self.exporting)
+                    .checked(checked)
+                    .label(label)
+                    .on_change(cx.listener(move |this, checked, _, cx| {
+                        set(this, *checked);
+                        this.error = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(item_count_label(count)),
+            )
+    }
 }
 
 impl Focusable for ExportDialog {
@@ -582,10 +644,6 @@ impl Focusable for ExportDialog {
 
 impl Render for ExportDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let viewport = window.viewport_size();
-        let palette = palette::get(cx);
-        let muted = cx.theme().muted_foreground;
-        let ghost_button = ghost_dialog_button(cx);
         let export_disabled = self.exporting || (!self.include_history && !self.include_archive);
         let body = div()
             .flex()
@@ -596,155 +654,78 @@ impl Render for ExportDialog {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                Checkbox::new("export-history")
-                                    .indicator_color(palette.foreground)
-                                    .with_size(Size::Small)
-                                    .disabled(self.exporting)
-                                    .checked(self.include_history)
-                                    .label("History")
-                                    .on_change(cx.listener(|this, checked, _, cx| {
-                                        this.include_history = *checked;
-                                        this.error = None;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(item_count_label(self.history_count)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                Checkbox::new("export-archive")
-                                    .indicator_color(palette.foreground)
-                                    .with_size(Size::Small)
-                                    .disabled(self.exporting)
-                                    .checked(self.include_archive)
-                                    .label("Archived items")
-                                    .on_change(cx.listener(|this, checked, _, cx| {
-                                        this.include_archive = *checked;
-                                        this.error = None;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(item_count_label(self.archive_count)),
-                            ),
-                    ),
+                    .child(self.collection_option(
+                        "export-history",
+                        "History",
+                        self.history_count,
+                        self.include_history,
+                        |this, checked| this.include_history = checked,
+                        cx,
+                    ))
+                    .child(self.collection_option(
+                        "export-archive",
+                        "Archived items",
+                        self.archive_count,
+                        self.include_archive,
+                        |this, checked| this.include_archive = checked,
+                        cx,
+                    )),
             )
             .when_some(self.error.clone(), |dialog, error| {
                 dialog.child(div().text_color(cx.theme().danger).child(error))
             });
-        let dialog = div()
-            .id("export-requests-dialog")
-            .role(Role::Dialog)
-            .aria_label("Export requests")
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    this.cancel(window, cx);
-                }
-            }))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w(rems(28.))
-            .max_w(viewport.width * 0.9)
-            .max_h(viewport.height * 0.9)
-            .min_h_0()
-            .p_4()
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(palette.background)
-            .text_color(palette.foreground)
-            .text_sm()
+        let actions = dialog_actions()
             .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(div().font_semibold().child("Export requests"))
-                    .child(
-                        Button::new("close-export-dialog")
-                            .custom(ghost_button)
-                            .with_size(Size::Small)
-                            .disabled(self.exporting)
-                            .accessibility_label("Cancel export")
-                            .icon(Icon::default().data(CLOSE_ICON))
-                            .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx))),
-                    ),
+                dialog_button("export-cancel", "Cancel", cx)
+                    .disabled(self.exporting)
+                    .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx))),
             )
-            .child(dialog_scroll_body(
-                "export-dialog-body",
-                &self.scroll,
-                window,
-                body,
-            ))
             .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_end()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Button::new("export-cancel")
-                            .custom(ghost_button)
-                            .with_size(Size::Small)
-                            .disabled(self.exporting)
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx))),
-                    )
-                    .child(
-                        Button::new("export-confirm")
-                            .primary()
-                            .with_size(Size::Small)
-                            .disabled(export_disabled)
-                            .label(if self.exporting {
-                                "Exporting…"
-                            } else {
-                                "Export"
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| this.export(window, cx))),
-                    ),
-            )
-            .focus_trap("export-requests-focus-trap", &self.focus);
+                Button::new("export-confirm")
+                    .primary()
+                    .with_size(Size::Small)
+                    .disabled(export_disabled)
+                    .label(if self.exporting {
+                        "Exporting…"
+                    } else {
+                        "Export"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.export(window, cx))),
+            );
+        let close_button = Button::new("close-export-dialog")
+            .disabled(self.exporting)
+            .accessibility_label("Cancel export")
+            .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx)));
+        let dialog = titled_dialog(
+            "export-requests-dialog",
+            Role::Dialog,
+            "Export requests",
+            28.,
+            close_button,
+            body,
+            actions,
+            &self.scroll,
+            window,
+            cx,
+        )
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape" {
+                window.prevent_default();
+                cx.stop_propagation();
+                this.cancel(window, cx);
+            }
+        }))
+        .focus_trap("export-requests-focus-trap", &self.focus);
         modal_overlay("export-requests-backdrop", dialog, window, cx)
     }
 }
 
 enum ImportDialogState {
+    /// Choosing Add or Replace; `replace` is the Replace confirmation step.
     Confirm {
         file_name: SharedString,
         counts: ImportCounts,
-        applying: bool,
-        error: Option<SharedString>,
-    },
-    ConfirmReplace {
-        file_name: SharedString,
-        counts: ImportCounts,
+        replace: bool,
         applying: bool,
         error: Option<SharedString>,
     },
@@ -785,69 +766,61 @@ impl ImportDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.state = Self::state_from_summary(summary);
-        self.scroll.set_offset(Point::default());
-        self.focus.focus(window, cx);
-        cx.notify();
+        self.set_state(Self::state_from_summary(summary), window, cx);
     }
 
     pub(super) fn finish(
         &mut self,
-        result: ImportResult,
+        mut result: ImportResult,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(error) = result.error {
-            match &mut self.state {
-                ImportDialogState::Confirm {
-                    counts,
-                    applying,
-                    error: current_error,
-                    ..
-                } => {
-                    if let Some(updated) = result.updated_add_evicted_history_count {
-                        counts.add_evicted_history = updated;
-                    }
-                    *applying = false;
-                    *current_error = Some(error);
-                }
-                ImportDialogState::ConfirmReplace {
-                    counts,
-                    applying,
-                    error: current_error,
-                    ..
-                } => {
+        let Some(error) = result.error.take() else {
+            let file_name = self.file_name();
+            self.set_state(ImportDialogState::Done { file_name, result }, window, cx);
+            return;
+        };
+        match &mut self.state {
+            ImportDialogState::Confirm {
+                counts,
+                replace,
+                applying,
+                error: current_error,
+                ..
+            } => {
+                if *replace {
                     if let Some(updated) = result.updated_replace_history_count {
                         counts.replace_history = Some(updated);
                     }
                     if let Some(updated) = result.updated_replace_archive_count {
                         counts.replace_archive = Some(updated);
                     }
-                    *applying = false;
-                    *current_error = Some(error);
+                } else if let Some(updated) = result.updated_add_evicted_history_count {
+                    counts.add_evicted_history = updated;
                 }
-                ImportDialogState::Error { message, .. } => {
-                    *message = error;
-                }
-                ImportDialogState::Done { file_name, .. } => {
-                    self.state = ImportDialogState::Error {
-                        file_name: file_name.clone(),
-                        message: error,
-                    };
-                }
+                *applying = false;
+                *current_error = Some(error);
             }
-        } else {
-            let file_name = match &self.state {
-                ImportDialogState::Confirm { file_name, .. }
-                | ImportDialogState::ConfirmReplace { file_name, .. }
-                | ImportDialogState::Error { file_name, .. }
-                | ImportDialogState::Done { file_name, .. } => file_name.clone(),
-            };
-            self.state = ImportDialogState::Done { file_name, result };
+            ImportDialogState::Error { message, .. } => *message = error,
+            ImportDialogState::Done { file_name, .. } => {
+                let file_name = file_name.clone();
+                self.state = ImportDialogState::Error {
+                    file_name,
+                    message: error,
+                };
+            }
         }
         self.scroll.set_offset(Point::default());
         self.focus.focus(window, cx);
         cx.notify();
+    }
+
+    fn file_name(&self) -> SharedString {
+        match &self.state {
+            ImportDialogState::Confirm { file_name, .. }
+            | ImportDialogState::Error { file_name, .. }
+            | ImportDialogState::Done { file_name, .. } => file_name.clone(),
+        }
     }
 
     fn state_from_summary(summary: ImportSummary) -> ImportDialogState {
@@ -866,60 +839,50 @@ impl ImportDialog {
                     replace_archive: summary.replace_archive_count,
                     add_evicted_history: summary.add_evicted_history_count,
                 },
+                replace: false,
                 applying: false,
                 error: None,
             }
         }
     }
 
+    fn set_state(&mut self, state: ImportDialogState, window: &mut Window, cx: &mut Context<Self>) {
+        self.state = state;
+        self.scroll.set_offset(Point::default());
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
     fn is_applying(&self) -> bool {
         matches!(
             self.state,
             ImportDialogState::Confirm { applying: true, .. }
-                | ImportDialogState::ConfirmReplace { applying: true, .. }
         )
     }
 
-    fn begin_replace_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Switches between the Add/Replace choice and the Replace confirmation.
+    fn show_replace_confirm(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
         let ImportDialogState::Confirm {
             file_name,
             counts,
+            replace,
             applying: false,
             ..
         } = &self.state
         else {
             return;
         };
-        self.state = ImportDialogState::ConfirmReplace {
-            file_name: file_name.clone(),
-            counts: *counts,
-            applying: false,
-            error: None,
-        };
-        self.scroll.set_offset(Point::default());
-        self.focus.focus(window, cx);
-        cx.notify();
-    }
-
-    fn back_to_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ImportDialogState::ConfirmReplace {
-            file_name,
-            counts,
-            applying: false,
-            ..
-        } = &self.state
-        else {
+        if *replace == show {
             return;
-        };
-        self.state = ImportDialogState::Confirm {
+        }
+        let state = ImportDialogState::Confirm {
             file_name: file_name.clone(),
             counts: *counts,
+            replace: show,
             applying: false,
             error: None,
         };
-        self.scroll.set_offset(Point::default());
-        self.focus.focus(window, cx);
-        cx.notify();
+        self.set_state(state, window, cx);
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -932,44 +895,31 @@ impl ImportDialog {
     }
 
     fn apply_mode(&mut self, mode: ImportMode, window: &mut Window, cx: &mut Context<Self>) {
-        match (&mut self.state, mode) {
-            (
-                ImportDialogState::Confirm {
-                    applying, error, ..
-                },
-                ImportMode::Add,
-            )
-            | (
-                ImportDialogState::ConfirmReplace {
-                    applying, error, ..
-                },
-                ImportMode::Replace,
-            ) => {
-                if *applying {
-                    return;
-                }
-                *applying = true;
-                *error = None;
-            }
-            _ => return,
+        let ImportDialogState::Confirm {
+            replace,
+            applying,
+            error,
+            ..
+        } = &mut self.state
+        else {
+            return;
+        };
+        if *applying || *replace != (mode == ImportMode::Replace) {
+            return;
         }
+        *applying = true;
+        *error = None;
         self.focus.focus(window, cx);
         let outcome = self
             .workspace
             .update(cx, |workspace, cx| workspace.apply_import(mode, cx));
-        if let Err(err) = outcome.map_err(|err| err.to_string()).and_then(|res| res) {
-            match &mut self.state {
-                ImportDialogState::Confirm {
-                    applying, error, ..
-                }
-                | ImportDialogState::ConfirmReplace {
-                    applying, error, ..
-                } => {
-                    *applying = false;
-                    *error = Some(err.into());
-                }
-                ImportDialogState::Error { .. } | ImportDialogState::Done { .. } => {}
-            }
+        if let Err(err) = outcome.map_err(|err| err.to_string()).and_then(|res| res)
+            && let ImportDialogState::Confirm {
+                applying, error, ..
+            } = &mut self.state
+        {
+            *applying = false;
+            *error = Some(err.into());
         }
         cx.notify();
     }
@@ -986,26 +936,27 @@ impl ImportDialog {
         counts: ImportCounts,
         applying: bool,
         error: Option<SharedString>,
-        ghost_button: ButtonCustomVariant,
         cx: &mut Context<Self>,
-    ) -> (&'static str, gpui_kit::Div, gpui_kit::Div) {
+    ) -> (&'static str, Div, Div) {
         let muted = cx.theme().muted_foreground;
-        let summary = import_contents_summary(file_name, counts.history, counts.archive);
-        let hint = import_scope_hint(
-            counts.history.is_some(),
-            counts.archive.is_some(),
-            counts.add_evicted_history,
-        );
-        let eviction_warning = add_eviction_warning(counts.add_evicted_history);
         let body = div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().child(summary))
-            .child(div().text_color(muted).child(hint))
-            .when_some(eviction_warning, |body, warning| {
-                body.child(div().child(warning))
-            })
+            .child(div().child(import_contents_summary(
+                file_name,
+                counts.history,
+                counts.archive,
+            )))
+            .child(div().text_color(muted).child(import_scope_hint(
+                counts.history.is_some(),
+                counts.archive.is_some(),
+                counts.add_evicted_history,
+            )))
+            .when_some(
+                add_eviction_warning(counts.add_evicted_history),
+                |body, warning| body.child(div().child(warning)),
+            )
             .when(applying, |body| {
                 body.child(
                     div()
@@ -1016,30 +967,19 @@ impl ImportDialog {
             .when_some(error, |body, err| {
                 body.child(div().text_color(cx.theme().danger).child(err))
             });
-        let actions = div()
-            .flex()
-            .items_center()
-            .justify_end()
-            .flex_wrap()
-            .gap_2()
+        let actions = dialog_actions()
             .child(
-                Button::new("import-cancel")
-                    .custom(ghost_button)
-                    .with_size(Size::Small)
+                dialog_button("import-cancel", "Cancel", cx)
                     .disabled(applying)
-                    .label("Cancel")
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
             )
             .child(
-                Button::new("import-replace")
-                    .custom(ghost_button)
-                    .with_size(Size::Small)
+                dialog_button("import-replace", "Replace existing…", cx)
                     .border_1()
                     .border_color(cx.theme().border)
                     .disabled(applying)
-                    .label("Replace existing…")
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.begin_replace_confirm(window, cx);
+                        this.show_replace_confirm(true, window, cx);
                     })),
             )
             .child(
@@ -1061,87 +1001,68 @@ impl ImportDialog {
         counts: ImportCounts,
         applying: bool,
         error: Option<SharedString>,
-        ghost_button: ButtonCustomVariant,
         cx: &mut Context<Self>,
-    ) -> (&'static str, gpui_kit::Div, gpui_kit::Div) {
-        let muted = cx.theme().muted_foreground;
-        let title = replace_confirmation_title(counts.history, counts.archive);
-        let message = replace_confirmation_copy(file_name, counts);
-        let confirm_label = replace_confirm_button_label(counts, applying);
+    ) -> (&'static str, Div, Div) {
         let body = div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().child(message))
+            .child(div().child(replace_confirmation_copy(file_name, counts)))
             .when(applying, |body| {
                 body.child(
                     div()
-                        .text_color(muted)
+                        .text_color(cx.theme().muted_foreground)
                         .child("Replacing… Closing this tab may cancel or interrupt the import."),
                 )
             })
             .when_some(error, |body, err| {
                 body.child(div().text_color(cx.theme().danger).child(err))
             });
-        let actions = div()
-            .flex()
-            .items_center()
-            .justify_end()
-            .flex_wrap()
-            .gap_2()
+        let actions = dialog_actions()
             .child(
-                Button::new("import-replace-back")
-                    .custom(ghost_button)
-                    .with_size(Size::Small)
+                dialog_button("import-replace-back", "Back", cx)
                     .disabled(applying)
-                    .label("Back")
-                    .on_click(cx.listener(|this, _, window, cx| this.back_to_confirm(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.show_replace_confirm(false, window, cx);
+                    })),
             )
             .child(
                 Button::new("import-replace-confirm")
                     .danger()
                     .with_size(Size::Small)
                     .disabled(applying)
-                    .label(confirm_label)
+                    .label(replace_confirm_button_label(counts, applying))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.apply_mode(ImportMode::Replace, window, cx);
                     })),
             );
-        (title, body, actions)
+        (
+            replace_confirmation_title(counts.history, counts.archive),
+            body,
+            actions,
+        )
     }
 
     fn render_error_step(
         &self,
         file_name: &str,
         message: &str,
-        ghost_button: ButtonCustomVariant,
         cx: &mut Context<Self>,
-    ) -> (&'static str, gpui_kit::Div, gpui_kit::Div) {
+    ) -> (&'static str, Div, Div) {
         let body = div().flex().flex_col().gap_2().child(
             div()
                 .text_color(cx.theme().danger)
                 .child(format!("“{file_name}”: {message}")),
         );
-        let actions = div()
-            .flex()
-            .items_center()
-            .justify_end()
-            .flex_wrap()
-            .gap_2()
+        let actions = dialog_actions()
             .child(
-                Button::new("import-error-close")
-                    .custom(ghost_button)
-                    .with_size(Size::Small)
-                    .label("Close")
+                dialog_button("import-error-close", "Close", cx)
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
             )
             .child(
-                Button::new("import-choose-another")
-                    .custom(ghost_button)
-                    .with_size(Size::Small)
+                dialog_button("import-choose-another", "Choose another file…", cx)
                     .border_1()
                     .border_color(cx.theme().border)
-                    .label("Choose another file…")
                     .on_click(cx.listener(|this, _, _, cx| this.pick_another_file(cx))),
             );
         ("Could not import file", body, actions)
@@ -1152,7 +1073,7 @@ impl ImportDialog {
         file_name: &str,
         result: &ImportResult,
         cx: &mut Context<Self>,
-    ) -> (&'static str, gpui_kit::Div, gpui_kit::Div) {
+    ) -> (&'static str, Div, Div) {
         let muted = cx.theme().muted_foreground;
         let (lines, note) = import_completion_lines(result);
         let body = div()
@@ -1168,7 +1089,7 @@ impl ImportDialog {
             .when_some(note, |body, note| {
                 body.child(div().text_xs().text_color(muted).child(note))
             });
-        let actions = div().flex().items_center().justify_end().child(
+        let actions = dialog_actions().child(
             Button::new("import-done")
                 .primary()
                 .with_size(Size::Small)
@@ -1187,111 +1108,68 @@ impl Focusable for ImportDialog {
 
 impl Render for ImportDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let viewport = window.viewport_size();
-        let ghost_button = ghost_dialog_button(cx);
-        let busy = self.is_applying();
         let (title, body, actions) = match &self.state {
             ImportDialogState::Confirm {
                 file_name,
                 counts,
+                replace: false,
                 applying,
                 error,
-            } => self.render_confirm_step(
-                file_name,
-                *counts,
-                *applying,
-                error.clone(),
-                ghost_button,
-                cx,
-            ),
-            ImportDialogState::ConfirmReplace {
+            } => self.render_confirm_step(file_name, *counts, *applying, error.clone(), cx),
+            ImportDialogState::Confirm {
                 file_name,
                 counts,
+                replace: true,
                 applying,
                 error,
-            } => self.render_replace_confirm_step(
-                file_name,
-                *counts,
-                *applying,
-                error.clone(),
-                ghost_button,
-                cx,
-            ),
+            } => self.render_replace_confirm_step(file_name, *counts, *applying, error.clone(), cx),
             ImportDialogState::Error { file_name, message } => {
-                self.render_error_step(file_name, message, ghost_button, cx)
+                self.render_error_step(file_name, message, cx)
             }
             ImportDialogState::Done { file_name, result } => {
                 self.render_done_step(file_name, result, cx)
             }
         };
-
-        let palette = palette::get(cx);
-        let role = if matches!(self.state, ImportDialogState::ConfirmReplace { .. }) {
+        let role = if matches!(self.state, ImportDialogState::Confirm { replace: true, .. }) {
             Role::AlertDialog
         } else {
             Role::Dialog
         };
-        let dialog = div()
-            .id("import-requests-dialog")
-            .role(role)
-            .aria_label(title)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    if matches!(
-                        this.state,
-                        ImportDialogState::ConfirmReplace {
-                            applying: false,
-                            ..
-                        }
-                    ) {
-                        this.back_to_confirm(window, cx);
-                    } else {
-                        this.close(window, cx);
+        let close_button = Button::new("close-import-dialog")
+            .disabled(self.is_applying())
+            .accessibility_label("Close import dialog")
+            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)));
+        let dialog = titled_dialog(
+            "import-requests-dialog",
+            role,
+            title,
+            30.,
+            close_button,
+            body,
+            actions,
+            &self.scroll,
+            window,
+            cx,
+        )
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape" {
+                window.prevent_default();
+                cx.stop_propagation();
+                if matches!(
+                    this.state,
+                    ImportDialogState::Confirm {
+                        replace: true,
+                        applying: false,
+                        ..
                     }
+                ) {
+                    this.show_replace_confirm(false, window, cx);
+                } else {
+                    this.close(window, cx);
                 }
-            }))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w(rems(30.))
-            .max_w(viewport.width * 0.9)
-            .max_h(viewport.height * 0.9)
-            .min_h_0()
-            .p_4()
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(palette.background)
-            .text_color(palette.foreground)
-            .text_sm()
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(div().font_semibold().child(title))
-                    .child(
-                        Button::new("close-import-dialog")
-                            .custom(ghost_button)
-                            .with_size(Size::Small)
-                            .disabled(busy)
-                            .accessibility_label("Close import dialog")
-                            .icon(Icon::default().data(CLOSE_ICON))
-                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
-                    ),
-            )
-            .child(dialog_scroll_body(
-                "import-dialog-body",
-                &self.scroll,
-                window,
-                body,
-            ))
-            .child(actions.flex_none())
-            .focus_trap("import-requests-focus-trap", &self.focus);
+            }
+        }))
+        .focus_trap("import-requests-focus-trap", &self.focus);
         modal_overlay("import-requests-backdrop", dialog, window, cx)
     }
 }
