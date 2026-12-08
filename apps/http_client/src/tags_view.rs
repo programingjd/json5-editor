@@ -50,6 +50,7 @@ pub(super) struct TagRequestItem {
     open_tab: Option<(u32, Hsla)>,
     archive_id: Option<SharedString>,
     history_id: Option<SharedString>,
+    revision: Option<SharedString>,
     preview_source: (RequestList, SharedString),
 }
 
@@ -160,6 +161,11 @@ pub(super) fn build_tag_groups(
                 if let Some(ref aid) = linked_archive {
                     covered_archive_ids.insert(aid.clone());
                 }
+                let linked_revision = linked_archive.as_ref().and_then(|aid| {
+                    archive_by_id
+                        .get(aid.as_ref())
+                        .map(|entry| SharedString::from(entry.revision().unwrap_or("")))
+                });
                 items.push(TagRequestItem {
                     key: format!("open:{}", tab.id).into(),
                     name: tab.name.clone(),
@@ -170,6 +176,7 @@ pub(super) fn build_tag_groups(
                     open_tab: Some((tab.id, tab.color)),
                     archive_id: linked_archive,
                     history_id: None,
+                    revision: linked_revision,
                     preview_source: (RequestList::History, tab.id.to_string().into()),
                 });
             }
@@ -196,6 +203,7 @@ pub(super) fn build_tag_groups(
                     open_tab: None,
                     archive_id: Some(aid.clone()),
                     history_id: None,
+                    revision: Some(SharedString::from(entry.revision().unwrap_or(""))),
                     preview_source: (RequestList::Archive, aid),
                 });
             }
@@ -224,6 +232,7 @@ pub(super) fn build_tag_groups(
                     open_tab: None,
                     archive_id: None,
                     history_id: Some(hid.clone()),
+                    revision: Some(SharedString::from(entry.revision().unwrap_or(""))),
                     preview_source: (RequestList::History, hid),
                 });
             }
@@ -255,6 +264,13 @@ pub(super) struct TagsView {
     restoring: bool,
     error: Option<SharedString>,
     _tag_catalog_subscription: Subscription,
+}
+
+struct TagPreviewTarget {
+    list: RequestList,
+    source_id: SharedString,
+    open_tab: Option<u32>,
+    revision: Option<SharedString>,
 }
 
 impl TagsView {
@@ -371,8 +387,7 @@ impl TagsView {
     fn toggle_preview(
         &mut self,
         preview_key: &SharedString,
-        list: RequestList,
-        source_id: &str,
+        target: &TagPreviewTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -380,7 +395,14 @@ impl TagsView {
             let preview = self
                 .workspace
                 .read_with(cx, |workspace, cx| {
-                    workspace.preview_saved_request(list, source_id, cx)
+                    workspace.preview_saved_request(
+                        target.list,
+                        target.source_id.as_ref(),
+                        target.open_tab,
+                        target.revision.as_deref(),
+                        None,
+                        cx,
+                    )
                 })
                 .map_err(|error| error.to_string())
                 .and_then(|result| result)
@@ -397,9 +419,16 @@ impl TagsView {
             .update(cx, |workspace, cx| workspace.focus_tag_tab(tab_id, window, cx));
     }
 
-    fn restore(&mut self, list: RequestList, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn restore(
+        &mut self,
+        list: RequestList,
+        id: &str,
+        expected_revision: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match self.workspace.update(cx, |workspace, cx| {
-            workspace.restore_saved_request(list, id, window, cx)
+            workspace.restore_saved_request(list, id, None, expected_revision, window, cx)
         }) {
             Ok(Ok(started)) => self.set_restore_status(started, None, cx),
             Ok(Err(error)) => self.set_restore_status(false, Some(error), cx),
@@ -424,6 +453,19 @@ impl TagsView {
         let preview = self.expanded_previews.get(&preview_key);
         let expanded = preview.is_some();
         let (preview_list, preview_id) = item.preview_source.clone();
+        let preview_open_tab = (preview_list == RequestList::History)
+            .then(|| item.open_tab.map(|(tab_id, _)| tab_id))
+            .flatten();
+        let preview_target = TagPreviewTarget {
+            list: preview_list,
+            source_id: preview_id,
+            open_tab: preview_open_tab,
+            revision: if preview_open_tab.is_some() {
+                None
+            } else {
+                item.revision.clone()
+            },
+        };
         let mono_font = cx.theme().mono_font_family.clone();
         let foreground = palette::get(cx).foreground;
         let muted = cx.theme().muted_foreground;
@@ -445,17 +487,30 @@ impl TagsView {
                 .collect()
         };
 
+        let item_revision = item.revision.clone();
         let (action_label, action_disabled) = if let Some(archive_id) = item.archive_id.clone() {
             let label = if item.open_tab.is_some() {
                 "Import archived copy"
             } else {
                 "Import request"
             };
-            (label, (Some((RequestList::Archive, archive_id)), None))
+            (
+                label,
+                (
+                    Some((RequestList::Archive, archive_id, item_revision)),
+                    None,
+                ),
+            )
         } else if let Some((tab_id, _)) = item.open_tab {
             ("Switch to open tab", (None, Some(tab_id)))
         } else if let Some(history_id) = item.history_id.clone() {
-            ("Import request", (Some((RequestList::History, history_id)), None))
+            (
+                "Import request",
+                (
+                    Some((RequestList::History, history_id, item_revision)),
+                    None,
+                ),
+            )
         } else {
             ("Import request", (None, None))
         };
@@ -519,8 +574,7 @@ impl TagsView {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.toggle_preview(
                                     &preview_toggle_key,
-                                    preview_list,
-                                    &preview_id,
+                                    &preview_target,
                                     window,
                                     cx,
                                 )
@@ -581,13 +635,15 @@ impl TagsView {
                                 self.restoring
                                     || (action_disabled.0.is_none() && action_disabled.1.is_none()),
                             )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                match &action_disabled {
-                                    (Some((list, id)), _) => this.restore(*list, id, window, cx),
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| match &action_disabled {
+                                    (Some((list, id, revision)), _) => {
+                                        this.restore(*list, id, revision.as_deref(), window, cx)
+                                    }
                                     (None, Some(tab_id)) => this.focus_tab(*tab_id, window, cx),
                                     (None, None) => {}
-                                }
-                            })),
+                                },
+                            )),
                     ),
             )
             .child(

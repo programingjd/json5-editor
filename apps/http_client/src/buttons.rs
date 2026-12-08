@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, Size,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
@@ -5,9 +7,10 @@ use gpui_kit::component::{
     menu::PopupMenuItem,
 };
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Div, ElementId, Entity, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Rems, SharedString, Styled as _, Window, anchored, deferred,
-    div, point, prelude::FluentBuilder as _, px, rems, rgb, svg,
+    Animation, AnimationExt as _, AnyElement, App, ClickEvent, Div, ElementId, Entity, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Rems, SharedString,
+    Styled as _, Transformation, Window, anchored, deferred, div, percentage, point,
+    prelude::FluentBuilder as _, px, rems, rgb, svg,
 };
 
 use crate::palette;
@@ -135,8 +138,46 @@ pub(super) fn field_input(state: &Entity<InputState>, label: impl Into<SharedStr
         .w_full()
 }
 
-pub(super) fn modal_overlay(
+const BUSY_SPINNER_TRACK_SVG: &[u8] = br#"<svg width="14" height="14" viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="7" cy="7" r="6" stroke="white" stroke-width="2"/></svg>"#;
+const BUSY_SPINNER_ARC_SVG: &[u8] = br#"<svg width="14" height="14" viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M2.757 2.757A6 6 0 0 1 11.243 2.757" stroke="white" stroke-width="2"/></svg>"#;
+
+pub(super) fn busy_spinner(
+    id: &'static str,
+    size: Pixels,
+    color: Hsla,
+    reduce_motion: bool,
+    cx: &App,
+) -> AnyElement {
+    let track = Icon::default()
+        .data(BUSY_SPINNER_TRACK_SVG)
+        .with_size(Size::Size(size))
+        .text_color(cx.theme().border);
+    let arc = Icon::default()
+        .data(BUSY_SPINNER_ARC_SVG)
+        .with_size(Size::Size(size))
+        .text_color(color);
+    let arc = if reduce_motion {
+        arc.into_any_element()
+    } else {
+        arc.with_animation(
+            id,
+            Animation::new(Duration::from_millis(800)).repeat(),
+            |this, delta| this.transform(Transformation::rotate(percentage(delta))),
+        )
+        .into_any_element()
+    };
+    div()
+        .relative()
+        .size(size)
+        .flex_none()
+        .child(div().absolute().inset_0().child(track))
+        .child(div().absolute().inset_0().child(arc))
+        .into_any_element()
+}
+
+pub(super) fn modal_overlay_with_priority(
     backdrop_id: &'static str,
+    priority: usize,
     dialog: impl IntoElement,
     window: &Window,
     cx: &App,
@@ -153,8 +194,17 @@ pub(super) fn modal_overlay(
         .bg(cx.theme().muted.opacity(0.75))
         .child(dialog);
     deferred(anchored().position(point(px(0.), px(0.))).child(backdrop))
-        .with_priority(2)
+        .with_priority(priority)
         .into_any_element()
+}
+
+pub(super) fn modal_overlay(
+    backdrop_id: &'static str,
+    dialog: impl IntoElement,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
+    modal_overlay_with_priority(backdrop_id, 2, dialog, window, cx)
 }
 
 pub(super) fn field_button(id: impl Into<ElementId>, cx: &App) -> Button {

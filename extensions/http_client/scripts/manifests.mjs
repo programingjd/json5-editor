@@ -1,7 +1,7 @@
 export function buildTargets(chromium) {
   const firefox = structuredClone(chromium);
   delete firefox.minimum_chrome_version;
-  firefox.permissions = ['webRequest', 'webRequestBlocking'];
+  firefox.permissions = ['webRequest', 'webRequestBlocking', 'unlimitedStorage'];
   firefox.background = { scripts: ['src/background.js'], type: 'module' };
   firefox.browser_specific_settings = {
     gecko: {

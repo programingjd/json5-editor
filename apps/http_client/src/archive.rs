@@ -98,6 +98,10 @@ impl RequestDates {
         self.last_run_at = Some(RequestTimestamp::now());
     }
 
+    pub(super) fn has_run(self) -> bool {
+        self.last_run_at.is_some()
+    }
+
     pub(super) fn label(self) -> String {
         format!(
             "Created {} · Last run {}",
@@ -135,6 +139,8 @@ fn request_timestamps_keep_offsets_and_accept_legacy_values() {
 #[derive(Deserialize)]
 pub(super) struct SavedRequestEntry {
     id: SharedString,
+    #[serde(default)]
+    revision: Option<SharedString>,
     method: SharedString,
     url: SharedString,
     #[serde(default)]
@@ -145,6 +151,8 @@ pub(super) struct SavedRequestEntry {
     tags: Vec<RequestTag>,
     #[serde(flatten)]
     dates: RequestDates,
+    #[serde(default)]
+    open: bool,
     #[serde(skip)]
     open_tab: Option<(u32, Hsla)>,
 }
@@ -161,15 +169,33 @@ impl SavedRequestEntry {
         dates: RequestDates,
     ) -> Self {
         Self {
-            id: id.to_string().into(),
+            id: format!("open:{id}").into(),
+            revision: None,
             method: method.to_owned().into(),
             url: url.into(),
             name,
             archive_id,
             tags,
             dates,
+            open: true,
             open_tab: Some((id, color)),
         }
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub(super) fn revision(&self) -> Option<&str> {
+        self.revision.as_deref()
+    }
+
+    pub(super) fn open_history_tab_id(&self) -> Option<u32> {
+        self.open.then(|| self.open_tab.map(|(id, _)| id)).flatten()
+    }
+
+    pub(super) fn set_id(&mut self, id: SharedString) {
+        self.id = id;
     }
 
     pub(super) fn set_open_tab(&mut self, tab: impl FnOnce(&str) -> Option<(u32, Hsla)>) {
@@ -389,12 +415,15 @@ pub(super) struct SavedRequestsPane {
     searched: bool,
     results_expanded: bool,
     pending_search: Option<u32>,
+    last_search_id: Option<u32>,
     focus: FocusHandle,
     scroll: ScrollHandle,
     entries: Vec<SavedRequestEntry>,
-    expanded: HashMap<SharedString, Result<ExpandedRequest, SharedString>>,
+    expanded: HashMap<SharedString, (Option<SharedString>, Result<ExpandedRequest, SharedString>)>,
     restoring: bool,
-    confirm_delete: Option<SharedString>,
+    deleting: bool,
+    exporting: bool,
+    confirm_delete: Option<(SharedString, SharedString)>,
     error: Option<SharedString>,
     _tag_catalog_subscription: Subscription,
 }
@@ -413,8 +442,8 @@ impl SavedRequestsPane {
             Ok(entries) => (entries, None),
             Err(error) => (Vec::new(), Some(error.into())),
         };
-        let search =
-            (list == RequestList::Search).then(|| RequestSearch::new(tag_catalog.clone(), window, cx));
+        let search = (list == RequestList::Search)
+            .then(|| RequestSearch::new(tag_catalog.clone(), window, cx));
         let tag_catalog_subscription = cx.observe(&tag_catalog, |_, _, cx| cx.notify());
         Self {
             workspace,
@@ -424,11 +453,14 @@ impl SavedRequestsPane {
             searched: false,
             results_expanded: true,
             pending_search: None,
+            last_search_id: None,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             entries,
             expanded: HashMap::new(),
             restoring,
+            deleting: false,
+            exporting: false,
             confirm_delete: None,
             error,
             _tag_catalog_subscription: tag_catalog_subscription,
@@ -440,6 +472,9 @@ impl SavedRequestsPane {
     }
 
     fn run_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.deleting || self.exporting || self.restoring {
+            return;
+        }
         let Some(search) = &mut self.search else {
             return;
         };
@@ -455,6 +490,7 @@ impl SavedRequestsPane {
         self.results_expanded = true;
         self.entries.clear();
         self.expanded.clear();
+        self.last_search_id = None;
         self.error = None;
         static NEXT_SEARCH: AtomicU32 = AtomicU32::new(0);
         let id = NEXT_SEARCH.fetch_add(1, Ordering::Relaxed);
@@ -467,7 +503,7 @@ impl SavedRequestsPane {
             .map_err(|error| error.to_string())
             .and_then(|result| result);
         if let Err(error) = result {
-            self.finish_search(Err(error), cx);
+            self.finish_search(id, Err(error), cx);
         }
         cx.notify();
     }
@@ -478,10 +514,12 @@ impl SavedRequestsPane {
 
     pub(super) fn finish_search(
         &mut self,
+        id: u32,
         result: Result<Vec<SavedRequestEntry>, String>,
         cx: &mut Context<Self>,
     ) {
         self.pending_search = None;
+        self.last_search_id = result.is_ok().then_some(id);
         self.reload(result, cx);
     }
 
@@ -500,6 +538,67 @@ impl SavedRequestsPane {
         cx.notify();
     }
 
+    pub(super) fn set_export_status(
+        &mut self,
+        exporting: bool,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.exporting = exporting;
+        self.error = error.map(Into::into);
+        cx.notify();
+    }
+
+    pub(super) fn finish_delete(
+        &mut self,
+        deleted: Option<(&SharedString, RequestList, &str)>,
+        error: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.deleting = false;
+        self.confirm_delete = None;
+        if let Some((row_id, list, source_id)) = deleted {
+            self.entries.retain(|entry| entry.id != *row_id);
+            if list == RequestList::Archive {
+                for entry in &mut self.entries {
+                    entry.retain_archive_id(|id| id != source_id);
+                }
+            }
+            self.expanded.remove(row_id);
+            self.error = None;
+        } else {
+            self.error = error.map(Into::into);
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn export_results(&mut self, cx: &mut Context<Self>) {
+        if self.exporting || self.restoring || self.deleting || self.entries.is_empty() {
+            return;
+        }
+        let Some(search_id) = self.last_search_id else {
+            self.error = Some("The matching requests are no longer available to export.".into());
+            cx.notify();
+            return;
+        };
+        self.exporting = true;
+        self.error = None;
+        let row_ids: Vec<&str> = self.entries.iter().map(SavedRequestEntry::id).collect();
+        let result = self.workspace.update(cx, |workspace, _| {
+            workspace.export_search_results(search_id, &row_ids)
+        });
+        if let Err(error) = result
+            .map_err(|error| error.to_string())
+            .and_then(|res| res)
+        {
+            self.exporting = false;
+            self.error = Some(error.into());
+        }
+        cx.notify();
+    }
+
     pub(super) fn reload(
         &mut self,
         entries: Result<Vec<SavedRequestEntry>, String>,
@@ -507,8 +606,22 @@ impl SavedRequestsPane {
     ) {
         match entries {
             Ok(entries) => {
-                self.expanded
-                    .retain(|id, _| entries.iter().any(|entry| entry.id == *id));
+                self.expanded.retain(|id, (rev, _)| {
+                    rev.as_deref().is_some_and(|cached_rev| {
+                        !cached_rev.is_empty()
+                            && entries.iter().any(|entry| {
+                                entry.id == *id && entry.revision.as_deref() == Some(cached_rev)
+                            })
+                    })
+                });
+                if let Some((confirm_id, confirm_rev)) = &self.confirm_delete
+                    && !entries.iter().any(|entry| {
+                        entry.id == *confirm_id
+                            && entry.revision.as_deref().unwrap_or("") == confirm_rev.as_ref()
+                    })
+                {
+                    self.confirm_delete = None;
+                }
                 self.entries = entries;
             }
             Err(error) => self.error = Some(error.into()),
@@ -517,6 +630,9 @@ impl SavedRequestsPane {
     }
 
     fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.deleting {
+            return;
+        }
         let _ = self.workspace.update(cx, |workspace, cx| {
             workspace.close_saved_requests(window, cx)
         });
@@ -528,6 +644,9 @@ impl SavedRequestsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.deleting {
+            return;
+        }
         let _ = self.workspace.update(cx, |workspace, cx| {
             workspace.open_tags_view(Some(tag_name), window, cx)
         });
@@ -540,10 +659,14 @@ impl SavedRequestsPane {
         } else {
             format!("{count} results")
         };
+        let busy =
+            self.restoring || self.deleting || self.exporting || self.confirm_delete.is_some();
         div()
             .flex()
             .flex_none()
             .items_center()
+            .justify_between()
+            .gap_2()
             .when(count == 0, |line| {
                 line.child(div().px_2().child(label.clone()))
             })
@@ -564,13 +687,73 @@ impl SavedRequestsPane {
                             cx.notify();
                         })),
                 )
+                .child(
+                    Button::new("export-request-search-results")
+                        .custom(
+                            ButtonCustomVariant::new(cx)
+                                .hover(palette::get(cx).hover)
+                                .active(palette::get(cx).active),
+                        )
+                        .with_size(Size::Small)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .icon(
+                            Icon::default()
+                                .data(include_bytes!("../../../assets/icons/download.svg")),
+                        )
+                        .label(if self.exporting {
+                            "Exporting…"
+                        } else {
+                            "Export"
+                        })
+                        .accessibility_label("Export search results as JSON")
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.export_results(cx))),
+                )
             })
     }
 
+    fn entry_target<'a>(
+        &self,
+        id: &'a str,
+    ) -> (RequestList, &'a str, Option<u32>, Option<SharedString>) {
+        let entry = self.entries.iter().find(|entry| entry.id == id);
+        let open_tab = entry.and_then(SavedRequestEntry::open_history_tab_id);
+        let expected_revision = if open_tab.is_some() {
+            None
+        } else {
+            Some(
+                entry
+                    .and_then(|entry| entry.revision.clone())
+                    .unwrap_or_default(),
+            )
+        };
+        let (list, source_id) = match self.list {
+            RequestList::Search => self.list.source(id),
+            list => (list, id),
+        };
+        let source_id = if open_tab.is_some() {
+            source_id.strip_prefix("open:").unwrap_or(source_id)
+        } else {
+            source_id
+        };
+        (list, source_id, open_tab, expected_revision)
+    }
+
     fn restore(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let (list, id) = self.list.source(id);
+        if self.deleting || self.restoring || self.exporting {
+            return;
+        }
+        let (list, source_id, open_tab, expected_revision) = self.entry_target(id);
         match self.workspace.update(cx, |workspace, cx| {
-            workspace.restore_saved_request(list, id, window, cx)
+            workspace.restore_saved_request(
+                list,
+                source_id,
+                open_tab,
+                expected_revision.as_deref(),
+                window,
+                cx,
+            )
         }) {
             Ok(Ok(started)) => self.set_restore_status(started, None, cx),
             Ok(Err(error)) => self.set_restore_status(false, Some(error), cx),
@@ -579,36 +762,79 @@ impl SavedRequestsPane {
     }
 
     fn delete(&mut self, id: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        let (list, source_id) = self.list.source(id);
-        self.error = match self.workspace.update(cx, |workspace, cx| {
-            workspace.delete_saved_request(list, source_id, cx)
-        }) {
-            Ok(Ok(())) => {
-                self.entries.retain(|entry| entry.id != *id);
-                self.expanded.remove(id);
-                self.confirm_delete = None;
-                self.focus.focus(window, cx);
-                None
-            }
-            Ok(Err(error)) => Some(error.into()),
-            Err(error) => Some(error.to_string().into()),
+        if self.deleting || self.restoring || self.exporting {
+            return;
+        }
+        let Some((confirm_id, confirmed_revision)) = self.confirm_delete.as_ref() else {
+            return;
         };
+        let (list, source_id, open_tab, expected_revision) = self.entry_target(id);
+        let entry_present = self.entries.iter().any(|entry| entry.id == *id);
+        if confirm_id != id
+            || open_tab.is_some()
+            || !entry_present
+            || expected_revision.as_deref() != Some(confirmed_revision.as_ref())
+        {
+            self.confirm_delete = None;
+            self.error = Some(
+                "This saved request changed before deletion was confirmed. Check the updated entry and try again."
+                    .into(),
+            );
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let confirmed_revision = confirmed_revision.clone();
+        self.deleting = true;
+        self.error = None;
+        self.focus.focus(window, cx);
+        let result = self.workspace.update(cx, |workspace, _| {
+            workspace.delete_saved_request(
+                list,
+                id.clone(),
+                source_id,
+                open_tab,
+                Some(confirmed_revision.as_ref()),
+            )
+        });
+        if let Err(error) = result
+            .map_err(|error| error.to_string())
+            .and_then(|res| res)
+        {
+            self.deleting = false;
+            self.error = Some(error.into());
+        }
         cx.notify();
     }
 
     fn toggle_preview(&mut self, id: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
         if self.expanded.remove(id).is_none() {
-            let (list, source_id) = self.list.source(id);
+            let (list, source_id, open_tab, expected_revision) = self.entry_target(id);
+            let search_id = (self.list == RequestList::Search)
+                .then_some(self.last_search_id)
+                .flatten();
+            let revision = self
+                .entries
+                .iter()
+                .find(|entry| entry.id == *id)
+                .and_then(|entry| entry.revision.clone());
             let preview = self
                 .workspace
                 .read_with(cx, |workspace, cx| {
-                    workspace.preview_saved_request(list, source_id, cx)
+                    workspace.preview_saved_request(
+                        list,
+                        source_id,
+                        open_tab,
+                        expected_revision.as_deref(),
+                        search_id,
+                        cx,
+                    )
                 })
                 .map_err(|error| error.to_string())
                 .and_then(|result| result)
                 .map(|preview| ExpandedRequest::new(preview, window, cx))
                 .map_err(SharedString::from);
-            self.expanded.insert(id.clone(), preview);
+            self.expanded.insert(id.clone(), (revision, preview));
         }
         cx.notify();
     }
@@ -618,18 +844,22 @@ impl SavedRequestsPane {
         let row_id = id.clone();
         let restore_id = id.clone();
         let delete_id = id.clone();
+        let delete_revision = entry.revision.clone().unwrap_or_default();
         let preview_id = id.clone();
-        let preview = self.expanded.get(&id);
+        let preview = self.expanded.get(&id).map(|(_, preview)| preview);
         let expanded = preview.is_some();
         let disclosure_icon = if expanded {
             include_bytes!("../../../assets/icons/chevron-down.svg").as_slice()
         } else {
             include_bytes!("../../../assets/icons/chevron-right.svg").as_slice()
         };
-        let confirming = self.confirm_delete.as_ref() == Some(&id);
-        let busy = self.restoring || self.confirm_delete.is_some();
-        let open_history_tab =
-            self.list.source(&id).0 == RequestList::History && entry.open_tab.is_some();
+        let confirming = self
+            .confirm_delete
+            .as_ref()
+            .is_some_and(|(confirm_id, _)| confirm_id == &id);
+        let busy =
+            self.restoring || self.deleting || self.exporting || self.confirm_delete.is_some();
+        let open_history_tab = entry.open_history_tab_id().is_some();
         let restore_label = if open_history_tab {
             "Switch to open tab"
         } else {
@@ -775,7 +1005,8 @@ impl SavedRequestsPane {
                                         .data(include_bytes!("../../../assets/icons/delete.svg")),
                                 )
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.confirm_delete = Some(delete_id.clone());
+                                    this.confirm_delete =
+                                        Some((delete_id.clone(), delete_revision.clone()));
                                     this.error = None;
                                     this.focus.focus(window, cx);
                                     cx.notify();
@@ -889,8 +1120,12 @@ impl SavedRequestsPane {
                         .child(
                             action_button("cancel-delete", cx)
                                 .with_size(Size::Small)
+                                .disabled(self.deleting)
                                 .label("Cancel")
                                 .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.deleting {
+                                        return;
+                                    }
                                     this.confirm_delete = None;
                                     this.error = None;
                                     this.focus.focus(window, cx);
@@ -902,7 +1137,12 @@ impl SavedRequestsPane {
                                 .danger()
                                 .cursor_pointer()
                                 .with_size(Size::Small)
-                                .label("Delete")
+                                .disabled(self.deleting)
+                                .label(if self.deleting {
+                                    "Deleting…"
+                                } else {
+                                    "Delete"
+                                })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.delete(&id, window, cx)
                                 })),
@@ -958,6 +1198,7 @@ impl Render for SavedRequestsPane {
                     .child(
                         action_button("close-archive", cx)
                             .with_size(Size::Small)
+                            .disabled(self.deleting)
                             .accessibility_label("Close saved requests")
                             .icon(
                                 Icon::default()
@@ -978,7 +1219,12 @@ impl Render for SavedRequestsPane {
                                 Icon::default()
                                     .data(include_bytes!("../../../assets/icons/search.svg")),
                             )
-                            .disabled(self.restoring || self.confirm_delete.is_some())
+                            .disabled(
+                                self.restoring
+                                    || self.deleting
+                                    || self.exporting
+                                    || self.confirm_delete.is_some(),
+                            )
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.run_search(window, cx)),
                             ),
@@ -1042,6 +1288,7 @@ impl Render for SavedRequestsPane {
 pub(super) struct ArchiveConfirmDialog {
     tab_id: u32,
     archive_id: SharedString,
+    expected_revision: Option<SharedString>,
     request_name: SharedString,
     workspace: WeakEntity<Workspace>,
     focus: FocusHandle,
@@ -1051,6 +1298,7 @@ impl ArchiveConfirmDialog {
     pub(super) fn new(
         tab_id: u32,
         archive_id: SharedString,
+        expected_revision: Option<SharedString>,
         request_name: SharedString,
         workspace: WeakEntity<Workspace>,
         cx: &mut Context<Self>,
@@ -1058,6 +1306,7 @@ impl ArchiveConfirmDialog {
         Self {
             tab_id,
             archive_id,
+            expected_revision,
             request_name,
             workspace,
             focus: cx.focus_handle(),
@@ -1065,16 +1314,17 @@ impl ArchiveConfirmDialog {
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = self
-            .workspace
-            .update(cx, |workspace, cx| workspace.close_archive_confirm(window, cx));
+        let _ = self.workspace.update(cx, |workspace, cx| {
+            workspace.close_archive_confirm(window, cx)
+        });
     }
 
     fn confirm(&mut self, overwrite: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let replace_id = overwrite.then(|| self.archive_id.clone());
+        let replace_target =
+            overwrite.then(|| (self.archive_id.clone(), self.expected_revision.clone()));
         let tab_id = self.tab_id;
         let _ = self.workspace.update(cx, |workspace, cx| {
-            workspace.confirm_archive_tab(tab_id, replace_id, window, cx)
+            workspace.confirm_archive_tab(tab_id, replace_target, window, cx)
         });
     }
 }

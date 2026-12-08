@@ -36,6 +36,7 @@ mod response_headers;
 #[path = "../../editor/src/search_panel.rs"]
 mod search_panel;
 mod tags_view;
+mod transfer_dialogs;
 use body_toolbar::{
     bordered_action_button, editor_separator_color, search_tooltip, toolbar_button_style,
 };
@@ -85,6 +86,9 @@ pub fn run(
     preview_saved_request: Function,
     request_tags: String,
     persist_request_tags: Function,
+    export_requests: Function,
+    pick_import_file: Function,
+    apply_import: Function,
     sbom_url: String,
     notice_url: String,
 ) -> Result<(), JsValue> {
@@ -129,6 +133,9 @@ pub fn run(
                 restore_saved_request,
                 delete_saved_request,
                 preview_saved_request,
+                export_requests,
+                pick_import_file,
+                apply_import,
             };
             cx.new(|cx| {
                 Workspace::new(
@@ -335,8 +342,69 @@ pub fn finish_saved_request_restore(error: String) {
 }
 
 #[wasm_bindgen]
+pub fn finish_saved_request_delete(error: String) {
+    update_workspace_in_window(|view, window, cx| {
+        view.finish_saved_request_delete(error, window, cx)
+    });
+}
+
+#[wasm_bindgen]
 pub fn sync_shared_storage() {
     update_workspace_in_window(|view, _, cx| view.sync_shared_storage(cx));
+}
+
+#[wasm_bindgen]
+pub fn set_tab_uuid(tab_id: u32, uuid: String) {
+    update_workspace_in_window(|view, _, cx| view.set_tab_uuid(tab_id, uuid, cx));
+}
+
+#[wasm_bindgen]
+pub fn finish_export(error: String) {
+    update_workspace_in_window(|view, window, cx| view.finish_export(error, window, cx));
+}
+
+#[wasm_bindgen]
+pub fn open_import_dialog(summary: &str) {
+    let summary =
+        serde_json::from_str(summary).unwrap_or_else(|error| transfer_dialogs::ImportSummary {
+            file_name: "Selected file".into(),
+            history_count: None,
+            replace_history_count: None,
+            archive_count: None,
+            replace_archive_count: None,
+            add_evicted_history_count: 0,
+            error: Some(format!("Could not read import summary: {error}").into()),
+        });
+    update_workspace_in_window(|view, window, cx| view.open_import_dialog(summary, window, cx));
+}
+
+#[wasm_bindgen]
+pub fn finish_import(result: &str) {
+    let result =
+        serde_json::from_str(result).unwrap_or_else(|error| transfer_dialogs::ImportResult {
+            mode: transfer_dialogs::ImportMode::Add,
+            has_history: false,
+            has_archive: false,
+            added_history: 0,
+            skipped_history: 0,
+            pruned_history: 0,
+            evicted_history: 0,
+            dropped_history: 0,
+            added_archive: 0,
+            skipped_archive: 0,
+            imported_tags: Vec::new(),
+            updated_replace_history_count: None,
+            updated_replace_archive_count: None,
+            updated_add_evicted_history_count: None,
+            error: Some(format!("Could not read import result: {error}").into()),
+        });
+    update_workspace_in_window(|view, window, cx| view.finish_import(result, window, cx));
+}
+
+#[wasm_bindgen]
+pub fn set_transfer_busy(activity: &str) {
+    let activity = transfer_dialogs::TransferActivity::from_wire(activity);
+    update_workspace_in_window(|view, window, cx| view.set_transfer_busy(activity, window, cx));
 }
 
 #[wasm_bindgen]

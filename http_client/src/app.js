@@ -9,26 +9,50 @@ import { DocumentClient } from '../../editor/src/document-client.js';
 import '../../editor/src/editor-shell.css';
 import { extractBinaryFile, isHtmlResponse, prepareRequestBody } from './transport.js';
 import {
-  ARCHIVE_KEY, archiveRequest, listArchivedRequests, readArchivedPreview, readArchivedRequest,
-  removeArchivedRequest, readArchive, requestPreview, restoreBinaryFile, serializeBinaryFile,
+  STORE_ARCHIVE, STORE_HISTORY, STORE_META, SYNC_CHANNEL_NAME, createRequestDatabase,
+  formatStorageError,
+} from './request-db.js';
+import {
+  archiveRequest, listArchivedRequestsFromEntries, readArchive,
+  readArchivedPreviewFromEntries, readArchivedRequest, removeArchivedRequest,
+  requestPreview, restoreBinaryFile, serializeBinaryFile, sortArchiveEntries,
 } from './request-archive.js';
 import {
-  SHARED_HISTORY_KEY, clearSharedHistoryArchiveId, closeSharedHistoryTab, historyEntryId,
-  historyRequestPreview, isClosedTab, pickUnusedTabId, pruneClosedTabs, readSharedHistory,
-  reclaimWindowHistory, releaseWindowHistory, removeSharedHistory, storeOpenTabsOnly,
-  storeWorkspace, syncSharedRunHistory, transferOrRemoveRestoredHistory, upsertSharedRunHistory,
-  visibleSharedHistory, writeSharedHistory,
+  ACTIVE_WINDOW_REFRESH_MS, META_DEFAULTS_KEY, META_TAGS_KEY,
+  clearOrphanedCloseTokens, closeSharedHistoryTab, deleteOpenTabsSnapshotIfInactive,
+  historyEntryId, historyRequestPreview, incompletePartsList, inferIncompleteParts,
+  isClosedTab, isWindowActive, markSharedHistoryCloseFailed, markWindowActive,
+  markWindowInactive, patchSharedHistoryEntryWithRevision, pickUnusedTabId,
+  pruneClosedTabs, pruneInactiveOpenTabs, pruneSharedHistory, readActiveWindowIds,
+  readMetaValue, readOpenTabsSnapshot, readSharedHistory, reconcileLiveTabUuids,
+  reconcileRestoredTabUuids, reclaimWindowHistory, recoverPendingCloseTab,
+  releaseWindowHistory, removeSharedHistory, syncSharedRunHistory,
+  tabRestoredIncompleteParts, transferOrRemoveRestoredHistory,
+  upsertSharedRunHistory, visibleSharedHistory, writeMetaValue,
+  writeOpenTabsSnapshot,
 } from './request-history.js';
+import {
+  INCOMPLETE_BODY_HISTORY_ERROR, INCOMPLETE_HISTORY_ERROR,
+  RECOVERED_INCOMPLETE_HISTORY_ERROR, classifyHistoryReopen,
+  commitImportToDatabase, commitPendingClosePatchWithQuotaFallback,
+  computeCollectionFingerprints, computeImportPreview, createIncompleteBodyTracker,
+  createPendingImportController, createTransferLockCoordinator, ensurePendingJsonBody,
+  ensurePendingJsonBodySnapshot, exportEntriesToPayload, exportFileName,
+  findAffectedCloseFailure, parseImportPayload, prepareClosedHistoryForSearch,
+  resolveArchiveBody, resolvePendingClosePatch, resolveSearchTabSnapshot,
+  selectSearchSnapshotForExport, selectSearchSnapshotItem,
+} from './request-transfer.js';
 import { createClipboardMonitor } from './clipboard-monitor.js';
 import init, {
   advance_body_preparation, apply_syntax, begin_response, binary_drop_tab, binary_paste_tab,
   body_preparation_progress, cancel_body_preparation, consume_custom_context_menu, finish_archive,
-  finish_saved_request_restore, open_archived_request, open_history_request,
-  finish_body_action, finish_request_error, finish_request_search, handle_editor_shortcut,
-  import_curl, install_body, install_non_json_response, looks_like_curl, mark_request_run,
+  finish_saved_request_delete, finish_saved_request_restore, open_archived_request,
+  open_history_request, finish_body_action, finish_export, finish_import, finish_request_error,
+  finish_request_search, handle_editor_shortcut, import_curl, install_body,
+  install_non_json_response, looks_like_curl, mark_request_run, open_import_dialog,
   paste_request_cookies, prepare_body, restore_open_tabs, run, save_open_tabs,
   selected_response_text, set_binary_drag_over, set_binary_file, set_clipboard_curl,
-  set_color_scheme, set_request_loading, sync_shared_storage,
+  set_color_scheme, set_request_loading, set_tab_uuid, set_transfer_busy, sync_shared_storage,
 } from './wasm/gpui_http_client_web.js';
 
 function downloadName({ headers, url }) {
@@ -61,8 +85,20 @@ function openBlobInNewTab(url) {
   link.remove();
 }
 
-function createTabDocuments(tab, transport, rememberTabs, onRun) {
+function createTabDocuments(
+  tab,
+  transport,
+  rememberTabs,
+  onRun,
+  onArchive,
+  onStorageChange = () => {},
+) {
   let disposed = false;
+  let closing = false;
+  let failedCloseReadError;
+  const markClosing = () => {
+    closing = true;
+  };
   let responseDownload;
   let responseHtml;
   let responseHtmlUrl;
@@ -70,6 +106,15 @@ function createTabDocuments(tab, transport, rememberTabs, onRun) {
   let sourceBody;
   let originalRequestBody;
   let pendingRequestBody;
+  let requestReadToken = 0;
+  const incompleteBody = createIncompleteBodyTracker(() => {
+    if (rememberTabs && !disposed) onStorageChange();
+  });
+  const markBodyIncomplete = (parts = { json: true }) => incompleteBody.markIncomplete(parts);
+  const restoredIncompleteParts = () => incompleteBody.parts();
+  const hasRestoredIncompleteBody = (bodyFormat = null) => incompleteBody.isIncomplete(bodyFormat);
+  const clearRestoredJsonIncompleteBody = (notify = false) => incompleteBody.clearJson(notify);
+  const clearRestoredBinaryIncompleteBody = (notify = false) => incompleteBody.clearBinary(notify);
   const finish = (response, action, error = '') =>
     finish_body_action(tab, response, action, 0, '', String(error));
   const bodyEditor = (response, metadata) => ({
@@ -80,13 +125,19 @@ function createTabDocuments(tab, transport, rememberTabs, onRun) {
     open_prepared_json5_file: (_name, _view, highlights, folds, brackets, diagnostics) => {
       const installed = install_body(tab, response, metadata(), highlights, folds, brackets, diagnostics);
       if (installed && response) responseDownload = undefined;
-      if (installed && !response) {
-        originalRequestBody = pendingRequestBody ?? originalRequestBody;
-        sourceBody = originalRequestBody;
-        pendingRequestBody = undefined;
-        if (pendingRestore) {
-          pendingRestore.resolve();
-          pendingRestore = undefined;
+      if (!response) {
+        if (installed) {
+          originalRequestBody = pendingRequestBody ?? originalRequestBody;
+          sourceBody = originalRequestBody;
+          pendingRequestBody = undefined;
+          incompleteBody.finishLoad(true);
+          if (pendingRestore) {
+            pendingRestore.resolve();
+            pendingRestore = undefined;
+          }
+        } else {
+          pendingRequestBody = undefined;
+          incompleteBody.finishLoad(false);
         }
       }
       return installed;
@@ -98,6 +149,7 @@ function createTabDocuments(tab, transport, rememberTabs, onRun) {
   const pendingBodies = [];
   const rejectRequestBody = error => {
     pendingRequestBody = undefined;
+    incompleteBody.failLoad();
     if (pendingRestore) {
       pendingRestore.reject(error);
       pendingRestore = undefined;
@@ -114,8 +166,10 @@ function createTabDocuments(tab, transport, rememberTabs, onRun) {
   }, rejectRequestBody, {
     onLoading: load => set_request_loading(tab, !!load),
     onSaveError: error => pendingBodies.shift()?.reject(error),
-    onConverted: (revision, content, error = '') =>
-      finish_body_action(tab, false, 'convert', revision, content, error),
+    onConverted: (revision, content, error = '') => {
+      if (!error) clearRestoredJsonIncompleteBody(true);
+      finish_body_action(tab, false, 'convert', revision, content, error);
+    },
   });
   const readJsonBody = (convertToJson = false, minimizeJson = false) => new Promise((resolve, reject) => {
     const formatting = minimizeJson ? (convertToJson ? 'minimize' : 'minimize-json') : 'keep';
@@ -123,11 +177,14 @@ function createTabDocuments(tab, transport, rememberTabs, onRun) {
     requestDocuments.save('HTTP request', formatting, convertToJson);
   });
   const stageRequestBody = body => { sourceBody = body; };
-  const loadRequest = (body, name = 'request.json5') => {
+  const loadRequest = (body, name = 'request.json5', { clearIncomplete = true, revert = false } = {}) => {
     if (disposed) return;
     pendingRequestBody = body;
+    incompleteBody.beginLoad({ clearIncomplete, revert });
     try { requestDocuments.openText(name, body); }
     catch (error) {
+      pendingRequestBody = undefined;
+      incompleteBody.failLoad();
       requestDocuments.abortOpen();
       set_request_loading(tab, false);
       rejectRequestBody(error);
@@ -135,10 +192,13 @@ function createTabDocuments(tab, transport, rememberTabs, onRun) {
   };
   const loadArchivedJson = body => new Promise((resolve, reject) => {
     pendingRestore = { resolve, reject };
-    loadRequest(body);
+    loadRequest(body, 'request.json5', { clearIncomplete: false });
   });
   const queueEdit = payload => {
+    requestReadToken += 1;
+    pendingRequestBody = undefined;
     sourceBody = undefined;
+    clearRestoredJsonIncompleteBody(true);
     requestDocuments.edit(JSON.parse(payload));
   };
   let responseMetadata;
@@ -159,7 +219,8 @@ function createTabDocuments(tab, transport, rememberTabs, onRun) {
     bodyEditor(true, () => responseMetadata),
     (name, body) => downloadFile(name, new Blob([body], { type: 'application/json;charset=utf-8' })),
     reportResponseError,
-    { onSaveError: error => finish(true, 'download', error) });
+    { onSaveError: error => finish(true, 'download', error) },
+  );
   const openResponse = ({ body, ...metadata }) => {
     if (disposed) return;
     clearResponseHtml();
@@ -202,7 +263,7 @@ function createTabDocuments(tab, transport, rememberTabs, onRun) {
       switch (action) {
         case 'revert':
           if (!response && originalRequestBody !== undefined) {
-            loadRequest(originalRequestBody, requestDocuments.originalDocument.name);
+            loadRequest(originalRequestBody, requestDocuments.originalDocument.name, { revert: true });
           }
           break;
         case 'convert':
@@ -219,38 +280,86 @@ function createTabDocuments(tab, transport, rememberTabs, onRun) {
       finish(response, action, error?.message ?? error);
     }
   };
+  let pendingRequestRead;
   const openRequestFile = async file => {
-    try { loadRequest(await file.text(), file.name); }
-    catch (error) { finish(false, 'open', error?.message ?? error); }
+    failedCloseReadError = undefined;
+    const token = ++requestReadToken;
+    const reading = (async () => {
+      let text;
+      try {
+        text = await file.text();
+      } catch (error) {
+        if (token !== requestReadToken) return undefined;
+        if (disposed || closing) failedCloseReadError = error;
+        throw error;
+      }
+      if (token !== requestReadToken) return undefined;
+      if (disposed) {
+        pendingRequestBody = undefined;
+        sourceBody = text;
+      } else {
+        loadRequest(text, file.name);
+      }
+      return text;
+    })();
+    pendingRequestRead = reading;
+    if (rememberTabs && !disposed) onStorageChange();
+    try {
+      await reading;
+    } catch (error) {
+      if (token === requestReadToken) finish(false, 'open', error?.message ?? error);
+    } finally {
+      if (pendingRequestRead === reading) pendingRequestRead = undefined;
+      if (rememberTabs && !disposed) onStorageChange();
+    }
   };
   let binaryFile;
   let savedAttachment;
+  let pendingAttachment;
   const setBinaryFile = (file, encoded) => {
+    clearRestoredBinaryIncompleteBody(false);
     binaryFile = file;
     savedAttachment = encoded;
+    pendingAttachment = undefined;
     set_binary_file(tab, file.name, file.size);
     if (!rememberTabs || encoded) return;
-    void serializeBinaryFile(file).then(attachment => {
-      if (!disposed && binaryFile === file) savedAttachment = attachment;
-    }, error => console.warn('Could not remember request attachment:', error));
+    onStorageChange();
+    const encoding = serializeBinaryFile(file).then(attachment => {
+      if (binaryFile === file) {
+        savedAttachment = attachment;
+        if (!disposed) onStorageChange();
+      }
+      return attachment;
+    }, error => {
+      console.warn('Could not remember request attachment:', error);
+      return undefined;
+    }).finally(() => {
+      if (pendingAttachment === encoding) pendingAttachment = undefined;
+    });
+    pendingAttachment = encoding;
   };
   const clearBinaryFile = () => {
+    clearRestoredBinaryIncompleteBody(false);
     binaryFile = undefined;
     savedAttachment = undefined;
+    pendingAttachment = undefined;
+    if (rememberTabs && !disposed) onStorageChange();
   };
   const copyRequestTo = async (destination, editorBody) => {
+    const incompleteParts = incompleteBody.parts();
     const draft = jsonBodyForStorage(editorBody);
     destination.stageRequestBody(draft);
-    // File contents are immutable. Each tab still owns its attachment choice.
     if (binaryFile) destination.setBinaryFile(binaryFile, savedAttachment);
     const body = sourceBody === undefined && requestDocuments.active
       ? await readJsonBody().catch(() => draft)
       : draft;
-    destination.loadRequest(body);
+    if (incompleteParts.json || incompleteParts.binary) {
+      destination.markBodyIncomplete(incompleteParts);
+    }
+    destination.loadRequest(body, 'request.json5', { clearIncomplete: !incompleteParts.json });
   };
   const send = (payload, text) => {
     const { convert_json_on_send, minimize_json_on_send, ...request } = JSON.parse(payload);
-    // Request host permissions synchronously inside the user gesture before yielding.
     let permissionCheck;
     try {
       const pending = transport.prepareSend?.(request);
@@ -260,7 +369,6 @@ function createTabDocuments(tab, transport, rememberTabs, onRun) {
       permissionCheck = Promise.reject(error);
       permissionCheck.catch(() => {});
     }
-    // Return to GPUI after its click handler releases the view.
     void Promise.resolve().then(async () => {
       if (disposed) return;
       await permissionCheck;
@@ -275,15 +383,18 @@ function createTabDocuments(tab, transport, rememberTabs, onRun) {
       .then(response => { if (response && !disposed) openResponse(response); })
       .catch(reportResponseError);
   };
-  const archive = async (payload, text, replaceId) => {
+  const archive = async (payload, text, replaceId, expectedRevision) => {
     const request = JSON.parse(payload);
-    let body = text;
-    if (request.body_format === 'json') {
-      body = await readJsonBody();
-    } else if (request.body_format === 'binary' && binaryFile) {
-      body = savedAttachment ?? await serializeBinaryFile(binaryFile);
-    }
-    return archiveRequest({ ...request, body }, replaceId);
+    const body = await resolveArchiveBody(request, text, {
+      hasRestoredIncompleteBody,
+      hasPendingRequestRead,
+      hasBinaryFile,
+      ensureJsonBody,
+      ensureJsonBodySnapshot,
+      readJsonBody,
+      ensureAttachment,
+    });
+    return onArchive({ ...request, body }, replaceId, expectedRevision);
   };
   const dispose = () => {
     disposed = true;
@@ -296,13 +407,69 @@ function createTabDocuments(tab, transport, rememberTabs, onRun) {
       documents.worker?.terminate();
     }
   };
-  // Keep the exact original bytes until the request editor is changed.
-  const jsonBodyForStorage = editorBody => sourceBody ?? editorBody ?? '';
+  const jsonBodyForStorage = editorBody => pendingRequestBody ?? sourceBody ?? editorBody ?? '';
+  const hasPendingRequestRead = () => Boolean(pendingRequestRead);
+  const ensureJsonBody = editorBody => ensurePendingJsonBody(
+    () => pendingRequestRead,
+    () => jsonBodyForStorage(editorBody),
+    () => failedCloseReadError,
+  );
+  const ensureJsonBodySnapshot = editorBody => ensurePendingJsonBodySnapshot(
+    () => pendingRequestRead,
+    () => jsonBodyForStorage(editorBody),
+    () => incompleteBody.isIncomplete('json'),
+    () => failedCloseReadError,
+  );
   const attachment = () => savedAttachment;
-  return { loadRequest, loadArchivedJson, stageRequestBody, copyRequestTo, queueEdit, openResponse, reportResponseError, send, archive, setBinaryFile, clearBinaryFile, downloadResponse, openHtmlResponse, bodyAction, openRequestFile, dispose, jsonBodyForStorage, attachment };
+  const hasBinaryFile = () => Boolean(binaryFile);
+  const hasUnencodedBinaryFile = () => Boolean(binaryFile && !savedAttachment);
+  const incompleteBodyParts = () => ({
+    json: incompleteBody.isIncomplete('json') || hasPendingRequestRead(),
+    binary: incompleteBody.isIncomplete('binary') || hasUnencodedBinaryFile(),
+  });
+  const hasIncompleteBody = (bodyFormat = null) => {
+    if (bodyFormat === 'json') return incompleteBody.isIncomplete('json') || hasPendingRequestRead();
+    if (bodyFormat === 'binary') return incompleteBody.isIncomplete('binary') || hasUnencodedBinaryFile();
+    if (typeof bodyFormat === 'string' && bodyFormat.length > 0) {
+      return hasPendingRequestRead() || hasUnencodedBinaryFile();
+    }
+    return incompleteBody.isIncomplete() || hasUnencodedBinaryFile() || hasPendingRequestRead();
+  };
+  const ensureAttachment = async () => {
+    for (;;) {
+      const file = binaryFile;
+      if (!file) return undefined;
+      if (savedAttachment) return savedAttachment;
+      const encoded = pendingAttachment
+        ? await pendingAttachment
+        : await serializeBinaryFile(file);
+      if (binaryFile !== file) continue;
+      if (encoded) {
+        if (rememberTabs) {
+          savedAttachment = encoded;
+          if (!disposed) onStorageChange();
+        }
+        return encoded;
+      }
+      const retried = await serializeBinaryFile(file);
+      if (binaryFile !== file) continue;
+      if (rememberTabs && retried) {
+        savedAttachment = retried;
+        if (!disposed) onStorageChange();
+      }
+      return retried;
+    }
+  };
+  return {
+    loadRequest, loadArchivedJson, stageRequestBody, copyRequestTo, queueEdit, openResponse,
+    reportResponseError, send, archive, setBinaryFile, clearBinaryFile, downloadResponse,
+    openHtmlResponse, bodyAction, openRequestFile, dispose, markClosing, jsonBodyForStorage,
+    markBodyIncomplete, restoredIncompleteParts, hasRestoredIncompleteBody, hasPendingRequestRead,
+    ensureJsonBody, ensureJsonBodySnapshot, attachment, hasBinaryFile, hasUnencodedBinaryFile,
+    incompleteBodyParts, hasIncompleteBody, ensureAttachment,
+  };
 }
 
-const openTabsKey = 'json5-http-client.open-tabs.v1';
 const windowIdKey = 'json5-http-client.window-id.v1';
 
 export function reportHttpClientError(error) {
@@ -333,38 +500,482 @@ export async function startHttpClient({
   transport,
   initial = null,
   rememberTabs = true,
-  isolateOpenTabs = false,
-  openTabsStorage = isolateOpenTabs ? sessionStorage : localStorage,
-  sharedStorage = localStorage,
+  idbFactory = globalThis.indexedDB,
+  windowSessionStorage = globalThis.sessionStorage,
 } = {}) {
   const stopHistory = preserveHistoryMouseButtons();
-  const [{ inter, mono, interItalic }, asapSharp] = await Promise.all([loadFonts(), loadTitleFont(), init()]);
+  const db = createRequestDatabase({ idbFactory });
+  const [{ inter, mono, interItalic }, asapSharp] = await Promise.all([
+    loadFonts(),
+    loadTitleFont(),
+    init(),
+  ]);
+
   const tabs = new Map();
   const closedTabs = new Set();
   const openTabIds = () => new Set(Array.from(tabs.keys()).filter(id => !closedTabs.has(id)));
   let previousWindowId = null;
-  let windowId;
-  if (isolateOpenTabs) {
+  let previousWindowActive = false;
+  try {
+    previousWindowId = windowSessionStorage?.getItem?.(windowIdKey) ?? null;
+  } catch {
+    // Session storage may be unavailable; treat as a fresh window.
+  }
+  const windowId = crypto.randomUUID();
+  const rememberWindowId = () => {
     try {
-      previousWindowId = openTabsStorage.getItem(windowIdKey);
-    } catch {
-      // Session storage may be unavailable; treat as a fresh window.
-    }
-    windowId = crypto.randomUUID();
-    try {
-      openTabsStorage.setItem(windowIdKey, windowId);
+      windowSessionStorage?.setItem?.(windowIdKey, windowId);
     } catch (error) {
       console.warn('Could not remember window identity:', error);
     }
+  };
+
+  let dbOpenError = null;
+  let historyCache = [];
+  let historyCacheError = null;
+  let archiveCache = [];
+  let archiveCacheError = null;
+  let restoredOpenTabsSnapshot = null;
+  let requestDefaults = '';
+  let requestTags = '';
+  let workspaceReady = false;
+  let retention;
+  let saveQueued = false;
+  let pageClosing = false;
+  let activeWindowTimer;
+  let syncChannel = null;
+  let remoteTransferBusy = null;
+  let activeImportLockCount = 0;
+
+  const onBeforeUnload = event => {
+    event.preventDefault();
+    event.returnValue = 'Closing this tab may cancel or interrupt the import.';
+  };
+  const acquireImportUnloadGuard = () => {
+    activeImportLockCount += 1;
+    if (activeImportLockCount === 1) {
+      window.addEventListener('beforeunload', onBeforeUnload);
+    }
+  };
+  const releaseImportUnloadGuard = () => {
+    if (activeImportLockCount <= 0) return;
+    activeImportLockCount -= 1;
+    if (activeImportLockCount === 0) {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    }
+  };
+
+  const parseRetentionFromDefaults = raw => {
+    if (!raw) return null;
+    try {
+      const next = JSON.parse(raw)?.history;
+      if (
+        next
+        && (next.mode === 'days' || next.mode === 'entries')
+        && Number.isInteger(next[next.mode])
+        && next[next.mode] >= 0
+      ) {
+        return next;
+      }
+    } catch {
+      // Ignore malformed settings payload.
+    }
+    return null;
+  };
+  const currentRetention = () => retention;
+
+  const broadcastSync = (collections = ['history', 'archive', 'defaults', 'tags']) => {
+    try {
+      syncChannel?.postMessage({ type: 'sync', sender: windowId, collections });
+    } catch {
+      // Best-effort cross-window notification only.
+    }
+  };
+
+  const refreshHistoryCache = async ({ throwOnError = false } = {}) => {
+    try {
+      historyCache = await readSharedHistory(db);
+      historyCacheError = null;
+      dbOpenError = null;
+      return historyCache;
+    } catch (error) {
+      historyCacheError = error;
+      console.warn('Could not read request history:', error);
+      if (throwOnError) throw error;
+      return null;
+    }
+  };
+
+  const refreshArchiveCache = async ({ throwOnError = false } = {}) => {
+    try {
+      archiveCache = await readArchive(db);
+      archiveCacheError = null;
+      dbOpenError = null;
+      return archiveCache;
+    } catch (error) {
+      archiveCacheError = error;
+      console.warn('Could not read archived requests:', error);
+      if (throwOnError) throw error;
+      return null;
+    }
+  };
+
+  const probeWindowAlive = targetWindowId => new Promise(resolve => {
+    if (!targetWindowId || typeof BroadcastChannel !== 'function') {
+      resolve(null);
+      return;
+    }
+    let channel;
+    let settled = false;
+    const finishProbe = result => {
+      if (settled) return;
+      settled = true;
+      try {
+        channel?.close();
+      } catch {
+        // Ignore close errors.
+      }
+      resolve(result);
+    };
+    try {
+      channel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+      channel.onmessage = ({ data }) => {
+        if (data?.type === 'pong-window' && data.target === targetWindowId) {
+          finishProbe(true);
+        }
+      };
+      channel.postMessage({ type: 'ping-window', target: targetWindowId });
+      setTimeout(() => finishProbe(null), 40);
+    } catch {
+      finishProbe(null);
+    }
+  });
+
+  // Hydrate initial IndexedDB state before calling Rust `run(...)`.
+  try {
+    await db.ensureOpen();
+  } catch (error) {
+    dbOpenError = error;
+    historyCacheError = error;
+    archiveCacheError = error;
+    console.warn('Could not open IndexedDB storage:', error);
   }
-  const documentsFor = tab => {
-    if (!tabs.has(tab)) tabs.set(tab, createTabDocuments(tab, transport, rememberTabs, () => {
-      mark_request_run(tab);
-      recordRunTabInHistory(tab);
+
+  if (!dbOpenError) {
+    if (rememberTabs && previousWindowId) {
+      const liveProbe = await probeWindowAlive(previousWindowId);
+      if (liveProbe !== null) {
+        previousWindowActive = liveProbe;
+      } else {
+        try {
+          previousWindowActive = await isWindowActive(db, previousWindowId);
+        } catch {
+          previousWindowActive = false;
+        }
+      }
+    }
+    let openTabsReadFailed = false;
+    const [rawDefaults, rawTags, loadedOpenTabs] = await Promise.all([
+      readMetaValue(db, META_DEFAULTS_KEY).catch(error => {
+        console.warn('Could not read request defaults:', error);
+        return '';
+      }),
+      readMetaValue(db, META_TAGS_KEY).catch(error => {
+        console.warn('Could not read request tags:', error);
+        return '';
+      }),
+      rememberTabs
+        ? readOpenTabsSnapshot(db, previousWindowId ?? windowId).catch(error => {
+          openTabsReadFailed = true;
+          console.warn('Could not read saved open tabs:', error);
+          return null;
+        })
+        : Promise.resolve(null),
+      refreshHistoryCache(),
+      refreshArchiveCache(),
+    ]);
+    requestDefaults = rawDefaults;
+    requestTags = rawTags;
+    restoredOpenTabsSnapshot = loadedOpenTabs;
+    if (!openTabsReadFailed || !previousWindowId) rememberWindowId();
+    const parsedRetention = parseRetentionFromDefaults(requestDefaults);
+    if (parsedRetention) retention = parsedRetention;
+    await markWindowActive(db, windowId).catch(error => {
+      console.warn('Could not register active window:', error);
+    });
+  }
+
+  const refreshActiveWindow = () => {
+    void markWindowActive(db, windowId).catch(error => {
+      console.warn('Could not register active window:', error);
+    });
+  };
+  const stopActiveWindowRefresh = () => {
+    if (activeWindowTimer === undefined) return;
+    clearInterval(activeWindowTimer);
+    activeWindowTimer = undefined;
+  };
+  const startActiveWindowRefresh = () => {
+    stopActiveWindowRefresh();
+    activeWindowTimer = setInterval(refreshActiveWindow, ACTIVE_WINDOW_REFRESH_MS);
+  };
+  startActiveWindowRefresh();
+
+  const fillTabSnapshot = tab => {
+    const documents = tabs.get(tab.id);
+    tab.json_body = documents?.jsonBodyForStorage(tab.json_body) ?? tab.json_body ?? '';
+    tab.attachment = documents?.attachment();
+    const parts = documents ? incompletePartsList(documents.incompleteBodyParts()) : [];
+    if (parts.length > 0) tab.incomplete_parts = parts;
+    else delete tab.incomplete_parts;
+    if (documents?.hasIncompleteBody(tab.request?.body_format)) {
+      tab.incomplete_body = true;
+    } else {
+      delete tab.incomplete_body;
+    }
+    return tab;
+  };
+  const fillTabSnapshotForSearch = async tab => resolveSearchTabSnapshot(
+    fillTabSnapshot(tab),
+    tabs.get(tab.id),
+  );
+
+  let workspaceSaveTail = Promise.resolve();
+  const enqueueWorkspaceTask = fn => {
+    const next = workspaceSaveTail.then(fn, fn);
+    workspaceSaveTail = next.catch(() => {});
+    return next;
+  };
+
+  let runHistoryTail = Promise.resolve();
+  const enqueueRunHistoryTask = fn => {
+    const next = runHistoryTail.then(fn, fn);
+    runHistoryTail = next.catch(() => {});
+    return next;
+  };
+
+  const reconcileActiveOpenTabUuids = (openTabs, sharedEntries) => {
+    if (!Array.isArray(openTabs) || openTabs.length === 0) return [];
+    const changes = reconcileLiveTabUuids(openTabs, sharedEntries, windowId);
+    if (changes.length > 0) {
+      for (const { id, uuid } of changes) set_tab_uuid(id, uuid);
       scheduleWorkspaceSave();
-    }));
+    }
+    return changes;
+  };
+
+  const syncOpenTabUuidsFromStorage = (refreshUi = false) => {
+    if (!workspaceReady || historyCacheError || dbOpenError) return;
+    try {
+      const raw = save_open_tabs();
+      if (!raw) return;
+      const changes = reconcileActiveOpenTabUuids(JSON.parse(raw).tabs ?? [], historyCache);
+      if (refreshUi && changes.length > 0) sync_shared_storage();
+    } catch (error) {
+      console.warn('Could not synchronize open tab IDs:', error);
+    }
+  };
+
+  const handleSyncMessage = async data => {
+    if (!data || typeof data !== 'object') return;
+    if (data.type === 'transfer-state') {
+      transferLock.handleBroadcastMessage(data);
+      return;
+    }
+    if (data.type === 'ping-window' && data.target === windowId) {
+      try {
+        syncChannel?.postMessage({ type: 'pong-window', target: windowId });
+      } catch {
+        // Ignore reply failure.
+      }
+      return;
+    }
+    if (data.type !== 'sync' || data.sender === windowId || !workspaceReady) return;
+    const collections = Array.isArray(data.collections)
+      ? new Set(data.collections)
+      : new Set(['history', 'archive', 'defaults', 'tags']);
+    const updates = [];
+    if (collections.has('defaults')) {
+      updates.push(
+        readMetaValue(db, META_DEFAULTS_KEY).then(raw => {
+          requestDefaults = raw;
+          const next = parseRetentionFromDefaults(raw);
+          if (next) retention = next;
+        }).catch(() => {}),
+      );
+    }
+    if (collections.has('tags')) {
+      updates.push(
+        readMetaValue(db, META_TAGS_KEY).then(raw => {
+          requestTags = raw;
+        }).catch(() => {}),
+      );
+    }
+    if (collections.has('history')) {
+      updates.push(refreshHistoryCache());
+    }
+    if (collections.has('archive')) {
+      updates.push(refreshArchiveCache());
+    }
+    await Promise.all(updates);
+    if (collections.has('history') && !historyCacheError) {
+      syncOpenTabUuidsFromStorage(false);
+    }
+    sync_shared_storage();
+  };
+
+  const reloadCollectionsFromDatabase = async (
+    collections = ['history', 'archive', 'defaults', 'tags'],
+    { syncOpenTabs = false, notifyUi = false } = {},
+  ) => {
+    const selected = new Set(collections);
+    const updates = [];
+    if (selected.has('defaults')) {
+      updates.push(
+        readMetaValue(db, META_DEFAULTS_KEY).then(raw => {
+          requestDefaults = raw;
+          const next = parseRetentionFromDefaults(raw);
+          if (next) retention = next;
+        }).catch(() => {}),
+      );
+    }
+    if (selected.has('tags')) {
+      updates.push(
+        readMetaValue(db, META_TAGS_KEY).then(raw => {
+          requestTags = raw;
+        }).catch(() => {}),
+      );
+    }
+    if (selected.has('history')) {
+      updates.push(refreshHistoryCache());
+    }
+    if (selected.has('archive')) {
+      updates.push(refreshArchiveCache());
+    }
+    await Promise.all(updates);
+    if (syncOpenTabs && selected.has('history') && !historyCacheError) {
+      syncOpenTabUuidsFromStorage(false);
+    }
+    if (notifyUi && workspaceReady && !pageClosing) {
+      sync_shared_storage();
+    }
+  };
+
+  const transferLock = createTransferLockCoordinator({
+    locks: globalThis.navigator?.locks ?? null,
+    windowId,
+    postMessage: payload => {
+      try {
+        syncChannel?.postMessage(payload);
+      } catch {
+        // Best-effort cross-window notification only.
+      }
+    },
+    onRemoteBusyChange: nextKind => {
+      remoteTransferBusy = nextKind;
+      if (workspaceReady) {
+        try {
+          set_transfer_busy(nextKind ?? '');
+        } catch (error) {
+          console.warn('Could not update transfer overlay:', error);
+        }
+      }
+      if (nextKind === null && workspaceReady && !pageClosing) {
+        void reloadCollectionsFromDatabase(
+          ['history', 'archive', 'defaults', 'tags'],
+          { syncOpenTabs: true, notifyUi: true },
+        );
+      }
+    },
+  });
+
+  const startSyncChannel = () => {
+    if (syncChannel || typeof BroadcastChannel !== 'function') return;
+    try {
+      syncChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+      syncChannel.onmessage = ({ data }) => {
+        void handleSyncMessage(data);
+      };
+    } catch {
+      syncChannel = null;
+    }
+  };
+  const closeSyncChannel = () => {
+    if (!syncChannel) return;
+    try {
+      syncChannel.close();
+    } catch {
+      // Ignore close errors.
+    }
+    syncChannel = null;
+  };
+  startSyncChannel();
+  await transferLock.syncRemoteState();
+
+  const onWindowResume = () => {
+    refreshActiveWindow();
+    void transferLock.syncRemoteState();
+    void reloadCollectionsFromDatabase(['history', 'archive'], { syncOpenTabs: true, notifyUi: true });
+  };
+
+  const recordRunTabInHistory = tab => {
+    if (!rememberTabs || !workspaceReady) return;
+    void enqueueRunHistoryTask(async () => {
+      if (!workspaceReady || closedTabs.has(tab)) return;
+      try {
+        const raw = save_open_tabs();
+        if (!raw) return;
+        const session = JSON.parse(raw);
+        const snapshot = session.tabs.find(entry => entry.id === tab);
+        if (!snapshot) return;
+        const stored = await upsertSharedRunHistory(
+          db,
+          fillTabSnapshot(snapshot),
+          windowId,
+          currentRetention(),
+        );
+        historyCache = stored.retained;
+        historyCacheError = null;
+        if (stored.entryId && stored.entryId !== snapshot.uuid) {
+          set_tab_uuid(tab, stored.entryId);
+        }
+        if (stored.droppedForSpace) {
+          console.warn('Browser storage is full. Removed the oldest closed requests to save history.');
+        }
+        broadcastSync(['history']);
+      } catch (error) {
+        console.warn('Could not save run request to history:', error);
+      }
+    });
+  };
+
+  const documentsFor = tab => {
+    if (!tabs.has(tab)) {
+      tabs.set(
+        tab,
+        createTabDocuments(
+          tab,
+          transport,
+          rememberTabs,
+          () => {
+            mark_request_run(tab);
+            recordRunTabInHistory(tab);
+            scheduleWorkspaceSave();
+          },
+          async (request, replaceId, expectedRevision) => {
+            const saved = await archiveRequest(db, request, replaceId, expectedRevision);
+            archiveCache = saved.entries;
+            archiveCacheError = null;
+            broadcastSync(['archive']);
+            return saved.id;
+          },
+          scheduleWorkspaceSave,
+        ),
+      );
+    }
     return tabs.get(tab);
   };
+
   const loadRequest = (tab, body) => queueMicrotask(() => {
     if (closedTabs.has(tab)) return;
     documentsFor(tab).loadRequest(body);
@@ -380,53 +991,178 @@ export async function startHttpClient({
   const queueEdit = (tab, payload) => documentsFor(tab).queueEdit(payload);
   const send = (tab, payload, text) => documentsFor(tab).send(payload, text);
   const downloadResponse = tab => documentsFor(tab).downloadResponse();
-  let workspaceReady = false;
-  let retention;
-  let closedHistory = [];
-  let saveQueued = false;
-  const fillTabSnapshot = tab => {
-    const documents = tabs.get(tab.id);
-    tab.json_body = documents?.jsonBodyForStorage(tab.json_body) ?? tab.json_body ?? '';
-    tab.attachment = documents?.attachment();
-    return tab;
-  };
-  const currentHistory = () => (isolateOpenTabs
-    ? readSharedHistory(sharedStorage, SHARED_HISTORY_KEY)
-    : closedHistory);
-  const recordRunTabInHistory = tab => {
-    if (!isolateOpenTabs || !rememberTabs || !workspaceReady) return;
-    try {
-      const raw = save_open_tabs();
-      if (!raw) return;
-      const session = JSON.parse(raw);
-      const snapshot = session.tabs.find(entry => entry.id === tab);
-      if (!snapshot) return;
-      const stored = upsertSharedRunHistory(
-        sharedStorage,
-        SHARED_HISTORY_KEY,
-        fillTabSnapshot(snapshot),
-        windowId,
-        retention,
-      );
-      if (stored.droppedForSpace) {
-        console.warn('Browser storage is full. Removed the oldest closed requests to save history.');
-      }
-    } catch (error) {
-      console.warn('Could not save run request to history:', error);
+
+  const pendingCloseUpdates = new Map();
+  const failedCloseUpdates = new Map();
+  const uncommittedCloseEntries = new Map();
+  const clearFailedCloseUpdate = (id, closeToken = null) => {
+    const key = String(id);
+    const existing = failedCloseUpdates.get(key);
+    if (existing && (closeToken == null || existing.closeToken === closeToken)) {
+      failedCloseUpdates.delete(key);
     }
   };
+
   const closeTab = (tab, snapshot) => {
     closedTabs.add(tab);
     if (rememberTabs && snapshot) {
-      const closedEntry = { ...fillTabSnapshot(JSON.parse(snapshot)), closed_at: Date.now() };
-      if (isolateOpenTabs) {
-        const stored = closeSharedHistoryTab(sharedStorage, SHARED_HISTORY_KEY, closedEntry, windowId, retention);
-        if (stored.droppedForSpace) {
-          console.warn('Browser storage is full. Removed the oldest closed requests to save history.');
-        }
-      } else {
-        closedHistory.push(closedEntry);
+      const documents = tabs.get(tab);
+      documents?.markClosing();
+      const restoredParts = documents?.restoredIncompleteParts() ?? { json: false, binary: false };
+      const parsed = fillTabSnapshot(JSON.parse(snapshot));
+      const bodyFormat = parsed.request?.body_format;
+      delete parsed.incomplete_body;
+      delete parsed.incomplete_parts;
+      const uuid = parsed.uuid ?? parsed.history_id ?? crypto.randomUUID();
+      const needsJson = documents?.hasPendingRequestRead() === true;
+      const needsBinary = documents?.hasUnencodedBinaryFile() === true;
+      if (!needsJson && bodyFormat !== 'json' && restoredParts.json) {
+        parsed.json_body = '';
       }
+      const incompleteParts = incompletePartsList({
+        json: needsJson || restoredParts.json,
+        binary: needsBinary || restoredParts.binary,
+      });
+      const hasRestoredFormatIncomplete = (bodyFormat === 'json' && restoredParts.json)
+        || (bodyFormat === 'binary' && restoredParts.binary);
+      const closeToken = needsJson || needsBinary ? crypto.randomUUID() : undefined;
+      const initialRevision = crypto.randomUUID();
+      const closedEntry = {
+        ...parsed,
+        uuid,
+        history_id: uuid,
+        revision: initialRevision,
+        ...(closeToken !== undefined && { close_token: closeToken }),
+        ...(closeToken === undefined && hasRestoredFormatIncomplete && { incomplete_close: true }),
+        ...(incompleteParts.length > 0 && { incomplete_parts: incompleteParts }),
+        closed_at: Date.now(),
+      };
+      const pendingKeys = new Set([uuid]);
+      let targetUuid = uuid;
+      let provisionalCommitted = false;
+      const closeOpId = crypto.randomUUID();
+      uncommittedCloseEntries.set(closeOpId, { ...closedEntry, provisional_committed: false });
+
+      const pending = (async () => {
+        const stored = await enqueueRunHistoryTask(async () => {
+          const next = await closeSharedHistoryTab(db, closedEntry, windowId, currentRetention());
+          provisionalCommitted = true;
+          targetUuid = next.entryId;
+          historyCache = next.retained;
+          historyCacheError = null;
+          if (closeToken === undefined) {
+            uncommittedCloseEntries.delete(closeOpId);
+          } else {
+            uncommittedCloseEntries.set(closeOpId, {
+              ...closedEntry,
+              uuid: next.entryId,
+              history_id: next.entryId,
+              provisional_committed: true,
+            });
+          }
+          if (next.droppedForSpace) {
+            console.warn('Browser storage is full. Removed the oldest closed requests to save history.');
+          }
+          return next;
+        });
+        targetUuid = stored.entryId;
+        if (targetUuid !== uuid) {
+          pendingKeys.add(targetUuid);
+          pendingCloseUpdates.set(targetUuid, pending);
+        }
+        broadcastSync(['history']);
+        if (workspaceReady) sync_shared_storage();
+        if (closeToken === undefined) {
+          scheduleWorkspaceSave();
+          return null;
+        }
+        const {
+          patch,
+          remainingParts,
+          errors: readErrors,
+        } = await resolvePendingClosePatch({
+          needsJson,
+          needsBinary,
+          restoredParts,
+          fallbackJsonBody: closedEntry.json_body,
+          ensureJsonBody: body => documents.ensureJsonBody(body),
+          ensureAttachment: () => documents.ensureAttachment(),
+        });
+        for (const readError of readErrors) {
+          console.warn('Could not save closed request update:', readError);
+        }
+        const toRevision = crypto.randomUUID();
+        const result = await commitPendingClosePatchWithQuotaFallback({
+          patch,
+          remainingParts,
+          bodyFormat,
+          commit: (nextPatch, nextRemaining) => enqueueRunHistoryTask(async () => {
+            const nextResult = await patchSharedHistoryEntryWithRevision(
+              db,
+              targetUuid,
+              nextPatch,
+              closeToken,
+              toRevision,
+              nextRemaining,
+              currentRetention(),
+              { allowEvictOnQuota: true },
+            );
+            uncommittedCloseEntries.delete(closeOpId);
+            if (nextResult.patched) {
+              historyCache = Array.isArray(nextResult.retained)
+                ? nextResult.retained
+                : await readSharedHistory(db);
+              historyCacheError = null;
+            }
+            return nextResult;
+          }),
+        });
+        scheduleWorkspaceSave();
+        clearFailedCloseUpdate(targetUuid, closeToken);
+        if (result.patched) {
+          broadcastSync(['history']);
+          if (workspaceReady) sync_shared_storage();
+        }
+        return result.patched ? { fromRevision: result.fromRevision, toRevision: result.toRevision } : null;
+      })().catch(async error => {
+        console.warn('Could not save closed request update:', error);
+        if (!provisionalCommitted && uncommittedCloseEntries.delete(closeOpId)) {
+          scheduleWorkspaceSave();
+        }
+        if (closeToken !== undefined) {
+          const message = formatStorageError(error);
+          if (provisionalCommitted) {
+            try {
+              const marked = await enqueueRunHistoryTask(async () => {
+                const res = await markSharedHistoryCloseFailed(db, targetUuid, closeToken);
+                uncommittedCloseEntries.delete(closeOpId);
+                if (res.marked) {
+                  historyCache = await readSharedHistory(db);
+                  historyCacheError = null;
+                }
+                return res;
+              });
+              scheduleWorkspaceSave();
+              if (marked.marked) {
+                clearFailedCloseUpdate(targetUuid, closeToken);
+                broadcastSync(['history']);
+                if (workspaceReady) sync_shared_storage();
+                return { fromRevision: marked.fromRevision, toRevision: marked.toRevision };
+              }
+              return null;
+            } catch (markError) {
+              console.warn('Could not mark failed closed request in shared history:', markError);
+            }
+          }
+          failedCloseUpdates.set(targetUuid, { closeToken, message });
+        }
+        return null;
+      }).finally(() => {
+        for (const key of pendingKeys) {
+          if (pendingCloseUpdates.get(key) === pending) pendingCloseUpdates.delete(key);
+        }
+      });
+      pendingCloseUpdates.set(uuid, pending);
     }
     queueMicrotask(() => {
       tabs.get(tab)?.dispose();
@@ -434,165 +1170,444 @@ export async function startHttpClient({
     });
     scheduleWorkspaceSave();
   };
-  const archiveTab = (tab, payload, text, replaceId) => {
-    void Promise.resolve().then(() => documentsFor(tab).archive(payload, text, replaceId)).then(
+
+  const archiveTab = (tab, payload, text, replaceId, expectedRevision) => {
+    void Promise.resolve().then(() => documentsFor(tab).archive(payload, text, replaceId, expectedRevision)).then(
       id => finish_archive(tab, '', id),
-      error => finish_archive(tab, error?.message ?? String(error), ''),
+      error => finish_archive(tab, formatStorageError(error), ''),
     );
   };
+
+  const throwStorageCacheError = error => {
+    void reloadCollectionsFromDatabase(['history', 'archive', 'defaults', 'tags'], {
+      syncOpenTabs: true,
+      notifyUi: true,
+    });
+    throw error;
+  };
+
   let cancelSearch;
+  let lastSearchSnapshot;
   const listSavedRequests = (list, query, snapshots, searchId) => {
-    if (list === 'archive') return JSON.stringify(listArchivedRequests());
-    if (list === 'cancel_search') return cancelSearch?.();
-    const historyEntries = isolateOpenTabs
-      ? visibleSharedHistory(currentHistory(), windowId, openTabIds())
-      : closedHistory;
-    const closed = pruneClosedTabs(historyEntries, retention);
+    if (list === 'archive') {
+      if (archiveCacheError ?? dbOpenError) throwStorageCacheError(archiveCacheError ?? dbOpenError);
+      return JSON.stringify(listArchivedRequestsFromEntries(archiveCache));
+    }
+    if (list === 'cancel_search') {
+      lastSearchSnapshot = undefined;
+      return cancelSearch?.();
+    }
     if (list === 'search') {
       cancelSearch?.();
+      lastSearchSnapshot = undefined;
       const filters = JSON.parse(query);
-      const active = JSON.parse(snapshots).map(fillTabSnapshot);
-      const worker = new Worker(new URL('./request-search-worker.js', import.meta.url), { type: 'module' });
-      const finish = (entries, error = '') => {
-        stop();
-        finish_request_search(searchId, JSON.stringify(entries ?? []), error);
-      };
-      const timer = setTimeout(() => finish([], 'Search took too long. Try a narrower filter or simpler regular expression.'), 5000);
+      const rawOpenTabs = JSON.parse(snapshots);
+      let cancelled = false;
+      let worker;
+      let timer;
       const stop = () => {
-        clearTimeout(timer);
-        worker.terminate();
+        cancelled = true;
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        worker?.terminate();
+        worker = undefined;
         if (cancelSearch === stop) cancelSearch = undefined;
       };
       cancelSearch = stop;
-      worker.onmessage = ({ data }) => finish(data.entries, data.error);
-      worker.onerror = () => finish([], 'Could not search requests.');
-      try {
-        worker.postMessage({
-          query: filters, active,
-          closed: filters.sources.history ? closed : [],
-          archive: filters.sources.archive ? readArchive().reverse() : [],
-        });
-      } catch (error) {
+      const finish = (
+        entries,
+        error = '',
+        frozenOpen = [],
+        frozenClosed = [],
+        frozenArchive = [],
+        tagColors = '',
+        sentOpenUuids = new Set(),
+      ) => {
+        if (cancelled) return;
         stop();
-        throw error;
-      }
+        if (!error && Array.isArray(entries)) {
+          const openByRowId = new Map(frozenOpen.map(tab => [`history:${tab.history_id ?? tab.id}`, tab]));
+          const historyByRowId = new Map(frozenClosed.map(entry => [`history:${historyEntryId(entry)}`, entry]));
+          const archiveByRowId = new Map(frozenArchive.map(entry => [`archive:${entry.id}`, entry]));
+          const seenOpen = new Set();
+          const seenHistory = new Set();
+          const seenArchive = new Set();
+          const matchedOpenTabs = [];
+          const matchedHistory = [];
+          const matchedArchive = [];
+          const failedCloseErrors = new Map();
+          for (const entry of entries) {
+            if (entry.open === true) {
+              if (seenOpen.has(entry.id)) continue;
+              const match = openByRowId.get(entry.id);
+              if (match) {
+                seenOpen.add(entry.id);
+                matchedOpenTabs.push({
+                  rowIds: [`open:${match.id}`, entry.id],
+                  item: structuredClone(match),
+                });
+                const isSentOpenTab = match.request?.last_run_at != null
+                  || (typeof match.uuid === 'string' && sentOpenUuids.has(match.uuid));
+                if (isSentOpenTab && !seenHistory.has(entry.id)) {
+                  seenHistory.add(entry.id);
+                  const exportedUuid = match.uuid ?? match.history_id ?? crypto.randomUUID();
+                  matchedHistory.push({
+                    rowIds: [`open:${match.id}`, entry.id],
+                    item: structuredClone({
+                      ...match,
+                      uuid: exportedUuid,
+                      history_id: exportedUuid,
+                    }),
+                  });
+                }
+                if (match.incomplete_body === true) {
+                  failedCloseErrors.set(entry.id, INCOMPLETE_BODY_HISTORY_ERROR);
+                  failedCloseErrors.set(`open:${match.id}`, INCOMPLETE_BODY_HISTORY_ERROR);
+                }
+              }
+            } else if (entry.id.startsWith('history:')) {
+              if (seenHistory.has(entry.id)) continue;
+              const match = historyByRowId.get(entry.id);
+              if (match) {
+                seenHistory.add(entry.id);
+                matchedHistory.push({
+                  rowIds: [entry.id],
+                  item: structuredClone(match),
+                });
+                const failure = failedCloseUpdates.get(historyEntryId(match));
+                if (failure && (failure.closeToken == null || match.close_token === failure.closeToken)) {
+                  failedCloseErrors.set(entry.id, failure.message);
+                } else if (typeof match.close_token === 'string' && match.close_token.length > 0) {
+                  failedCloseErrors.set(entry.id, INCOMPLETE_HISTORY_ERROR);
+                } else if (match.incomplete_close === true) {
+                  failedCloseErrors.set(entry.id, RECOVERED_INCOMPLETE_HISTORY_ERROR);
+                } else if (match.incomplete_body === true) {
+                  failedCloseErrors.set(entry.id, INCOMPLETE_BODY_HISTORY_ERROR);
+                }
+              }
+            } else if (entry.id.startsWith('archive:')) {
+              if (seenArchive.has(entry.id)) continue;
+              const match = archiveByRowId.get(entry.id);
+              if (match) {
+                seenArchive.add(entry.id);
+                matchedArchive.push({
+                  rowIds: [entry.id],
+                  item: structuredClone(match),
+                });
+              }
+            }
+          }
+          lastSearchSnapshot = {
+            searchId,
+            openTabs: matchedOpenTabs,
+            history: matchedHistory,
+            archive: matchedArchive,
+            failedCloseErrors,
+            tagColors,
+          };
+        }
+        finish_request_search(searchId, JSON.stringify(entries ?? []), error);
+      };
+
+      const includeOpenTabs = filters.sources?.open !== false;
+      const includeHistory = filters.sources?.history !== false;
+      const includeArchive = filters.sources?.archive !== false;
+      const pendingActive = includeOpenTabs
+        ? Promise.all(rawOpenTabs.map(fillTabSnapshotForSearch))
+        : Promise.resolve([]);
+      pendingActive.catch(() => {});
+
+      void Promise.resolve().then(async () => {
+        await db.ensureOpen();
+        dbOpenError = null;
+        if (includeHistory) {
+          await Promise.all(Array.from(pendingCloseUpdates.values()));
+          await runHistoryTail;
+        }
+        if (cancelled) return;
+        const active = await pendingActive;
+        if (cancelled) return;
+        const activeRetention = includeHistory ? currentRetention() : null;
+        let healedOrphans = false;
+        let sharedEntries = [];
+        if (includeHistory) {
+          const cleaned = await clearOrphanedCloseTokens(db, activeRetention);
+          healedOrphans = cleaned.healed.length > 0;
+          sharedEntries = await refreshHistoryCache({ throwOnError: true });
+          if (includeOpenTabs && active.length > 0) {
+            reconcileActiveOpenTabUuids(active, sharedEntries);
+          }
+        }
+        const [archiveInputs, tagColors] = await Promise.all([
+          includeArchive
+            ? refreshArchiveCache({ throwOnError: true }).then(entries => entries.slice().reverse())
+            : Promise.resolve([]),
+          readMetaValue(db, META_TAGS_KEY).catch(() => requestTags),
+        ]);
+        if (healedOrphans) {
+          broadcastSync(['history']);
+          if (workspaceReady) queueMicrotask(() => sync_shared_storage());
+        }
+        if (cancelled) return;
+        const activeUuids = new Set(active.map(tab => tab.uuid).filter(Boolean));
+        const sentOpenUuids = new Set(sharedEntries.map(historyEntryId));
+        const closedInputs = includeHistory
+          ? prepareClosedHistoryForSearch(
+            pruneClosedTabs(
+              visibleSharedHistory(sharedEntries, windowId, openTabIds(), activeUuids),
+              activeRetention,
+            ),
+            failedCloseUpdates,
+          )
+          : [];
+        const frozenOpen = structuredClone(active);
+        const frozenClosed = structuredClone(closedInputs);
+        const frozenArchive = structuredClone(archiveInputs);
+        worker = new Worker(new URL('./request-search-worker.js', import.meta.url), { type: 'module' });
+        timer = setTimeout(
+          () => finish([], 'Search took too long. Try a narrower filter or simpler regular expression.'),
+          5000,
+        );
+        worker.onmessage = ({ data }) => finish(
+          data.entries,
+          data.error,
+          frozenOpen,
+          frozenClosed,
+          frozenArchive,
+          tagColors,
+          sentOpenUuids,
+        );
+        worker.onerror = () => finish([], 'Could not search requests.');
+        worker.postMessage({
+          query: filters,
+          active: frozenOpen,
+          closed: frozenClosed,
+          archive: frozenArchive,
+        });
+      }).catch(error => {
+        if (cancelled) return;
+        stop();
+        finish_request_search(searchId, '[]', formatStorageError(error));
+      });
       return;
     }
+
+    if (historyCacheError ?? dbOpenError) throwStorageCacheError(historyCacheError ?? dbOpenError);
+    queueMicrotask(() => syncOpenTabUuidsFromStorage(true));
+    const historyEntries = visibleSharedHistory(historyCache, windowId, openTabIds());
+    const closed = pruneClosedTabs(historyEntries, currentRetention());
     return JSON.stringify(closed.map(entry => {
-      const { archive_id, request } = entry;
+      const { archive_id, request, revision } = entry;
       const name = entry.name;
       return {
-        id: historyEntryId(entry), method: request.method, url: request.url,
+        id: historyEntryId(entry),
+        method: request.method,
+        url: request.url,
+        ...(revision != null && { revision }),
         ...(name != null && { name }),
         ...(archive_id != null && { archive_id }),
         ...(Array.isArray(request.tags) && request.tags.length > 0 && { tags: request.tags }),
-        created_at: request.created_at, last_run_at: request.last_run_at,
+        created_at: request.created_at,
+        last_run_at: request.last_run_at,
       };
     }));
   };
-  const findHistoryRequest = id => {
-    const entry = currentHistory().find(tab => historyEntryId(tab) === id);
-    if (!entry) throw new Error('This request is no longer in history.');
-    return entry;
-  };
-  const previewSavedRequest = (list, id, snapshot) => JSON.stringify(list === 'archive'
-    ? readArchivedPreview(id)
-    : requestPreview(historyRequestPreview(snapshot
-      ? fillTabSnapshot(JSON.parse(snapshot))
-      : findHistoryRequest(id))));
-  const deleteSavedRequest = (list, id) => {
+
+  const previewSavedRequest = (list, id, snapshot, optionsJson) => {
+    const options = optionsJson ? JSON.parse(optionsJson) : {};
+    if (typeof options.search_id === 'number') {
+      const selected = selectSearchSnapshotItem(lastSearchSnapshot, {
+        searchId: options.search_id,
+        list,
+        id,
+        openTab: typeof options.open_tab === 'number' ? options.open_tab : null,
+      });
+      return JSON.stringify(selected.source === 'archive'
+        ? requestPreview(selected.item.request)
+        : requestPreview(historyRequestPreview(selected.item)));
+    }
     if (list === 'archive') {
-      removeArchivedRequest(id);
-      if (isolateOpenTabs) {
-        clearSharedHistoryArchiveId(sharedStorage, SHARED_HISTORY_KEY, id, retention);
+      if (archiveCacheError ?? dbOpenError) throwStorageCacheError(archiveCacheError ?? dbOpenError);
+      return JSON.stringify(readArchivedPreviewFromEntries(archiveCache, id, options.expected_revision));
+    }
+    if (snapshot) {
+      return JSON.stringify(requestPreview(historyRequestPreview(fillTabSnapshot(JSON.parse(snapshot)))));
+    }
+    if (historyCacheError ?? dbOpenError) throwStorageCacheError(historyCacheError ?? dbOpenError);
+    const entry = historyCache.find(tab => historyEntryId(tab) === id);
+    if (!entry) throw new Error('This request is no longer in history.');
+    if (typeof options.expected_revision === 'string' && (entry.revision ?? '') !== options.expected_revision) {
+      throw new Error('This request was changed or replaced in history. Reload and try again.');
+    }
+    return JSON.stringify(requestPreview(historyRequestPreview(entry)));
+  };
+
+  const deleteSavedRequest = (list, id, expectedRevision) => {
+    void enqueueRunHistoryTask(async () => {
+      if (list === 'archive') {
+        const updated = await removeArchivedRequest(db, id, expectedRevision, { clearHistoryLinks: true });
+        archiveCache = updated.archive;
+        archiveCacheError = null;
+        if (Array.isArray(updated.history)) {
+          historyCache = updated.history;
+          historyCacheError = null;
+        }
+        broadcastSync(['archive', 'history']);
         return;
       }
-      for (const tab of closedHistory) {
-        if (tab.archive_id === id) delete tab.archive_id;
+      const freshHistory = await refreshHistoryCache({ throwOnError: true });
+      const entry = freshHistory.find(tab => historyEntryId(tab) === id);
+      if (!entry) throw new Error('This request is no longer in history.');
+      const actualRevision = entry.revision ?? '';
+      if (typeof expectedRevision === 'string' && actualRevision !== expectedRevision) {
+        throw new Error('This request was changed or replaced in history. Reload and try again.');
       }
-      const raw = openTabsStorage.getItem(openTabsKey);
-      if (raw) {
-        const session = JSON.parse(raw);
-        let changed = false;
-        for (const tab of session.tabs ?? []) {
-          if (isClosedTab(tab) && tab.archive_id === id) {
-            delete tab.archive_id;
-            changed = true;
-          }
-        }
-        if (changed) openTabsStorage.setItem(openTabsKey, JSON.stringify(session));
+      const target = historyEntryId(entry);
+      const removed = await removeSharedHistory(db, id, currentRetention(), expectedRevision);
+      if (!removed.matched) {
+        throw new Error('This request was changed or replaced in history. Reload and try again.');
       }
-      return;
-    }
-    const entry = findHistoryRequest(id);
-    if (isolateOpenTabs) {
-      removeSharedHistory(sharedStorage, SHARED_HISTORY_KEY, id, retention);
-      return;
-    }
-    const raw = openTabsStorage.getItem(openTabsKey);
-    if (raw) {
-      const session = JSON.parse(raw);
-      session.tabs = session.tabs.filter(tab => tab.id !== entry.id || !isClosedTab(tab));
-      openTabsStorage.setItem(openTabsKey, JSON.stringify(session));
-    }
-    closedHistory = closedHistory.filter(tab => tab.id !== entry.id);
+      await refreshHistoryCache({ throwOnError: true });
+      clearFailedCloseUpdate(target);
+      clearFailedCloseUpdate(id);
+      broadcastSync(['history']);
+    }).then(
+      () => finish_saved_request_delete(''),
+      error => finish_saved_request_delete(formatStorageError(error)),
+    );
   };
-  const restoreSavedRequest = (list, id) => {
-    // The WASM click handler must release the workspace before creating a tab.
+
+  const restoreSavedRequest = (list, id, expectedRevision) => {
+    let openedTab = null;
     void Promise.resolve().then(async () => {
       if (list === 'history') {
+        const pending = pendingCloseUpdates.get(String(id));
+        const closeTransition = pending ? await pending : null;
+        const cleaned = await clearOrphanedCloseTokens(db, currentRetention());
+        const freshHistory = await refreshHistoryCache({ throwOnError: true });
+        const entry = freshHistory.find(tab => historyEntryId(tab) === id);
+        if (!entry) throw new Error('This request is no longer in history.');
+        const ownerActive = entry.active_in_window === true
+          && await isWindowActive(db, entry.owner_window_id);
+        const healedTransition = cleaned.healed.find(item => item.id === String(id)) ?? null;
+        if (cleaned.healed.length > 0) {
+          broadcastSync(['history']);
+          if (workspaceReady) queueMicrotask(() => sync_shared_storage());
+        }
+        const entryKey = historyEntryId(entry);
+        const { hadIncompleteBody } = classifyHistoryReopen(entry, failedCloseUpdates);
+        const actualRevision = entry.revision ?? '';
+        const matchesCloseTransition = closeTransition !== null
+          && typeof expectedRevision === 'string'
+          && expectedRevision === closeTransition.fromRevision
+          && actualRevision === closeTransition.toRevision;
+        const matchesOrphanHeal = healedTransition !== null
+          && typeof expectedRevision === 'string'
+          && expectedRevision === healedTransition.fromRevision
+          && actualRevision === healedTransition.toRevision;
+        if (
+          typeof expectedRevision === 'string'
+          && actualRevision !== expectedRevision
+          && !matchesCloseTransition
+          && !matchesOrphanHeal
+        ) {
+          throw new Error('This request was changed or replaced in history. Reload and try again.');
+        }
+        const expectedEntryRevision = typeof entry.revision === 'string' && entry.revision.length > 0
+          ? entry.revision
+          : null;
+        const expectedEntryJson = JSON.stringify(entry);
         const {
           history_id: _historyId,
+          revision: _revision,
           owner_window_id: _windowId,
           owner_tab_id: _tabId,
           active_in_window: _active,
+          close_token: _closeToken,
+          close_window_id: _closeWindowId,
+          incomplete_close: _incompleteClose,
+          incomplete_body: _incompleteBody,
+          incomplete_parts: _incompleteParts,
           json_body,
           attachment,
           closed_at,
           ...record
-        } = findHistoryRequest(id);
-        if (isolateOpenTabs) {
-          const current = JSON.parse(save_open_tabs() || '{"tabs":[]}');
-          record.id = pickUnusedTabId(current, record.id);
-        }
+        } = entry;
+        record.uuid = ownerActive
+          ? crypto.randomUUID()
+          : (record.uuid ?? _historyId ?? crypto.randomUUID());
+        const current = JSON.parse(save_open_tabs() || '{"tabs":[]}');
+        record.id = pickUnusedTabId(current);
         const file = restoreBinaryFile(attachment);
         const tab = open_history_request(JSON.stringify(record));
+        openedTab = tab;
         closedTabs.delete(tab);
         const documents = documentsFor(tab);
         await documents.loadArchivedJson(json_body ?? '');
         if (file) documents.setBinaryFile(file, attachment);
-        if (isolateOpenTabs) {
-          transferOrRemoveRestoredHistory(
-            sharedStorage,
-            SHARED_HISTORY_KEY,
-            id,
-            tab,
-            windowId,
-            record.request?.last_run_at != null,
-            retention,
-          );
-        } else {
-          closedHistory = closedHistory.filter(entry => entry.id !== tab);
+        const restoredParts = inferIncompleteParts(
+          hadIncompleteBody ? { ...entry, incomplete_body: true } : entry,
+          { attachmentFailed: Boolean(attachment && !file) },
+        );
+        if (restoredParts.json || restoredParts.binary) {
+          documents.markBodyIncomplete(restoredParts);
+        }
+        if (!ownerActive) {
+          await enqueueRunHistoryTask(async () => {
+            if (_active === true && await isWindowActive(db, _windowId)) {
+              throw new Error('This request is now open in another window. Reload history and try again.');
+            }
+            const transferred = await transferOrRemoveRestoredHistory(
+              db,
+              id,
+              tab,
+              windowId,
+              record.request?.last_run_at != null,
+              currentRetention(),
+              expectedEntryJson,
+              expectedEntryRevision,
+              _active === true,
+            );
+            if (!transferred.matched) {
+              throw new Error('This request was changed or replaced in history. Reload history and try again.');
+            }
+            await refreshHistoryCache();
+            clearFailedCloseUpdate(entryKey);
+            clearFailedCloseUpdate(id);
+            broadcastSync(['history']);
+          });
         }
         return;
       }
-      const { body, ...request } = readArchivedRequest(id);
+      const { body, ...request } = await readArchivedRequest(db, id, expectedRevision);
       const binary = request.body_format === 'binary';
       if (!binary && typeof body !== 'string') throw new Error('The archived request body is invalid.');
       const file = binary ? restoreBinaryFile(body) : undefined;
       const text = !binary && request.body_format !== 'json' ? body : '';
       const tab = open_archived_request(id, JSON.stringify(request), text);
+      openedTab = tab;
       const documents = documentsFor(tab);
       if (request.body_format === 'json') await documents.loadArchivedJson(body);
       if (file) documents.setBinaryFile(file, body);
+      else if (binary && body) documents.markBodyIncomplete({ binary: true });
     }).then(
       () => {
         finish_saved_request_restore('');
         scheduleWorkspaceSave();
       },
-      error => finish_saved_request_restore(error?.message ?? String(error)),
+      error => {
+        if (openedTab !== null) {
+          closedTabs.add(openedTab);
+          tabs.get(openedTab)?.dispose();
+          tabs.delete(openedTab);
+        }
+        finish_saved_request_restore(formatStorageError(error));
+      },
     );
   };
+
   const fileInput = document.createElement('input');
   fileInput.type = 'file';
   fileInput.hidden = true;
@@ -633,6 +1648,7 @@ export async function startHttpClient({
     fileInput.value = '';
     if (file && !closedTabs.has(fileTab)) documentsFor(fileTab).setBinaryFile(file);
   });
+
   let initialMetadata = '';
   let initialResponse;
   if (initial) {
@@ -642,82 +1658,160 @@ export async function startHttpClient({
       ? JSON.stringify({ ...initialRequest, response: { ...response, body: undefined } })
       : JSON.stringify(initialRequest);
   }
-  const persistOpenTabs = () => {
-    if (!rememberTabs || !workspaceReady) return;
+
+  const persistOpenTabs = ({ flush = false } = {}) => {
+    if (!rememberTabs || !workspaceReady || (!flush && pageClosing)) return Promise.resolve();
+    let session;
+    let pendingCloses;
     try {
       const raw = save_open_tabs();
-      if (!raw) return;
-      const session = JSON.parse(raw);
+      if (!raw) return Promise.resolve();
+      session = JSON.parse(raw);
       session.tabs.forEach(fillTabSnapshot);
-      if (isolateOpenTabs) {
-        const stored = storeOpenTabsOnly(openTabsStorage, openTabsKey, session);
+      pendingCloses = Array.from(uncommittedCloseEntries.values());
+    } catch (error) {
+      console.warn('Could not snapshot the request workspace:', error);
+      return Promise.resolve();
+    }
+    return enqueueWorkspaceTask(async () => {
+      if (!rememberTabs || !workspaceReady || (!flush && pageClosing)) return;
+      try {
+        const stored = await writeOpenTabsSnapshot(db, windowId, session, pendingCloses);
         if (stored.omittedAttachments) {
           console.warn('Request attachments exceeded browser storage. Saved the open tabs without attachments.');
         }
-        syncSharedRunHistory(sharedStorage, SHARED_HISTORY_KEY, session.tabs, windowId, retention);
-        return;
+        refreshActiveWindow();
+        await enqueueRunHistoryTask(async () => {
+          const synced = await syncSharedRunHistory(db, session.tabs, windowId, currentRetention());
+          historyCache = synced.retained;
+          historyCacheError = null;
+        });
+      } catch (error) {
+        console.warn('Could not save the request workspace:', error);
       }
-      const stored = storeWorkspace(openTabsStorage, openTabsKey, session, closedHistory, retention);
-      closedHistory = stored.retained;
-      if (stored.droppedForSpace) {
-        console.warn('Browser storage is full. Removed the oldest closed requests to save open tabs.');
-      }
-      if (stored.omittedAttachments) {
-        console.warn('Request attachments exceeded browser storage. Saved the open tabs without attachments.');
-      }
-    } catch (error) {
-      console.warn('Could not save the request workspace:', error);
-    }
+    });
   };
+
   function scheduleWorkspaceSave() {
     if (!rememberTabs || saveQueued) return;
     saveQueued = true;
     queueMicrotask(() => {
       saveQueued = false;
-      persistOpenTabs();
+      void persistOpenTabs();
     });
   }
+
   const restoreOpenTabs = () => {
+    if (!restoredOpenTabsSnapshot) return false;
     let session;
     try {
-      const raw = openTabsStorage.getItem(openTabsKey);
-      if (!raw) return false;
-      session = JSON.parse(raw);
-      if (!isolateOpenTabs) {
-        closedHistory = session.tabs.filter(isClosedTab);
-      }
-      session.tabs = session.tabs.filter(tab => !isClosedTab(tab));
-      // Rust only needs the active tab metadata. The browser owns draft bodies and files.
-      const metadata = session.tabs.map(({ json_body, attachment, ...tab }) => tab);
+      session = structuredClone(restoredOpenTabsSnapshot);
+      session.tabs = (session.tabs ?? []).filter(tab => !isClosedTab(tab));
+      reconcileRestoredTabUuids(session.tabs, historyCache, previousWindowId, previousWindowActive);
+      const metadata = session.tabs.map(({ json_body, attachment, incomplete_body, incomplete_parts, ...tab }) => tab);
       if (!restore_open_tabs(JSON.stringify({ ...session, tabs: metadata }))) return false;
     } catch (error) {
       console.warn('Could not restore open request tabs:', error);
       return false;
     }
-    for (const { id, json_body: body, attachment } of session.tabs) {
+    for (const tab of session.tabs) {
+      const { id, json_body: body, attachment } = tab;
       const documents = documentsFor(id);
-      documents.loadRequest(typeof body === 'string' ? body : '');
-      if (!attachment) continue;
-      try {
-        const file = restoreBinaryFile(attachment);
-        if (file) documents.setBinaryFile(file, attachment);
-      } catch (error) {
-        console.warn('Could not restore request attachment:', error);
+      documents.loadRequest(typeof body === 'string' ? body : '', 'request.json5', { clearIncomplete: false });
+      let restoredAttachment = false;
+      if (attachment) {
+        try {
+          const file = restoreBinaryFile(attachment);
+          if (file) {
+            documents.setBinaryFile(file, attachment);
+            restoredAttachment = true;
+          }
+        } catch (error) {
+          console.warn('Could not restore request attachment:', error);
+        }
       }
-    }
-    if (isolateOpenTabs && previousWindowId) {
-      try {
-        reclaimWindowHistory(sharedStorage, SHARED_HISTORY_KEY, previousWindowId, windowId, openTabIds(), retention);
-      } catch (error) {
-        console.warn('Could not reclaim window history:', error);
+      const restoredParts = tabRestoredIncompleteParts(
+        tab,
+        historyCache,
+        previousWindowId,
+        previousWindowActive,
+        restoredAttachment,
+      );
+      if (restoredParts.json || restoredParts.binary) {
+        documents.markBodyIncomplete(restoredParts);
       }
     }
     return true;
   };
+
+  const recoverPreviousWindowHistory = () => {
+    if (dbOpenError) return;
+    const recoveredPendingCloses = previousWindowActive
+      ? []
+      : (Array.isArray(restoredOpenTabsSnapshot?.pending_closes) ? restoredOpenTabsSnapshot.pending_closes : []);
+    void enqueueRunHistoryTask(async () => {
+      if (pageClosing || !workspaceReady) return;
+      const activeRetention = currentRetention();
+      let changed = false;
+      if (!previousWindowActive && recoveredPendingCloses.length > 0) {
+        for (const pendingEntry of recoveredPendingCloses) {
+          try {
+            await recoverPendingCloseTab(db, pendingEntry, previousWindowId ?? windowId, activeRetention);
+            changed = true;
+          } catch (error) {
+            console.warn('Could not recover pending closed request:', error);
+          }
+        }
+      }
+      if (!previousWindowActive && previousWindowId && previousWindowId !== windowId) {
+        try {
+          const reclaimed = await reclaimWindowHistory(
+            db,
+            previousWindowId,
+            windowId,
+            openTabIds(),
+            activeRetention,
+            true,
+          );
+          if (reclaimed.changed) changed = true;
+        } catch (error) {
+          console.warn('Could not reclaim window history:', error);
+        }
+      }
+      try {
+        const cleaned = await clearOrphanedCloseTokens(db, activeRetention);
+        if (cleaned.healed.length > 0) changed = true;
+      } catch (error) {
+        console.warn('Could not clean orphaned history entries:', error);
+      }
+      if (!previousWindowActive && previousWindowId && previousWindowId !== windowId) {
+        await persistOpenTabs();
+        await deleteOpenTabsSnapshotIfInactive(db, previousWindowId).catch(() => {});
+      }
+      await pruneInactiveOpenTabs(db, windowId).catch(() => {});
+      if (changed) {
+        await refreshHistoryCache();
+        broadcastSync(['history']);
+        if (workspaceReady) sync_shared_storage();
+      }
+    }).catch(error => {
+      console.warn('Could not recover previous window history:', error);
+    });
+  };
+
   const ready = history => queueMicrotask(() => {
-    retention = JSON.parse(history);
+    retention = parseRetentionFromDefaults(requestDefaults) ?? JSON.parse(history);
     workspaceReady = true;
-    if (rememberTabs && restoreOpenTabs()) {
+    const restored = rememberTabs && restoreOpenTabs();
+    if (rememberTabs) recoverPreviousWindowHistory();
+    if (remoteTransferBusy) {
+      try {
+        set_transfer_busy(remoteTransferBusy);
+      } catch (error) {
+        console.warn('Could not restore transfer overlay:', error);
+      }
+    }
+    if (restored) {
       scheduleWorkspaceSave();
       return;
     }
@@ -729,65 +1823,66 @@ export async function startHttpClient({
       catch (error) { documents.reportResponseError(error); }
     }
   });
-  const requestDefaultsKey = 'json5-http-client.request-defaults';
-  const requestTagsKey = 'json5-http-client.request-tags';
-  let requestDefaults = '';
-  let requestTags = '';
-  try {
-    requestDefaults = sharedStorage.getItem(requestDefaultsKey) ?? '';
-    requestTags = sharedStorage.getItem(requestTagsKey) ?? '';
-  } catch {
-    // Storage can be unavailable. Start with the built-in defaults.
-  }
+
   const persistRequestDefaults = value => {
-    sharedStorage.setItem(requestDefaultsKey, value);
+    requestDefaults = value;
     const next = JSON.parse(value).history;
     const policyChanged = next.mode !== retention.mode || next[next.mode] !== retention[retention.mode];
     retention = next;
-    if (policyChanged) {
-      if (isolateOpenTabs) {
-        const stored = writeSharedHistory(sharedStorage, SHARED_HISTORY_KEY, currentHistory(), retention);
-        if (stored.droppedForSpace) {
-          console.warn('Browser storage is full. Removed the oldest closed requests to save history.');
-        }
-      } else {
-        scheduleWorkspaceSave();
-      }
-    }
-  };
-  const persistRequestTags = value => {
-    try {
-      sharedStorage.setItem(requestTagsKey, value);
-    } catch (error) {
-      console.warn('Could not save request tags:', error);
-    }
-  };
-  const onStorage = event => {
-    if (event.storageArea && event.storageArea !== sharedStorage) return;
-    if (event.key === requestDefaultsKey) {
+    void enqueueRunHistoryTask(async () => {
       try {
-        retention = JSON.parse(event.newValue || '{}').history ?? retention;
-      } catch {
-        // Ignore malformed cross-tab settings updates.
+        await writeMetaValue(db, META_DEFAULTS_KEY, value);
+        dbOpenError = null;
+        if (policyChanged) {
+          const stored = await pruneSharedHistory(db, retention);
+          historyCache = stored.retained;
+          historyCacheError = null;
+          broadcastSync(['defaults', 'history']);
+        } else {
+          broadcastSync(['defaults']);
+        }
+      } catch (error) {
+        console.warn('Could not save request defaults:', error);
       }
-    }
-    if (isolateOpenTabs && workspaceReady && (event.key === null
-        || [ARCHIVE_KEY, SHARED_HISTORY_KEY, requestTagsKey, requestDefaultsKey].includes(event.key))) {
-      sync_shared_storage();
-    }
+    });
   };
+
+  const persistRequestTags = value => {
+    requestTags = value;
+    void writeMetaValue(db, META_TAGS_KEY, value)
+      .then(() => {
+        dbOpenError = null;
+        broadcastSync(['tags']);
+      })
+      .catch(error => {
+        console.warn('Could not save request tags:', error);
+      });
+  };
+
   const onPageShow = event => {
-    if (!event.persisted || !isolateOpenTabs || !rememberTabs || !workspaceReady) return;
-    try {
-      reclaimWindowHistory(sharedStorage, SHARED_HISTORY_KEY, windowId, windowId, openTabIds(), retention);
-    } catch (error) {
-      console.warn('Could not reclaim window history:', error);
-    }
+    pageClosing = false;
+    if (!event.persisted) return;
+    startSyncChannel();
+    void transferLock.syncRemoteState();
+    refreshActiveWindow();
+    startActiveWindowRefresh();
+    if (!rememberTabs || !workspaceReady) return;
+    void enqueueRunHistoryTask(async () => {
+      if (pageClosing || !workspaceReady) return;
+      try {
+        await reclaimWindowHistory(db, windowId, windowId, openTabIds(), currentRetention(), true);
+        await Promise.all([refreshHistoryCache(), refreshArchiveCache()]);
+        syncOpenTabUuidsFromStorage(true);
+        scheduleWorkspaceSave();
+        broadcastSync(['history']);
+      } catch (error) {
+        console.warn('Could not reclaim window history:', error);
+      }
+    });
   };
-  if (isolateOpenTabs) {
-    window.addEventListener('storage', onStorage);
-    window.addEventListener('pageshow', onPageShow);
-  }
+  window.addEventListener('pageshow', onPageShow);
+  window.addEventListener('focus', onWindowResume);
+
   const stopContextMenu = preserveNativeContextMenu(() => consume_custom_context_menu());
   const clipboardMonitor = createClipboardMonitor({
     detect: value => looks_like_curl(value),
@@ -798,25 +1893,366 @@ export async function startHttpClient({
       if (import_curl(text) >= 0) scheduleWorkspaceSave();
     });
   };
-  try {
-    run(readColorScheme().dark, inter, mono, interItalic, asapSharp, send, queueEdit, loadRequest, pickBinary, clearBinary, downloadResponse, bodyAction, closeTab, archiveTab, duplicateTab, importCurl, ready,
-      initialMetadata, requestDefaults, persistRequestDefaults, listSavedRequests, restoreSavedRequest, deleteSavedRequest, previewSavedRequest,
-      requestTags, persistRequestTags,
-      new URL(sbomUrl, window.location.href).href,
-      new URL('./NOTICE', window.location.href).href);
-  } catch (error) {
-    if (isolateOpenTabs) {
-      window.removeEventListener('storage', onStorage);
-      window.removeEventListener('pageshow', onPageShow);
+  let canvasHovered = false;
+  const resetCanvasHover = () => {
+    canvasHovered = false;
+  };
+
+  const exportRequests = optionsJson => {
+    let options;
+    try {
+      options = JSON.parse(optionsJson);
+    } catch (error) {
+      void Promise.resolve().then(() => finish_export(error?.message ?? String(error)));
+      return;
     }
+    void Promise.resolve().then(() => transferLock.runExclusive('export', async () => {
+      if (options.kind === 'search') {
+        const snapshot = lastSearchSnapshot;
+        if (!snapshot || snapshot.searchId !== options.search_id) {
+          throw new Error('The matching requests are no longer available to export.');
+        }
+        const {
+          history: matchedHistory,
+          archive: matchedArchive,
+          tagColors,
+        } = selectSearchSnapshotForExport(snapshot, options.row_ids);
+        const payload = await exportEntriesToPayload({
+          includeHistory: matchedHistory.length > 0,
+          includeArchive: matchedArchive.length > 0,
+          storedHistory: matchedHistory,
+          archived: matchedArchive,
+          pruneHistory: false,
+          tagColors,
+        });
+        downloadFile(
+          exportFileName('http-client-search-export'),
+          new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' }),
+        );
+        finish_export('');
+        return;
+      }
+
+      const includeHistory = options.include_history === true;
+      const includeArchive = options.include_archive === true;
+      if (includeHistory) {
+        await Promise.all(Array.from(pendingCloseUpdates.values()));
+        await runHistoryTail;
+        await workspaceSaveTail;
+      }
+      const exportNow = Date.now();
+      const activeRetention = currentRetention();
+      let storedHistory = [];
+      let healedOrphans = false;
+      if (includeHistory) {
+        const cleaned = await clearOrphanedCloseTokens(db, activeRetention, exportNow);
+        healedOrphans = cleaned.healed.length > 0;
+      }
+      const readStores = [STORE_META];
+      if (includeHistory) readStores.push(STORE_HISTORY);
+      if (includeArchive) readStores.push(STORE_ARCHIVE);
+      const { sharedEntries, archived, tagColors } = await db.runTransaction(
+        readStores,
+        'readonly',
+        async stores => {
+          const [historyRows, archiveRows, tagRecord] = await Promise.all([
+            includeHistory ? stores.history.getAll() : Promise.resolve(null),
+            includeArchive ? stores.archive.getAll() : Promise.resolve(null),
+            stores.meta.get(META_TAGS_KEY),
+          ]);
+          return {
+            sharedEntries: historyRows,
+            archived: archiveRows ? sortArchiveEntries(archiveRows) : [],
+            tagColors: tagRecord?.value ?? '',
+          };
+        },
+      );
+      requestTags = tagColors;
+      if (includeHistory) {
+        historyCache = sharedEntries;
+        historyCacheError = null;
+        storedHistory = pruneClosedTabs(sharedEntries, activeRetention, exportNow);
+        const closeFailure = findAffectedCloseFailure(storedHistory, failedCloseUpdates);
+        if (closeFailure) throw new Error(closeFailure);
+      }
+      if (includeArchive) {
+        archiveCache = archived;
+        archiveCacheError = null;
+      }
+      dbOpenError = null;
+      if (healedOrphans) {
+        broadcastSync(['history']);
+        if (workspaceReady) queueMicrotask(() => sync_shared_storage());
+      }
+      const payload = await exportEntriesToPayload({
+        includeHistory,
+        includeArchive,
+        storedHistory,
+        archived,
+        retention: activeRetention,
+        pruneHistory: false,
+        tagColors,
+        now: exportNow,
+      });
+      downloadFile(
+        exportFileName('http-client-export'),
+        new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' }),
+      );
+      finish_export('');
+    })).catch(error => {
+      finish_export(formatStorageError(error));
+    });
+  };
+
+  const importFileInput = document.createElement('input');
+  importFileInput.type = 'file';
+  importFileInput.accept = '.json,application/json';
+  importFileInput.hidden = true;
+  document.body.append(importFileInput);
+  const importSession = createPendingImportController();
+  const pickImportFile = () => {
+    if (importSession.isApplying() || transferLock.isLocallyActive() || remoteTransferBusy) return;
+    importFileInput.click();
+  };
+  importFileInput.addEventListener('change', () => {
+    const file = importFileInput.files?.[0];
+    importFileInput.value = '';
+    resetCanvasHover();
+    if (!file || transferLock.isLocallyActive() || remoteTransferBusy) return;
+    const selectionId = importSession.beginSelection();
+    if (selectionId === null) return;
+    void Promise.resolve().then(async () => {
+      try {
+        const text = await file.text();
+        if (!importSession.isCurrentSelection(selectionId)) return;
+        const parsed = parseImportPayload(text);
+        const hasHistory = parsed.history !== undefined;
+        const hasArchive = parsed.archive !== undefined;
+        const previewNow = Date.now();
+        let existingHistory = [];
+        let existingArchive = [];
+        let activeWindowIds = new Set();
+        let openTabs = [];
+        let activeRetention = null;
+        const previewReads = [];
+        if (hasHistory) {
+          previewReads.push(
+            refreshHistoryCache({ throwOnError: true }).then(list => { existingHistory = list; }),
+            readActiveWindowIds(db, previewNow).then(ids => { activeWindowIds = ids; }),
+          );
+        }
+        if (hasArchive) {
+          previewReads.push(
+            refreshArchiveCache({ throwOnError: true }).then(list => { existingArchive = list; }),
+          );
+        }
+        await Promise.all(previewReads);
+        if (!importSession.isCurrentSelection(selectionId)) return;
+        if (hasHistory) {
+          const openSession = JSON.parse(save_open_tabs() || '{"tabs":[]}');
+          openTabs = openSession.tabs ?? [];
+          activeRetention = currentRetention();
+        }
+        const preview = computeImportPreview({
+          parsed,
+          existingHistory,
+          openTabs,
+          retention: activeRetention,
+          isolateOpenTabs: true,
+          windowId,
+          isOwnerWindowActive: owner => activeWindowIds.has(owner),
+          now: previewNow,
+        });
+        const { historyFingerprint, archiveFingerprint } = computeCollectionFingerprints({
+          existingHistory,
+          existingArchive,
+        });
+        if (!importSession.setReady(selectionId, {
+          fileName: file.name,
+          parsed,
+          replaceHistoryCount: preview.replaceHistoryCount,
+          replaceArchiveCount: preview.replaceArchiveCount,
+          addEvictedHistoryCount: preview.addEvictedHistoryCount,
+          historyFingerprint,
+          archiveFingerprint,
+        })) {
+          return;
+        }
+        open_import_dialog(JSON.stringify({
+          file_name: file.name,
+          history_count: parsed.history?.length ?? null,
+          replace_history_count: preview.replaceHistoryCount,
+          archive_count: parsed.archive?.length ?? null,
+          replace_archive_count: preview.replaceArchiveCount,
+          add_evicted_history_count: preview.addEvictedHistoryCount,
+          error: null,
+        }));
+      } catch (error) {
+        if (!importSession.setFailed(selectionId)) return;
+        open_import_dialog(JSON.stringify({
+          file_name: file.name,
+          history_count: null,
+          replace_history_count: null,
+          archive_count: null,
+          replace_archive_count: null,
+          add_evicted_history_count: 0,
+          error: formatStorageError(error),
+        }));
+      }
+    });
+  });
+
+  const emptyImportResult = (mode, error, extra = {}) => JSON.stringify({
+    mode: mode === 'replace' ? 'replace' : 'add',
+    has_history: false,
+    has_archive: false,
+    added_history: 0,
+    skipped_history: 0,
+    pruned_history: 0,
+    evicted_history: 0,
+    dropped_history: 0,
+    added_archive: 0,
+    skipped_archive: 0,
+    imported_tags: [],
+    updated_replace_history_count: null,
+    updated_replace_archive_count: null,
+    updated_add_evicted_history_count: null,
+    error,
+    ...extra,
+  });
+
+  const applyImport = (mode, openTabsJson) => {
+    if (mode === 'cancel') {
+      importSession.cancel();
+      return;
+    }
+    const applyToken = importSession.beginApply(mode);
+    if (!applyToken) {
+      void Promise.resolve().then(() => {
+        finish_import(emptyImportResult(mode, 'No import file is loaded.'));
+      });
+      return;
+    }
+    const pending = applyToken.pending;
+    const finishApplyResult = (payload, clearPending = false) => {
+      importSession.finishApply(applyToken, clearPending);
+      finish_import(payload);
+    };
+    void enqueueRunHistoryTask(async () => {
+      if (!importSession.isCurrentApply(applyToken)) return;
+      await transferLock.runExclusive('import', async () => {
+        if (!importSession.isCurrentApply(applyToken)) return;
+        importSession.markCommitStarted(applyToken);
+        const openSession = JSON.parse(openTabsJson || '{"tabs":[]}');
+        const importNow = Date.now();
+        acquireImportUnloadGuard();
+        let result;
+        try {
+          result = await commitImportToDatabase(db, {
+            parsed: pending.parsed,
+            mode,
+            openTabs: openSession.tabs ?? [],
+            nextTabId: openSession.next_tab_id ?? 0,
+            retention: currentRetention(),
+            windowId,
+            now: importNow,
+            expectedPreview: {
+              addEvictedHistoryCount: pending.addEvictedHistoryCount,
+              replaceHistoryCount: pending.replaceHistoryCount,
+              replaceArchiveCount: pending.replaceArchiveCount,
+              historyFingerprint: pending.historyFingerprint,
+              archiveFingerprint: pending.archiveFingerprint,
+            },
+          });
+        } finally {
+          releaseImportUnloadGuard();
+        }
+        dbOpenError = null;
+        if (result.stalePreview) {
+          if (mode === 'add') {
+            pending.addEvictedHistoryCount = result.stalePreview.addEvictedHistoryCount;
+            finishApplyResult(emptyImportResult(
+              mode,
+              'Saved history or retention limits changed while this dialog was open. Review the updated warning and confirm again.',
+              { updated_add_evicted_history_count: result.stalePreview.addEvictedHistoryCount },
+            ), false);
+            return;
+          }
+          pending.replaceHistoryCount = result.stalePreview.replaceHistoryCount;
+          pending.replaceArchiveCount = result.stalePreview.replaceArchiveCount;
+          pending.historyFingerprint = result.stalePreview.historyFingerprint;
+          pending.archiveFingerprint = result.stalePreview.archiveFingerprint;
+          finishApplyResult(emptyImportResult(
+            mode,
+            'Saved requests, retention limits, or open tabs changed while this dialog was open. Review the updated warning and confirm again.',
+            {
+              updated_replace_history_count: result.stalePreview.replaceHistoryCount,
+              updated_replace_archive_count: result.stalePreview.replaceArchiveCount,
+            },
+          ), false);
+          return;
+        }
+        if (result.archiveChanged) {
+          archiveCache = result.nextArchive;
+          archiveCacheError = null;
+        }
+        if (result.historyChanged) {
+          historyCache = result.nextHistory;
+          historyCacheError = null;
+        }
+        if (mode === 'replace' && result.counts.has_history) failedCloseUpdates.clear();
+        const changedCollections = [
+          ...(result.historyChanged ? ['history'] : []),
+          ...(result.archiveChanged ? ['archive'] : []),
+        ];
+        if (changedCollections.length > 0) broadcastSync(changedCollections);
+        finishApplyResult(JSON.stringify({
+          mode,
+          ...result.counts,
+          dropped_history: 0,
+          imported_tags: result.importedTags,
+          updated_replace_history_count: null,
+          updated_replace_archive_count: null,
+          updated_add_evicted_history_count: null,
+          error: null,
+        }), true);
+      });
+    }).catch(error => {
+      if (!importSession.isCurrentApply(applyToken)) return;
+      finishApplyResult(emptyImportResult(mode, formatStorageError(error)), false);
+    }).finally(() => {
+      importSession.finishApply(applyToken, false);
+    });
+  };
+
+  try {
+    run(
+      readColorScheme().dark, inter, mono, interItalic, asapSharp, send, queueEdit, loadRequest,
+      pickBinary, clearBinary, downloadResponse, bodyAction, closeTab, archiveTab, duplicateTab,
+      importCurl, ready, initialMetadata, requestDefaults, persistRequestDefaults,
+      listSavedRequests, restoreSavedRequest, deleteSavedRequest, previewSavedRequest,
+      requestTags, persistRequestTags, exportRequests, pickImportFile, applyImport,
+      new URL(sbomUrl, window.location.href).href,
+      new URL('./NOTICE', window.location.href).href,
+    );
+  } catch (error) {
+    transferLock.dispose();
+    activeImportLockCount = 0;
+    window.removeEventListener('beforeunload', onBeforeUnload);
+    importFileInput.remove();
+    window.removeEventListener('pageshow', onPageShow);
+    window.removeEventListener('focus', onWindowResume);
+    stopActiveWindowRefresh();
+    closeSyncChannel();
+    void markWindowInactive(db, windowId).catch(() => {});
     stopContextMenu();
     throw error;
   }
+
   clipboardMonitor.start();
   const stopEditorShortcuts = installEditorShortcuts(({ key, shift, repeat }) =>
     handle_editor_shortcut(key, shift, repeat),
   );
-  // Browser menu commands can send a copy event without a keydown.
   const copyResponseSelection = event => {
     if (!event.clipboardData) return;
     const text = selected_response_text();
@@ -854,10 +2290,6 @@ export async function startHttpClient({
   };
   const onDragLeave = event => {
     if (event.relatedTarget === null) setDragOverTab(-1);
-  };
-  let canvasHovered = false;
-  const resetCanvasHover = () => {
-    canvasHovered = false;
   };
   const onDragEnd = () => {
     resetCanvasHover();
@@ -917,34 +2349,62 @@ export async function startHttpClient({
   window.addEventListener('dragend', onDragEnd);
   window.addEventListener('drop', onDrop);
   window.addEventListener('paste', onPaste, { capture: true });
+
   let dark = readColorScheme().dark;
   const stopTheme = observeColorScheme(state => {
     if (dark === state.dark) return;
     dark = state.dark;
     set_color_scheme(dark);
   });
-  if (rememberTabs) {
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') persistOpenTabs();
-    });
-  }
+  const onVisibilityChange = () => {
+    if (document.visibilityState === 'visible') onWindowResume();
+    else if (rememberTabs && document.visibilityState === 'hidden') void persistOpenTabs();
+  };
+  document.addEventListener('visibilitychange', onVisibilityChange);
+
   window.addEventListener('pagehide', event => {
-    persistOpenTabs();
-    if (isolateOpenTabs && rememberTabs && workspaceReady) {
+    const flushPromise = rememberTabs && workspaceReady && !pageClosing
+      ? persistOpenTabs({ flush: true })
+      : Promise.resolve();
+    pageClosing = true;
+    const suspendedImport = importSession.suspendActiveApply();
+    if (event.persisted && suspendedImport) {
       try {
-        releaseWindowHistory(sharedStorage, SHARED_HISTORY_KEY, windowId, retention);
+        finish_import(emptyImportResult(
+          suspendedImport.mode,
+          'Import was paused when this page became inactive. Review and confirm again.',
+        ));
       } catch (error) {
-        console.warn('Could not release window history:', error);
+        console.warn('Could not reset paused import dialog:', error);
       }
     }
+    stopActiveWindowRefresh();
+    if (!event.persisted || pendingCloseUpdates.size === 0) {
+      void Promise.resolve(flushPromise).finally(() => {
+        if (!event.persisted) {
+          return Promise.all([
+            releaseWindowHistory(db, windowId, currentRetention()).catch(() => {}),
+            markWindowInactive(db, windowId).catch(() => {}),
+          ]).finally(() => {
+            closeSyncChannel();
+            void db.close();
+          });
+        }
+        return markWindowInactive(db, windowId).catch(() => {});
+      });
+    }
     if (event.persisted) return;
+    transferLock.dispose();
+    activeImportLockCount = 0;
+    window.removeEventListener('beforeunload', onBeforeUnload);
+    importSession.cancel();
+    importFileInput.remove();
     cancelSearch?.();
     for (const documents of tabs.values()) documents.dispose();
     transport.dispose?.();
-    if (isolateOpenTabs) {
-      window.removeEventListener('storage', onStorage);
-      window.removeEventListener('pageshow', onPageShow);
-    }
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    window.removeEventListener('pageshow', onPageShow);
+    window.removeEventListener('focus', onWindowResume);
     stopTheme();
     stopHistory();
     stopContextMenu();

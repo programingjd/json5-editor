@@ -167,3 +167,252 @@ test('shared closed history uses uuid history_id without colliding with open tab
     ],
   );
 });
+
+test('deduplicates closed history entries whose uuid matches an open tab', () => {
+  const activeTab = {
+    ...createTab(0, 'Live tab', 'https://example.com/live', '{}'),
+    uuid: 'shared-uuid-1',
+  };
+  const duplicateRunCopy = {
+    ...createTab(4, 'Stored run copy', 'https://example.com/live', '{}'),
+    uuid: 'shared-uuid-1',
+    history_id: 'shared-uuid-1',
+    closed_at: 1000,
+  };
+  const distinctClosed = {
+    ...createTab(2, 'Closed tab', 'https://example.com/closed', '{}'),
+    uuid: 'closed-uuid-2',
+    history_id: 'closed-uuid-2',
+    closed_at: 900,
+  };
+  const results = searchRequests(search(), [activeTab], [duplicateRunCopy, distinctClosed], []);
+  assert.deepEqual(
+    results.map(({ id, name }) => ({ id, name })),
+    [
+      { id: 'history:0', name: 'Live tab' },
+      { id: 'history:closed-uuid-2', name: 'Closed tab' },
+    ],
+  );
+});
+
+test('marks active tab search matches with open: true and leaves closed history and archive unmarked', () => {
+  const activeTab = createTab(0, 'Active request', 'https://example.com/item', '{}');
+  const legacyClosed = {
+    ...createTab(0, 'Legacy closed 0', 'https://example.com/item', '{}'),
+    closed_at: 1000,
+  };
+  const archived = {
+    id: 'arch-1',
+    request: {
+      name: 'Archived item',
+      method: 'GET',
+      url: 'https://example.com/item',
+      headers: '',
+      body_format: 'no_body',
+    },
+  };
+
+  const results = searchRequests(search(), [activeTab], [legacyClosed], [archived]);
+  assert.deepEqual(
+    results.map(({ id, name, open }) => ({ id, name, open: open ?? false })),
+    [
+      { id: 'history:0', name: 'Active request', open: true },
+      { id: 'history:0', name: 'Legacy closed 0', open: false },
+      { id: 'archive:arch-1', name: 'Archived item', open: false },
+    ],
+  );
+});
+
+test('excludes provisional closed history entries carrying a close_token from search results', () => {
+  const provisional = {
+    ...createTab(0, 'Pending file read', 'https://example.com/upload', ''),
+    uuid: 'provisional-uuid',
+    history_id: 'provisional-uuid',
+    close_token: 'close-tok-1',
+    closed_at: 2000,
+  };
+  const committed = {
+    ...createTab(1, 'Committed empty', 'https://example.com/empty', ''),
+    uuid: 'committed-uuid',
+    history_id: 'committed-uuid',
+    closed_at: 1000,
+  };
+
+  const results = searchRequests(
+    search({ body: { kind: 'empty', conditions: [] } }),
+    [],
+    [provisional, committed],
+    [],
+  );
+  assert.deepEqual(results.map(entry => entry.id), ['history:committed-uuid']);
+});
+
+test('search results propagate revisions for closed history and archived entries while omitting them on open tabs', () => {
+  const activeTab = createTab(0, 'Open', 'https://example.com/open', '{}');
+  const closed = {
+    ...createTab(1, 'Closed', 'https://example.com/closed', '{}'),
+    uuid: 'hist-rev-uuid',
+    history_id: 'hist-rev-uuid',
+    revision: 'rev-hist-1',
+    closed_at: 1000,
+  };
+  const archived = {
+    id: 'arch-rev-id',
+    revision: 'rev-arch-1',
+    request: {
+      name: 'Archived',
+      method: 'GET',
+      url: 'https://example.com/arch',
+      headers: '',
+      body_format: 'no_body',
+    },
+  };
+
+  const results = searchRequests(search(), [activeTab], [closed], [archived]);
+  assert.deepEqual(
+    results.map(({ id, revision }) => ({ id, revision })),
+    [
+      { id: 'history:0', revision: undefined },
+      { id: 'history:hist-rev-uuid', revision: 'rev-hist-1' },
+      { id: 'archive:arch-rev-id', revision: 'rev-arch-1' },
+    ],
+  );
+});
+
+test('incomplete binary and JSON entries match metadata queries but are excluded from Empty and other body filters', () => {
+  const incompleteOpenBinary = {
+    id: 0,
+    name: 'Open Incomplete Binary',
+    incomplete_body: true,
+    json_body: '',
+    request: { method: 'POST', url: 'https://example.com/upload', headers: { rows: [] }, body_format: 'binary' },
+  };
+  const incompleteClosedJson = {
+    ...createTab(1, 'Closed Incomplete JSON', 'https://example.com/stale', '{"stale":true}'),
+    uuid: 'hist-incomplete-json',
+    history_id: 'hist-incomplete-json',
+    incomplete_body: true,
+    closed_at: 1000,
+  };
+  const genuineEmpty = {
+    id: 2,
+    name: 'Genuine Empty',
+    json_body: '',
+    request: { method: 'GET', url: 'https://example.com/empty', headers: { rows: [] }, body_format: 'no_body' },
+  };
+  const archivedEmptyBinary = {
+    id: 'arch-empty-bin',
+    request: { name: 'Archived Empty Binary', method: 'POST', url: 'https://example.com/bin', headers: '', body_format: 'binary', body: '' },
+  };
+
+  // Empty body filter excludes incomplete binary/JSON entries while matching genuine empty ones.
+  assert.deepEqual(
+    searchRequests(
+      search({ body: { kind: 'empty', conditions: [] } }),
+      [incompleteOpenBinary, genuineEmpty],
+      [incompleteClosedJson],
+      [archivedEmptyBinary],
+    ).map(row => row.id),
+    ['history:2', 'archive:arch-empty-bin'],
+  );
+
+  // Content and MIME body filters also exclude incomplete entries instead of matching stale/missing content.
+  assert.deepEqual(
+    searchRequests(
+      search({ body: { kind: 'any', conditions: [match('stale')] } }),
+      [incompleteOpenBinary],
+      [incompleteClosedJson],
+      [],
+    ),
+    [],
+  );
+  assert.deepEqual(
+    searchRequests(
+      search({ body: { kind: 'mime', mime: 'application/octet-stream', conditions: [] } }),
+      [incompleteOpenBinary],
+      [],
+      [],
+    ),
+    [],
+  );
+
+  // Metadata-only search still finds incomplete entries for inspection or cleanup.
+  assert.deepEqual(
+    searchRequests(
+      search({ url: { mode: 'contains', value: 'example.com', case_sensitive: false } }),
+      [incompleteOpenBinary],
+      [incompleteClosedJson],
+      [],
+    ).map(row => row.id),
+    ['history:0', 'history:hist-incomplete-json'],
+  );
+});
+
+test('failed-close rows with close_failed stay discoverable by metadata while excluded from body filters and provisional in-flight rows stay hidden', () => {
+  const inFlightProvisional = {
+    ...createTab(0, 'Still Saving', 'https://example.com/saving', '{"draft":1}'),
+    uuid: 'hist-inflight',
+    history_id: 'hist-inflight',
+    close_token: 'tok-live',
+    closed_at: 1000,
+  };
+  const failedClose = {
+    ...createTab(1, 'Quota Failed Binary', 'https://example.com/failed', ''),
+    uuid: 'hist-failed',
+    history_id: 'hist-failed',
+    close_token: 'tok-failed',
+    close_failed: true,
+    closed_at: 2000,
+    request: { method: 'POST', url: 'https://example.com/failed', headers: { rows: [] }, body_format: 'binary' },
+  };
+
+  assert.deepEqual(
+    searchRequests(
+      search({ url: { mode: 'contains', value: 'example.com', case_sensitive: false } }),
+      [],
+      [inFlightProvisional, failedClose],
+      [],
+    ).map(row => row.id),
+    ['history:hist-failed'],
+  );
+
+  for (const body of [
+    { kind: 'empty', conditions: [] },
+    { kind: 'mime', mime: 'application/octet-stream', conditions: [] },
+    { kind: 'any', conditions: [match('Quota')] },
+  ]) {
+    assert.deepEqual(
+      searchRequests(search({ body }), [], [inFlightProvisional, failedClose], []),
+      [],
+    );
+  }
+});
+
+test('recognizes empty and non-empty native Blob attachments in binary requests', () => {
+  const emptyBlobTab = {
+    id: 0,
+    name: 'Empty Blob',
+    attachment: { name: 'empty.pdf', type: 'application/pdf', blob: new Blob([], { type: 'application/pdf' }) },
+    request: { method: 'POST', url: 'https://example.com/empty-bin', headers: { rows: [] }, body_format: 'binary' },
+  };
+  const nonEmptyBlobArchive = {
+    id: 'arch-blob',
+    request: {
+      name: 'Non-empty Blob',
+      method: 'POST',
+      url: 'https://example.com/blob',
+      headers: '',
+      body_format: 'binary',
+      body: { name: 'upload.bin', type: 'application/octet-stream', blob: new Blob([new Uint8Array([1, 2])], { type: 'application/octet-stream' }) },
+    },
+  };
+
+  assert.deepEqual(
+    searchRequests(search({ body: { kind: 'empty', conditions: [] } }), [emptyBlobTab], [], [nonEmptyBlobArchive]).map(r => r.id),
+    ['history:0'],
+  );
+  assert.deepEqual(
+    searchRequests(search({ body: { kind: 'mime', mime: 'application/octet-stream', conditions: [] } }), [emptyBlobTab], [], [nonEmptyBlobArchive]).map(r => r.id),
+    ['archive:arch-blob'],
+  );
+});

@@ -98,8 +98,14 @@ export function compileRequestSearch(query) {
     if (!headers.every(({ name, match }) =>
       rows.some(row => headerName(row) === name && (!match || match(row.value.trim()))))) return false;
     if (kind === 'any' && bodyMatchers.length === 0) return true;
+    if (record.incompleteBody) return false;
     const body = record.body();
-    const empty = body == null || body === '' || (typeof body !== 'string' && body.data?.endsWith(','));
+    const empty = body == null
+      || body === ''
+      || (typeof body !== 'string'
+        && (typeof Blob !== 'undefined' && body.blob instanceof Blob
+          ? body.blob.size === 0
+          : body.data?.endsWith(',')));
     if (kind === 'empty') return empty;
     const contentType = mediaType(rows.find(row => headerName(row) === 'content-type')?.value)
       || mediaType(body?.type) || defaultMime[record.bodyFormat];
@@ -112,33 +118,64 @@ export function compileRequestSearch(query) {
 export function searchRequests(query, active, closed, archived) {
   const matches = compileRequestSearch(query);
   const sources = query.sources ?? { open: true, history: true, archive: true };
+  const activeUuids = new Set(
+    sources.open ? active.map(tab => tab.uuid).filter(Boolean) : [],
+  );
+  const visibleClosed = sources.history
+    ? closed.filter(tab => {
+      if (typeof tab.close_token === 'string' && tab.close_token.length > 0 && tab.close_failed !== true) return false;
+      const uuid = tab.uuid ?? tab.history_id;
+      return !uuid || !activeUuids.has(uuid);
+    })
+    : [];
   const list = [];
-  for (const tab of [...(sources.open ? active : []), ...(sources.history ? closed : [])]) {
+  const historyRows = [
+    ...(sources.open ? active.map(tab => ({ tab, open: true })) : []),
+    ...visibleClosed.map(tab => ({ tab, open: false })),
+  ];
+  for (const { tab, open } of historyRows) {
     const request = tab.request;
     const name = tab.name ?? (tab.id === 0 ? 'Request' : `Request ${tab.id + 1}`);
     const body = () => ({
       json: tab.json_body, binary: tab.attachment, text: request.text,
       url_encoded: request.url_encoded, multi_part: request.multipart,
     })[request.body_format];
-    if (matches({ name, tags: request.tags, url: request.url, headers: request.headers, body, bodyFormat: request.body_format,
-      dates: request })) {
-      list.push(summary(`history:${tab.history_id ?? tab.id}`, name, request, tab.archive_id));
+    if (matches({
+      name,
+      tags: request.tags,
+      url: request.url,
+      headers: request.headers,
+      body,
+      bodyFormat: request.body_format,
+      incompleteBody: tab.incomplete_body === true || tab.incomplete_close === true || tab.close_failed === true,
+      dates: request,
+    })) {
+      list.push(summary(
+        `history:${tab.history_id ?? tab.id}`,
+        name,
+        request,
+        tab.archive_id,
+        open,
+        open ? undefined : tab.revision,
+      ));
     }
   }
-  for (const { id, request } of sources.archive ? archived : []) {
+  for (const { id, revision, request } of sources.archive ? archived : []) {
     const name = request.name ?? 'Request';
     if (matches({ name, tags: request.tags, url: request.url, headers: request.headers, body: () => request.body,
       bodyFormat: request.body_format, dates: request })) {
-      list.push(summary(`archive:${id}`, name, request, id));
+      list.push(summary(`archive:${id}`, name, request, id, false, revision));
     }
   }
   return list;
 }
 
-function summary(id, name, request, archiveId) {
+function summary(id, name, request, archiveId, open = false, revision = undefined) {
   const { method, url, created_at, last_run_at, tags } = request;
   return {
     id, name, method, url, created_at, last_run_at,
+    ...(revision != null && { revision }),
+    ...(open && { open: true }),
     ...(archiveId != null && { archive_id: archiveId }),
     ...(Array.isArray(tags) && tags.length > 0 && { tags }),
   };

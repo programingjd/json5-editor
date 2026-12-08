@@ -70,6 +70,10 @@ use crate::{
     search_panel::EditorSearchPanel,
     tags_view::{OpenTabRecord, TagGroup, TagsView, build_tag_groups},
     timeline_foregrounds,
+    transfer_dialogs::{
+        ExportDialog, ImportDialog, ImportMode, ImportResult, ImportSummary, TransferActivity,
+        TransferBusyOverlay, TransferDialog,
+    },
     tree_sitter_highlighter::{ParseSnapshot, SyntaxEditHandler, TreeSitterHighlighter},
     workspace_tab_foreground,
     workspace_tabs::{
@@ -338,6 +342,9 @@ pub(super) struct ClientCallbacks {
     pub(super) restore_saved_request: Function,
     pub(super) delete_saved_request: Function,
     pub(super) preview_saved_request: Function,
+    pub(super) export_requests: Function,
+    pub(super) pick_import_file: Function,
+    pub(super) apply_import: Function,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -466,9 +473,38 @@ struct SavedRequest {
     selected_panel: RequestTab,
 }
 
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(
+    inline_js = "export function random_uuid() { return crypto.randomUUID(); }"
+)]
+extern "C" {
+    fn random_uuid() -> String;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn random_uuid() -> String {
+    static NEXT_UUID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = NEXT_UUID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("00000000-0000-4000-8000-{n:012x}")
+}
+
+pub(super) fn new_request_uuid() -> SharedString {
+    random_uuid().into()
+}
+
+fn resolve_tab_uuid(raw: Option<SharedString>) -> SharedString {
+    raw.and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| SharedString::from(trimmed.to_owned()))
+    })
+    .unwrap_or_else(new_request_uuid)
+}
+
 #[derive(Deserialize, Serialize)]
 pub(super) struct SavedTab {
     id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uuid: Option<SharedString>,
     name: Option<SharedString>,
     color: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -547,6 +583,26 @@ fn restored_tabs_allocate_after_the_largest_id_and_require_a_valid_selection() {
     assert_eq!(next_open_tab_id(None, []), Some(0));
     assert_eq!(next_open_tab_id(None, [0]), None);
     assert_eq!(next_open_tab_id(Some(u32::MAX), [u32::MAX]), None);
+}
+
+#[cfg(test)]
+#[test]
+fn saved_tab_uuid_round_trips_and_backfills_blank_values() {
+    let raw = r#"{"id":2,"uuid":"tab-uuid-2","name":null,"color":1,"request":{"method":"GET","url":"https://example.com","params":[],"headers":{"rows":[],"dismissed":[]},"cookies":[],"body_format":"no_body","timeout_seconds":null,"timeout_inherited":true,"follow_redirects":true,"follow_redirects_inherited":true,"url_encoded":"","multipart":"","text":"","selected_panel":"body"}}"#;
+    let saved: SavedTab = serde_json::from_str(raw).unwrap();
+    assert_eq!(saved.uuid.as_deref(), Some("tab-uuid-2"));
+    let serialized = serde_json::to_value(&saved).unwrap();
+    assert_eq!(serialized["uuid"], "tab-uuid-2");
+
+    let legacy_raw = raw.replace(r#""uuid":"tab-uuid-2","#, "");
+    let legacy: SavedTab = serde_json::from_str(&legacy_raw).unwrap();
+    assert_eq!(legacy.uuid, None);
+    assert!(serde_json::to_value(&legacy).unwrap().get("uuid").is_none());
+
+    let resolved_blank = resolve_tab_uuid(Some("   ".into()));
+    assert!(!resolved_blank.is_empty());
+    assert_ne!(resolved_blank, resolve_tab_uuid(None));
+    assert_eq!(resolve_tab_uuid(Some(" keep-me ".into())), "keep-me");
 }
 
 #[derive(Default, Deserialize)]
@@ -1030,6 +1086,10 @@ export function prefersReducedMotion() {
 extern "C" {
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = prefersReducedMotion)]
     fn prefers_reduced_motion() -> bool;
+}
+
+pub(super) fn should_reduce_motion(cx: &App) -> bool {
+    cx.reduce_motion() || prefers_reduced_motion()
 }
 
 const PASTE_SPINNER_TRACK_SVG: &[u8] = br#"<svg width="14" height="14" viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="7" cy="7" r="6" stroke="white" stroke-width="2"/></svg>"#;
@@ -4310,6 +4370,7 @@ mod pane_split_tests {
 
 struct WorkspaceTab {
     id: u32,
+    uuid: SharedString,
     archive_id: Option<SharedString>,
     client: Entity<HttpClient>,
     archiving: bool,
@@ -4326,6 +4387,7 @@ impl WorkspaceTab {
         let client = self.client.read(cx);
         SavedTab {
             id: self.id,
+            uuid: Some(self.uuid.clone()),
             name: client.name.clone(),
             color: client.tab_color.index(),
             archive_id: self.archive_id.clone(),
@@ -4336,7 +4398,8 @@ impl WorkspaceTab {
     }
 
     fn notify_closed(&self, callback: &Function, remember: bool, cx: &App) {
-        let snapshot = if remember {
+        let should_remember = remember && self.client.read(cx).dates.has_run();
+        let snapshot = if should_remember {
             let json = serde_json::to_string(&self.snapshot(cx)).expect("Serialize closed request");
             JsValue::from_str(&json)
         } else {
@@ -4352,6 +4415,12 @@ struct WorkspaceTabDrag {
     moved: bool,
     start_left: Pixels,
     left: Pixels,
+}
+
+enum ArchivedEntryLookup {
+    Found(SharedString),
+    Missing,
+    Unavailable,
 }
 
 const WORKSPACE_TAB_SLIDE: Duration = Duration::from_millis(150);
@@ -4372,6 +4441,7 @@ pub(super) struct Workspace {
     saved_requests: Option<Entity<SavedRequestsPane>>,
     saved_request_restore_in_progress: bool,
     saved_request_restore_tab: Option<u32>,
+    saved_request_delete_in_progress: Option<(RequestList, SharedString, SharedString)>,
     saved_requests_previous_focus: Option<FocusHandle>,
     archive_confirm: Option<Entity<ArchiveConfirmDialog>>,
     archive_confirm_previous_focus: Option<FocusHandle>,
@@ -4379,6 +4449,12 @@ pub(super) struct Workspace {
     tags_view_previous_focus: Option<FocusHandle>,
     info_dialog: Option<Entity<InfoDialog>>,
     info_previous_focus: Option<FocusHandle>,
+    transfer_dialog: Option<TransferDialog>,
+    transfer_previous_focus: Option<FocusHandle>,
+    transfer_busy_overlay: Option<Entity<TransferBusyOverlay>>,
+    transfer_busy_previous_focus: Option<FocusHandle>,
+    export_in_progress: bool,
+    import_in_progress: bool,
     sbom_url: SharedString,
     notice_url: SharedString,
     tag_catalog: Entity<TagCatalog>,
@@ -4425,6 +4501,7 @@ impl Workspace {
                 (
                     vec![WorkspaceTab {
                         id: 0,
+                        uuid: new_request_uuid(),
                         archive_id: None,
                         _url_subscription: Self::subscribe_to_url(&first_tab, cx),
                         client: first_tab,
@@ -4454,6 +4531,7 @@ impl Workspace {
             saved_requests: None,
             saved_request_restore_in_progress: false,
             saved_request_restore_tab: None,
+            saved_request_delete_in_progress: None,
             saved_requests_previous_focus: None,
             archive_confirm: None,
             archive_confirm_previous_focus: None,
@@ -4461,6 +4539,12 @@ impl Workspace {
             tags_view_previous_focus: None,
             info_dialog: None,
             info_previous_focus: None,
+            transfer_dialog: None,
+            transfer_previous_focus: None,
+            transfer_busy_overlay: None,
+            transfer_busy_previous_focus: None,
+            export_in_progress: false,
+            import_in_progress: false,
             sbom_url,
             notice_url,
             tag_catalog,
@@ -4650,6 +4734,8 @@ impl Workspace {
             || self.archive_confirm.is_some()
             || self.tags_view.is_some()
             || self.info_dialog.is_some()
+            || self.transfer_dialog.is_some()
+            || self.transfer_busy_overlay.is_some()
     }
 
     pub(super) fn handle_editor_shortcut(
@@ -4660,6 +4746,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.transfer_busy_overlay.is_some() {
+            return true;
+        }
         if self.has_modal() {
             return key == "f" && !shift;
         }
@@ -4675,6 +4764,8 @@ impl Workspace {
             || self.archive_confirm.is_some()
             || self.tags_view.is_some()
             || self.info_dialog.is_some()
+            || self.transfer_dialog.is_some()
+            || self.transfer_busy_overlay.is_some()
         {
             return;
         }
@@ -4768,13 +4859,26 @@ impl Workspace {
         self.prune_unused_tags_with(&open_tabs, &archived, &closed_history, cx);
     }
 
+    fn open_tab_uuids(&self) -> HashSet<&str> {
+        self.tabs
+            .iter()
+            .filter(|tab| Some(tab.id) != self.saved_request_restore_tab)
+            .map(|tab| tab.uuid.as_ref())
+            .collect()
+    }
+
     pub(super) fn load_and_prune_tag_groups(
         &mut self,
         filter_tag: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Result<Vec<TagGroup>, String> {
         let archived = self.stored_saved_entries(RequestList::Archive)?;
-        let closed_history = self.stored_saved_entries(RequestList::History)?;
+        let open_uuids = self.open_tab_uuids();
+        let closed_history: Vec<_> = self
+            .stored_saved_entries(RequestList::History)?
+            .into_iter()
+            .filter(|entry| !open_uuids.contains(entry.id()))
+            .collect();
         self.remember_entry_tags(&archived, cx);
         self.remember_entry_tags(&closed_history, cx);
         let open_tabs = self.open_tab_records(cx);
@@ -4789,12 +4893,15 @@ impl Workspace {
         ))
     }
 
-    fn live_archive_ids(&self) -> HashSet<SharedString> {
+    fn live_archive_ids(&self) -> Option<HashSet<SharedString>> {
         self.stored_saved_entries(RequestList::Archive)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|entry| entry.id().to_owned().into())
-            .collect()
+            .ok()
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|entry| entry.id().to_owned().into())
+                    .collect()
+            })
     }
 
     fn saved_entries(&self, list: RequestList, cx: &App) -> Result<Vec<SavedRequestEntry>, String> {
@@ -4832,17 +4939,25 @@ impl Workspace {
             RequestList::Search => Ok(Vec::new()),
             RequestList::History => {
                 let live_archive_ids = self.live_archive_ids();
+                let open_uuids = self.open_tab_uuids();
                 let mut entries = Vec::with_capacity(self.tabs.len() + stored.len());
                 entries.extend(
                     self.tabs
                         .iter()
-                        .filter(|tab| Some(tab.id) != self.saved_request_restore_tab)
+                        .filter(|tab| {
+                            Some(tab.id) != self.saved_request_restore_tab
+                                && tab.client.read(cx).dates.has_run()
+                        })
                         .map(|tab| {
                             let client = tab.client.read(cx);
                             let archive_id = tab
                                 .archive_id
                                 .as_ref()
-                                .filter(|id| live_archive_ids.contains(id.as_str()))
+                                .filter(|id| {
+                                    live_archive_ids
+                                        .as_ref()
+                                        .is_none_or(|ids| ids.contains(id.as_str()))
+                                })
                                 .cloned();
                             SavedRequestEntry::open(
                                 tab.id,
@@ -4856,10 +4971,16 @@ impl Workspace {
                             )
                         }),
                 );
-                for entry in &mut stored {
-                    entry.retain_archive_id(|id| live_archive_ids.contains(id));
+                if let Some(ref ids) = live_archive_ids {
+                    for entry in &mut stored {
+                        entry.retain_archive_id(|id| ids.contains(id));
+                    }
                 }
-                entries.extend(stored);
+                entries.extend(
+                    stored
+                        .into_iter()
+                        .filter(|entry| !open_uuids.contains(entry.id())),
+                );
                 Ok(entries)
             }
         }
@@ -4918,7 +5039,7 @@ impl Workspace {
         if let Ok(ref entries) = result {
             self.remember_entry_tags(entries, cx);
         }
-        pane.update(cx, |pane, cx| pane.finish_search(result, cx));
+        pane.update(cx, |pane, cx| pane.finish_search(id, result, cx));
     }
 
     fn remember_entry_tags(&self, entries: &[SavedRequestEntry], cx: &mut App) {
@@ -4938,21 +5059,39 @@ impl Workspace {
             serde_json::from_str(json).map_err(|error| error.to_string())?;
         for entry in &mut entries {
             let (list, id) = entry.source();
-            let tab = match list {
-                RequestList::Archive => self
-                    .tabs
-                    .iter()
-                    .filter(|tab| tab.archive_id.as_deref() == Some(id))
-                    .max_by_key(|tab| Some(tab.id) == self.active_tab),
-                RequestList::History => self
-                    .open_history_tab(list, id)
-                    .and_then(|id| self.tab_index(id))
-                    .map(|index| &self.tabs[index]),
-                RequestList::Search => None,
+            let (tab, open_row_id) = match list {
+                RequestList::Archive => (
+                    self.tabs
+                        .iter()
+                        .filter(|tab| tab.archive_id.as_deref() == Some(id))
+                        .max_by_key(|tab| Some(tab.id) == self.active_tab),
+                    None,
+                ),
+                RequestList::History => {
+                    let tab = entry
+                        .is_open()
+                        .then(|| {
+                            id.parse::<u32>()
+                                .ok()
+                                .and_then(|tab_id| self.tab_index(tab_id))
+                        })
+                        .flatten()
+                        .map(|index| &self.tabs[index]);
+                    (
+                        tab,
+                        tab.map(|tab| SharedString::from(format!("open:{}", tab.id))),
+                    )
+                }
+                RequestList::Search => (None, None),
             };
             let target = tab.map(|tab| (tab.id, tab.client.read(cx).tab_color.background()));
-            if list == RequestList::History {
-                entry.retain_archive_id(|archive_id| live_archive_ids.contains(archive_id));
+            if list == RequestList::History
+                && let Some(ref ids) = live_archive_ids
+            {
+                entry.retain_archive_id(|archive_id| ids.contains(archive_id));
+            }
+            if let Some(open_row_id) = open_row_id {
+                entry.set_id(open_row_id);
             }
             entry.set_open_tab(|_| target);
         }
@@ -4998,6 +5137,9 @@ impl Workspace {
     }
 
     pub(super) fn close_saved_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saved_request_delete_in_progress.is_some() {
+            return;
+        }
         let _ = self
             .callbacks
             .list_saved_requests
@@ -5018,6 +5160,9 @@ impl Workspace {
         if self.settings_dialog.is_some()
             || self.archive_confirm.is_some()
             || self.info_dialog.is_some()
+            || self.transfer_dialog.is_some()
+            || self.transfer_busy_overlay.is_some()
+            || self.saved_request_delete_in_progress.is_some()
         {
             return;
         }
@@ -5062,6 +5207,8 @@ impl Workspace {
             || self.saved_requests.is_some()
             || self.archive_confirm.is_some()
             || self.tags_view.is_some()
+            || self.transfer_dialog.is_some()
+            || self.transfer_busy_overlay.is_some()
         {
             return;
         }
@@ -5094,6 +5241,274 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn set_transfer_busy(
+        &mut self,
+        activity: Option<TransferActivity>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match activity {
+            Some(activity) => {
+                if let Some(overlay) = &self.transfer_busy_overlay {
+                    overlay.update(cx, |overlay, cx| overlay.set_activity(activity, cx));
+                    return;
+                }
+                self.transfer_busy_previous_focus = window.focused(cx);
+                let overlay = cx.new(|cx| TransferBusyOverlay::new(activity, cx));
+                let overlay_id = overlay.entity_id();
+                let focus = overlay.read(cx).focus_handle(cx);
+                self.transfer_busy_overlay = Some(overlay);
+                cx.on_next_frame(window, move |workspace, window, cx| {
+                    if workspace
+                        .transfer_busy_overlay
+                        .as_ref()
+                        .is_some_and(|current| current.entity_id() == overlay_id)
+                    {
+                        focus.focus(window, cx);
+                    }
+                });
+                cx.notify();
+            }
+            None => {
+                if self.transfer_busy_overlay.take().is_some() {
+                    if let Some(previous) = self.transfer_busy_previous_focus.take() {
+                        previous.focus(window, cx);
+                    }
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub(super) fn open_export_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_modal()
+            || self.export_in_progress
+            || self.import_in_progress
+            || self.saved_request_delete_in_progress.is_some()
+        {
+            return;
+        }
+        let sent_tab_count = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                Some(tab.id) != self.saved_request_restore_tab
+                    && tab.client.read(cx).dates.has_run()
+            })
+            .count();
+        let history_count = self
+            .saved_entries(RequestList::History, cx)
+            .map_or(sent_tab_count, |entries| entries.len());
+        let archive_count = self
+            .saved_entries(RequestList::Archive, cx)
+            .map_or(0, |entries| entries.len());
+        let owner = cx.weak_entity();
+        let dialog = cx.new(|cx| ExportDialog::new(history_count, archive_count, owner, cx));
+        self.transfer_previous_focus = window.focused(cx);
+        let focus = dialog.read(cx).focus_handle(cx);
+        self.transfer_dialog = Some(TransferDialog::Export(dialog));
+        window.on_next_frame(move |window, cx| focus.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn close_transfer_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.transfer_dialog, Some(TransferDialog::Import(_))) {
+            let _ = self.callbacks.apply_import.call2(
+                &JsValue::UNDEFINED,
+                &JsValue::from_str("cancel"),
+                &JsValue::UNDEFINED,
+            );
+        }
+        self.transfer_dialog = None;
+        if let Some(previous) = self.transfer_previous_focus.take() {
+            previous.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn export_workspace_requests(
+        &mut self,
+        include_history: bool,
+        include_archive: bool,
+        _cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if !include_history && !include_archive {
+            return Err("Select at least one collection to export.".into());
+        }
+        if self.export_in_progress {
+            return Err("An export is already in progress.".into());
+        }
+        let payload = serde_json::json!({
+            "kind": "workspace",
+            "include_history": include_history,
+            "include_archive": include_archive,
+        })
+        .to_string();
+        self.callbacks
+            .export_requests
+            .call1(&JsValue::UNDEFINED, &JsValue::from_str(&payload))
+            .map_err(|error| format!("Could not export requests: {error:?}"))?;
+        self.export_in_progress = true;
+        Ok(())
+    }
+
+    pub(super) fn export_search_results(
+        &mut self,
+        search_id: u32,
+        row_ids: &[&str],
+    ) -> Result<(), String> {
+        if self.export_in_progress {
+            return Err("An export is already in progress.".into());
+        }
+        let payload = serde_json::json!({
+            "kind": "search",
+            "search_id": search_id,
+            "row_ids": row_ids,
+        })
+        .to_string();
+        self.callbacks
+            .export_requests
+            .call1(&JsValue::UNDEFINED, &JsValue::from_str(&payload))
+            .map_err(|error| format!("Could not export search results: {error:?}"))?;
+        self.export_in_progress = true;
+        Ok(())
+    }
+
+    pub(super) fn finish_export(
+        &mut self,
+        error: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.export_in_progress = false;
+        let error = (!error.is_empty()).then_some(error);
+        if let Some(TransferDialog::Export(dialog)) = self.transfer_dialog.clone() {
+            if error.is_none() {
+                self.close_transfer_dialog(window, cx);
+            } else {
+                dialog.update(cx, |dialog, cx| {
+                    dialog.set_exporting(false, error.clone(), window, cx)
+                });
+            }
+        }
+        if let Some(pane) = self.saved_requests.clone() {
+            pane.update(cx, |pane, cx| pane.set_export_status(false, error, cx));
+        }
+    }
+
+    pub(super) fn request_import_file(&self) {
+        if self.export_in_progress
+            || self.import_in_progress
+            || self.saved_request_restore_in_progress
+            || self.saved_request_delete_in_progress.is_some()
+            || self.transfer_busy_overlay.is_some()
+        {
+            return;
+        }
+        let allow_from_import_dialog =
+            matches!(self.transfer_dialog, Some(TransferDialog::Import(_)));
+        if self.has_modal() && !allow_from_import_dialog {
+            return;
+        }
+        let _ = self.callbacks.pick_import_file.call0(&JsValue::UNDEFINED);
+    }
+
+    pub(super) fn open_import_dialog(
+        &mut self,
+        summary: ImportSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.transfer_busy_overlay.is_none()
+            && let Some(TransferDialog::Import(dialog)) = self.transfer_dialog.clone()
+        {
+            dialog.update(cx, |dialog, cx| dialog.apply_summary(summary, window, cx));
+            let focus = dialog.read(cx).focus_handle(cx);
+            window.on_next_frame(move |window, cx| focus.focus(window, cx));
+            return;
+        }
+        if self.has_modal() {
+            let _ = self.callbacks.apply_import.call2(
+                &JsValue::UNDEFINED,
+                &JsValue::from_str("cancel"),
+                &JsValue::UNDEFINED,
+            );
+            return;
+        }
+        let owner = cx.weak_entity();
+        let dialog = cx.new(|cx| ImportDialog::new(summary, owner, cx));
+        self.transfer_previous_focus = window.focused(cx);
+        let focus = dialog.read(cx).focus_handle(cx);
+        self.transfer_dialog = Some(TransferDialog::Import(dialog));
+        window.on_next_frame(move |window, cx| focus.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn apply_import(
+        &mut self,
+        mode: ImportMode,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.import_in_progress {
+            return Err("An import is already in progress.".into());
+        }
+        let open_tabs = serde_json::to_string(&self.save_open_tabs(cx))
+            .map_err(|error| format!("Could not read open tabs: {error}"))?;
+        self.callbacks
+            .apply_import
+            .call2(
+                &JsValue::UNDEFINED,
+                &JsValue::from_str(mode.key()),
+                &JsValue::from_str(&open_tabs),
+            )
+            .map_err(|error| format!("Could not apply import: {error:?}"))?;
+        self.import_in_progress = true;
+        Ok(())
+    }
+
+    pub(super) fn finish_import(
+        &mut self,
+        result: ImportResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.import_in_progress = false;
+        if result.error.is_none() {
+            if !result.imported_tags.is_empty() {
+                self.tag_catalog
+                    .update(cx, |catalog, cx| catalog.merge(&result.imported_tags, cx));
+            }
+            if result.mode == ImportMode::Replace {
+                self.prune_unused_tags(cx);
+            }
+            self.sync_shared_storage(cx);
+        }
+        if let Some(TransferDialog::Import(dialog)) = self.transfer_dialog.clone() {
+            dialog.update(cx, |dialog, cx| dialog.finish(result, window, cx));
+        }
+    }
+
+    pub(super) fn set_tab_uuid(&mut self, tab_id: u32, uuid: String, cx: &mut Context<Self>) {
+        let trimmed = uuid.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(index) = self.tab_index(tab_id) else {
+            return;
+        };
+        if self
+            .tabs
+            .iter()
+            .any(|tab| tab.id != tab_id && tab.uuid.as_ref() == trimmed)
+        {
+            return;
+        }
+        if self.tabs[index].uuid.as_ref() != trimmed {
+            self.tabs[index].uuid = trimmed.to_owned().into();
+            cx.notify();
+        }
+    }
+
     pub(super) fn focus_tag_tab(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab_index(id).is_some() {
             self.close_tags_view(window, cx);
@@ -5105,22 +5520,27 @@ impl Workspace {
         &mut self,
         list: RequestList,
         id: &str,
+        open_tab: Option<u32>,
+        expected_revision: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<bool, String> {
-        if self.saved_request_restore_in_progress {
+        if self.saved_request_restore_in_progress || self.saved_request_delete_in_progress.is_some()
+        {
             return Err("A request is already being restored.".into());
         }
-        if let Some(id) = self.open_history_tab(list, id) {
+        if let Some(id) = open_tab {
             self.focus_saved_request_tab(id, window, cx);
             return Ok(false);
         }
+        let revision = expected_revision.map_or(JsValue::UNDEFINED, JsValue::from_str);
         self.callbacks
             .restore_saved_request
-            .call2(
+            .call3(
                 &JsValue::UNDEFINED,
                 &JsValue::from_str(list.key()),
                 &JsValue::from_str(id),
+                &revision,
             )
             .map_err(|error| format!("Could not restore the request: {error:?}"))?;
         self.saved_request_restore_in_progress = true;
@@ -5139,64 +5559,113 @@ impl Workspace {
         }
     }
 
-    fn open_history_tab(&self, list: RequestList, id: &str) -> Option<u32> {
-        if list != RequestList::History {
-            return None;
-        }
-        id.parse().ok().filter(|id| self.tab_index(*id).is_some())
-    }
-
     pub(super) fn delete_saved_request(
         &mut self,
         list: RequestList,
-        id: &str,
-        cx: &mut Context<Self>,
+        row_id: SharedString,
+        source_id: &str,
+        open_tab: Option<u32>,
+        expected_revision: Option<&str>,
     ) -> Result<(), String> {
-        if self.open_history_tab(list, id).is_some() {
+        if open_tab.is_some() {
             return Err("Close the tab before deleting it from history.".into());
         }
+        if self.saved_request_delete_in_progress.is_some() || self.saved_request_restore_in_progress
+        {
+            return Err("Another saved request action is already in progress.".into());
+        }
+        let revision = expected_revision.map_or(JsValue::UNDEFINED, JsValue::from_str);
         self.callbacks
             .delete_saved_request
-            .call2(
+            .call3(
                 &JsValue::UNDEFINED,
                 &JsValue::from_str(list.key()),
-                &JsValue::from_str(id),
+                &JsValue::from_str(source_id),
+                &revision,
             )
             .map(|_| ())
             .map_err(|error| format!("Could not delete the saved request: {error:?}"))?;
-        if list == RequestList::Archive {
-            for tab in &mut self.tabs {
-                if tab.archive_id.as_deref() == Some(id) {
-                    tab.archive_id = None;
+        self.saved_request_delete_in_progress = Some((list, row_id, source_id.to_owned().into()));
+        Ok(())
+    }
+
+    pub(super) fn finish_saved_request_delete(
+        &mut self,
+        error: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pending = self.saved_request_delete_in_progress.take();
+        if error.is_empty() {
+            if let Some((list, row_id, source_id)) = pending {
+                if list == RequestList::Archive {
+                    for tab in &mut self.tabs {
+                        if tab.archive_id.as_deref() == Some(source_id.as_ref()) {
+                            tab.archive_id = None;
+                        }
+                    }
+                }
+                self.prune_unused_tags(cx);
+                if let Some(archive) = &self.saved_requests {
+                    archive.update(cx, |archive, cx| {
+                        archive.finish_delete(
+                            Some((&row_id, list, source_id.as_ref())),
+                            None,
+                            window,
+                            cx,
+                        );
+                    });
                 }
             }
+        } else if let Some(archive) = &self.saved_requests {
+            archive.update(cx, |archive, cx| {
+                archive.finish_delete(None, Some(error), window, cx);
+            });
         }
-        self.prune_unused_tags(cx);
-        Ok(())
+        cx.notify();
     }
 
     pub(super) fn preview_saved_request(
         &self,
         list: RequestList,
         id: &str,
+        open_tab: Option<u32>,
+        expected_revision: Option<&str>,
+        search_id: Option<u32>,
         cx: &App,
     ) -> Result<SavedRequestPreview, String> {
-        let snapshot = self
-            .open_history_tab(list, id)
-            .and_then(|id| self.tab_index(id))
-            .map_or(JsValue::UNDEFINED, |index| {
-                let json = serde_json::to_string(&self.tabs[index].snapshot(cx))
-                    .expect("Serialize request preview");
-                JsValue::from_str(&json)
-            });
+        let snapshot = if search_id.is_none() {
+            open_tab
+                .and_then(|id| self.tab_index(id))
+                .map_or(JsValue::UNDEFINED, |index| {
+                    let json = serde_json::to_string(&self.tabs[index].snapshot(cx))
+                        .expect("Serialize request preview");
+                    JsValue::from_str(&json)
+                })
+        } else {
+            JsValue::UNDEFINED
+        };
+        let options = if expected_revision.is_some() || search_id.is_some() || open_tab.is_some() {
+            JsValue::from_str(
+                &serde_json::json!({
+                    "expected_revision": expected_revision,
+                    "search_id": search_id,
+                    "open_tab": open_tab,
+                })
+                .to_string(),
+            )
+        } else {
+            JsValue::UNDEFINED
+        };
         let json = self
             .callbacks
             .preview_saved_request
-            .call3(
+            .call4(
                 &JsValue::UNDEFINED,
                 &JsValue::from_str(list.key()),
                 &JsValue::from_str(id),
                 &snapshot,
+                &options,
             )
             .map_err(|error| format!("Could not read the saved request: {error:?}"))?
             .as_string()
@@ -5241,7 +5710,7 @@ impl Workspace {
 
     pub(super) fn open_history_request(
         &mut self,
-        saved: SavedTab,
+        mut saved: SavedTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<u32, String> {
@@ -5251,6 +5720,16 @@ impl Workspace {
             || self.tab_index(saved.id).is_some()
         {
             return Err("The history entry cannot be reopened.".into());
+        }
+        let existing_uuids: HashSet<&str> = self.tabs.iter().map(|tab| tab.uuid.as_ref()).collect();
+        if saved
+            .uuid
+            .as_deref()
+            .map(str::trim)
+            .filter(|uuid| !uuid.is_empty())
+            .is_none_or(|uuid| existing_uuids.contains(uuid))
+        {
+            saved.uuid = Some(new_request_uuid());
         }
         self.tag_catalog
             .update(cx, |catalog, cx| catalog.merge(&saved.request.tags, cx));
@@ -5437,6 +5916,7 @@ impl Workspace {
         if !drag.moved && f32::from(delta).abs() <= 4.0 {
             return false;
         }
+
         let source = drag.id;
         let source_left = drag.start_left;
         let slots = self.tab_slots(window);
@@ -5528,14 +6008,16 @@ impl Workspace {
         self.next_tab_id += 1;
         let color = self.next_tab_color;
         self.next_tab_color = color.next();
-        let tab = self.create_tab(id, name, color, source, window, cx);
+        let tab = self.create_tab(id, new_request_uuid(), name, color, source, window, cx);
         self.tabs.insert(0, tab);
         id
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_tab(
         &self,
         id: u32,
+        uuid: SharedString,
         name: Option<SharedString>,
         color: TabColor,
         source: RequestSource,
@@ -5561,6 +6043,7 @@ impl Workspace {
         });
         WorkspaceTab {
             id,
+            uuid,
             archive_id: None,
             _url_subscription: Self::subscribe_to_url(&tab, cx),
             client: tab,
@@ -5577,6 +6060,7 @@ impl Workspace {
     ) -> WorkspaceTab {
         let mut tab = self.create_tab(
             saved.id,
+            resolve_tab_uuid(saved.uuid),
             saved.name,
             TabColor::sequence(saved.color),
             RequestSource::Session(saved.request),
@@ -5625,10 +6109,18 @@ impl Workspace {
             .collect();
         self.tag_catalog
             .update(cx, |catalog, cx| catalog.merge(&restored_tags, cx));
+        let mut seen_uuids = HashSet::new();
         self.tabs = saved
             .tabs
             .into_iter()
-            .map(|tab| self.restore_saved_tab(tab, window, cx))
+            .map(|mut saved_tab| {
+                let mut uuid = resolve_tab_uuid(saved_tab.uuid.take());
+                while !seen_uuids.insert(uuid.clone()) {
+                    uuid = new_request_uuid();
+                }
+                saved_tab.uuid = Some(uuid);
+                self.restore_saved_tab(saved_tab, window, cx)
+            })
             .collect();
         self.tab_drag = None;
         self.raised_tab = None;
@@ -5752,7 +6244,6 @@ impl Workspace {
         Ok(id)
     }
 
-
     fn duplicate_tab(&mut self, source: u32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.iter().find(|tab| tab.id == source) else {
             return;
@@ -5846,21 +6337,26 @@ impl Workspace {
         self.prune_unused_tags(cx);
     }
 
-    fn archived_entry_exists(&self, archive_id: &str) -> bool {
+    fn lookup_archived_entry(&self, archive_id: &str) -> ArchivedEntryLookup {
         let Ok(value) = self
             .callbacks
             .list_saved_requests
             .call1(&JsValue::UNDEFINED, &JsValue::from_str(RequestList::Archive.key()))
         else {
-            return true;
+            return ArchivedEntryLookup::Unavailable;
         };
         let Some(json) = value.as_string() else {
-            return true;
+            return ArchivedEntryLookup::Unavailable;
         };
         let Ok(entries) = serde_json::from_str::<Vec<SavedRequestEntry>>(&json) else {
-            return true;
+            return ArchivedEntryLookup::Unavailable;
         };
-        entries.iter().any(|entry| entry.id() == archive_id)
+        match entries.iter().find(|entry| entry.id() == archive_id) {
+            Some(entry) => {
+                ArchivedEntryLookup::Found(entry.revision().unwrap_or("").to_owned().into())
+            }
+            None => ArchivedEntryLookup::Missing,
+        }
     }
 
     pub(super) fn request_archive_tab(
@@ -5879,20 +6375,26 @@ impl Workspace {
             return;
         }
         if let Some(archive_id) = self.tabs[index].archive_id.clone() {
-            if self.archived_entry_exists(&archive_id) {
-                let request_name = self.tabs[index].display_name(cx);
-                let owner = cx.weak_entity();
-                let dialog = cx.new(|cx| {
-                    ArchiveConfirmDialog::new(id, archive_id, request_name, owner, cx)
-                });
-                self.archive_confirm_previous_focus = window.focused(cx);
-                let focus = dialog.read(cx).focus_handle(cx);
-                self.archive_confirm = Some(dialog);
-                window.on_next_frame(move |window, cx| focus.focus(window, cx));
-                cx.notify();
-                return;
-            }
-            self.tabs[index].archive_id = None;
+            let expected_revision = match self.lookup_archived_entry(&archive_id) {
+                ArchivedEntryLookup::Found(revision) => Some(revision),
+                ArchivedEntryLookup::Unavailable => None,
+                ArchivedEntryLookup::Missing => {
+                    self.tabs[index].archive_id = None;
+                    self.archive_tab(id, None, cx);
+                    return;
+                }
+            };
+            let request_name = self.tabs[index].display_name(cx);
+            let owner = cx.weak_entity();
+            let dialog = cx.new(|cx| {
+                ArchiveConfirmDialog::new(id, archive_id, expected_revision, request_name, owner, cx)
+            });
+            self.archive_confirm_previous_focus = window.focused(cx);
+            let focus = dialog.read(cx).focus_handle(cx);
+            self.archive_confirm = Some(dialog);
+            window.on_next_frame(move |window, cx| focus.focus(window, cx));
+            cx.notify();
+            return;
         }
         self.archive_tab(id, None, cx);
     }
@@ -5908,18 +6410,18 @@ impl Workspace {
     pub(super) fn confirm_archive_tab(
         &mut self,
         id: u32,
-        replace_id: Option<SharedString>,
+        replace_target: Option<(SharedString, Option<SharedString>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.close_archive_confirm(window, cx);
-        self.archive_tab(id, replace_id, cx);
+        self.archive_tab(id, replace_target, cx);
     }
 
     pub(super) fn archive_tab(
         &mut self,
         id: u32,
-        replace_id: Option<SharedString>,
+        replace_target: Option<(SharedString, Option<SharedString>)>,
         cx: &mut Context<Self>,
     ) {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
@@ -5942,14 +6444,25 @@ impl Workspace {
             client.archiving = true;
             cx.notify();
         });
-        let replace_arg = replace_id.as_deref().map_or(JsValue::UNDEFINED, JsValue::from_str);
-        if let Err(error) = self.callbacks.archive_tab.call4(
-            &JsValue::UNDEFINED,
-            &JsValue::from(id),
-            &JsValue::from_str(&payload),
-            &JsValue::from_str(&text),
-            &replace_arg,
-        ) {
+        let (replace_arg, revision_arg) = match replace_target {
+            Some((replace_id, expected_revision)) => (
+                JsValue::from_str(&replace_id),
+                expected_revision
+                    .as_deref()
+                    .map_or(JsValue::UNDEFINED, JsValue::from_str),
+            ),
+            None => (JsValue::UNDEFINED, JsValue::UNDEFINED),
+        };
+        let args: js_sys::Array = [
+            JsValue::from(id),
+            JsValue::from_str(&payload),
+            JsValue::from_str(&text),
+            replace_arg,
+            revision_arg,
+        ]
+        .into_iter()
+        .collect();
+        if let Err(error) = self.callbacks.archive_tab.apply(&JsValue::UNDEFINED, &args) {
             tab.archiving = false;
             tab.client.update(cx, |client, cx| {
                 client.archiving = false;
@@ -5995,16 +6508,17 @@ impl Workspace {
     }
 
     pub(super) fn sync_shared_storage(&mut self, cx: &mut Context<Self>) {
-        let live_archive_ids = self.live_archive_ids();
         let mut tabs_changed = false;
-        for tab in &mut self.tabs {
-            if tab
-                .archive_id
-                .as_deref()
-                .is_some_and(|id| !live_archive_ids.contains(id))
-            {
-                tab.archive_id = None;
-                tabs_changed = true;
+        if let Some(live_archive_ids) = self.live_archive_ids() {
+            for tab in &mut self.tabs {
+                if tab
+                    .archive_id
+                    .as_deref()
+                    .is_some_and(|id| !live_archive_ids.contains(id))
+                {
+                    tab.archive_id = None;
+                    tabs_changed = true;
+                }
             }
         }
         if let Some(archive) = self.saved_requests.clone()
@@ -6175,7 +6689,9 @@ impl Render for Workspace {
                             .tooltip("More actions")
                             .accessibility_label("More actions")
                             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
-                                let workspace = workspace.clone();
+                                let export_workspace = workspace.clone();
+                                let import_workspace = workspace.clone();
+                                let about_workspace = workspace.clone();
                                 menu.with_size(Size::Small)
                                     .min_w(window.rem_size() * 9.)
                                     .item_colors(
@@ -6184,11 +6700,41 @@ impl Render for Workspace {
                                     )
                                     .item(
                                         info_menu_item(
+                                            include_bytes!("../../../assets/icons/download.svg"),
+                                            "Export…",
+                                        )
+                                        .on_click(move |_, window, cx| {
+                                            let _ = export_workspace.update(cx, |_, cx| {
+                                                // Open after menu dismissal restores focus to its trigger.
+                                                cx.on_next_frame(
+                                                    window,
+                                                    move |workspace, window, cx| {
+                                                        workspace.open_export_dialog(window, cx);
+                                                    },
+                                                );
+                                            });
+                                        }),
+                                    )
+                                    .item(
+                                        info_menu_item(
+                                            include_bytes!("../../../assets/icons/import.svg"),
+                                            "Import…",
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            // Keep file-picker activation synchronous inside the user gesture.
+                                            let _ = import_workspace.update(cx, |workspace, _| {
+                                                workspace.request_import_file();
+                                            });
+                                        }),
+                                    )
+                                    .separator()
+                                    .item(
+                                        info_menu_item(
                                             include_bytes!("../../../assets/icons/help.svg"),
                                             "About",
                                         )
                                         .on_click(move |_, window, cx| {
-                                            let _ = workspace.update(cx, |_, cx| {
+                                            let _ = about_workspace.update(cx, |_, cx| {
                                                 // Open after menu dismissal restores focus to its trigger.
                                                 cx.on_next_frame(
                                                     window,
@@ -6375,6 +6921,11 @@ impl Render for Workspace {
             .children(self.archive_confirm.clone())
             .children(self.tags_view.clone())
             .children(self.info_dialog.clone())
+            .when_some(self.transfer_dialog.as_ref(), |this, dialog| match dialog {
+                TransferDialog::Export(dialog) => this.child(dialog.clone()),
+                TransferDialog::Import(dialog) => this.child(dialog.clone()),
+            })
+            .children(self.transfer_busy_overlay.clone())
     }
 }
 
