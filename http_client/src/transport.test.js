@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { extractBinaryFile, isHtmlResponse, prepareRequestBody } from './transport.js';
+import {
+  extractBinaryFile, isHtmlResponse, prepareRequestBody, sniffResponseFormat,
+} from './transport.js';
 
 test('form bodies preserve repeated fields and equals signs in values', () => {
   const fields = 'tag=one\r\ntag=two=three\n\n';
@@ -51,4 +53,17 @@ test('isHtmlResponse detects HTML and XHTML Content-Type headers', () => {
   assert.equal(isHtmlResponse([['Content-Type', 'application/json']]), false);
   assert.equal(isHtmlResponse([]), false);
   assert.equal(isHtmlResponse(undefined), false);
+});
+
+test('responses without a Content-Type are sniffed as JSON, text, or binary', () => {
+  const encode = text => new TextEncoder().encode(text);
+  assert.deepEqual(sniffResponseFormat(encode(' \r\n{"a":1}')), { format: 'json', text: ' \r\n{"a":1}' });
+  assert.deepEqual(sniffResponseFormat(encode('﻿[1]')), { format: 'json', text: '[1]' });
+  assert.deepEqual(sniffResponseFormat(encode('héllo')), { format: 'text', text: 'héllo' });
+  assert.equal(sniffResponseFormat(encode('"just a string"')).format, 'text');
+  assert.equal(sniffResponseFormat(new Uint8Array()).format, 'text');
+  // A PNG signature holds a control byte; `{` followed by invalid UTF-8 is not text either.
+  assert.deepEqual(sniffResponseFormat(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), { format: 'binary' });
+  assert.equal(sniffResponseFormat(new Uint8Array([0x7b, 0xff, 0x7d])).format, 'binary');
+  assert.equal(sniffResponseFormat(new Uint8Array([0x48, 0x00, 0x49]).buffer).format, 'binary');
 });

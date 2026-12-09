@@ -22,6 +22,7 @@ export class DocumentClient {
     this.parsedRevision = 0;
     this.sentRevision = 0;
     this.busy = false;
+    this.inFlight = null;
     this.parsing = false;
     this.conversionPending = false;
     this.queue = [];
@@ -34,10 +35,7 @@ export class DocumentClient {
     worker.onerror = (event) => {
       if (worker === this.pendingLoad?.worker) this.abortOpen();
       else if (worker !== this.worker) return;
-      else {
-        this.setParsing(false);
-        this.finishConversion(this.sentRevision, '', `Document worker failed: ${event.message}`);
-      }
+      else this.retireActive(`Document worker failed: ${event.message}`);
       this.reportError(new Error(`Document worker failed: ${event.message}`));
     };
     return worker;
@@ -225,6 +223,7 @@ export class DocumentClient {
     clearTimeout(this.timer);
     this.busy = true;
     const first = this.queue.shift();
+    this.inFlight = first.type;
     if (first.type === 'save' || first.type === 'convert') {
       if (first.type === 'convert') this.setParsing(true);
       this.worker.postMessage({ ...first, id: this.active, revision: this.sentRevision });
@@ -240,6 +239,25 @@ export class DocumentClient {
     this.worker.postMessage({ type: 'edit', id: this.active,
       fromRevision: this.sentRevision, revision, edits });
     this.sentRevision = revision;
+  }
+
+  // After a failed edit or a crash the worker no longer mirrors the editor: later operations would
+  // fail on a revision mismatch or never be answered, leaving saves and new loads waiting forever.
+  // Drop the document so saves fail fast and a reload can install.
+  retireActive(message) {
+    const inFlight = this.busy ? this.inFlight : null;
+    const queued = this.queue.splice(0);
+    this.worker?.terminate();
+    this.worker = null;
+    this.active = 0;
+    this.busy = false;
+    clearTimeout(this.timer);
+    this.setParsing(false);
+    this.finishConversion(this.sentRevision, '', message);
+    for (const type of [inFlight, ...queued.map(operation => operation.type)]) {
+      if (type === 'save') this.onSaveError(message);
+    }
+    this.completeOpen();
   }
 
   completeOpen() {
@@ -394,10 +412,7 @@ export class DocumentClient {
           return;
         }
         if (fromLoad) this.abortOpen();
-        else {
-          this.setParsing(false);
-          this.finishConversion(this.sentRevision, '', message.message);
-        }
+        else this.retireActive(message.message);
         this.reportError(new Error(message.message));
         return;
       }
@@ -438,7 +453,7 @@ export class DocumentClient {
       this.completeOpen();
     } catch (error) {
       if (worker === this.pendingLoad?.worker) this.abortOpen();
-      else if (worker === this.worker) this.finishConversion(this.sentRevision, '', String(error));
+      else if (worker === this.worker) this.retireActive(String(error));
       this.reportError(error);
     }
   }

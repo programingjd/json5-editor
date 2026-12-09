@@ -6,6 +6,7 @@ import {
   ACTIVE_WINDOW_REFRESH_MS,
   ACTIVE_WINDOW_TTL_MS,
   clearOrphanedCloseTokens,
+  clearSharedHistory,
   closeSharedHistoryTab,
   deleteOpenTabsSnapshotIfInactive,
   historyEntryId,
@@ -13,6 +14,7 @@ import {
   inferIncompleteParts,
   isActiveFormatIncomplete,
   isWindowActive,
+  isWindowLockHeld,
   markSharedHistoryCloseFailed,
   markWindowActive,
   markWindowInactive,
@@ -30,11 +32,13 @@ import {
   recoverPendingCloseTab,
   releaseWindowHistory,
   removeSharedHistory,
+  setWindowLocks,
   syncSharedRunHistory,
   tabRestoredIncompleteParts,
   transferOrRemoveRestoredHistory,
   upsertSharedRunHistory,
   visibleSharedHistory,
+  windowLockName,
   writeOpenTabsSnapshot,
 } from './request-history.js';
 import {
@@ -970,4 +974,126 @@ test('reclaimWindowHistory and deleteOpenTabsSnapshotIfInactive guard against ac
   const deletedAfterInactive = await deleteOpenTabsSnapshotIfInactive(db, 'win-prev', now + 200);
   assert.equal(deletedAfterInactive, true);
   assert.equal(await readOpenTabsSnapshot(db, 'win-prev'), undefined);
+});
+
+test('clearSharedHistory deletes closed entries while preserving tabs open in any live window', async () => {
+  const { db } = makeDb();
+  const policy = { mode: 'entries', entries: 20 };
+  const ownOpenId = '00000000-0000-4000-8000-000000000401';
+  const ownUuidOnlyId = '00000000-0000-4000-8000-000000000402';
+  const closedOwnId = '00000000-0000-4000-8000-000000000403';
+  const otherWinActiveId = '00000000-0000-4000-8000-000000000404';
+  const closedOldId = '00000000-0000-4000-8000-000000000405';
+
+  await upsertSharedRunHistory(db, {
+    id: 1,
+    uuid: ownOpenId,
+    request: { method: 'GET', url: 'https://api.example/open', headers: { rows: [] }, last_run_at: 1000 },
+  }, 'win-self', policy, 1000);
+  await closeSharedHistoryTab(db, {
+    id: 2,
+    uuid: ownUuidOnlyId,
+    history_id: ownUuidOnlyId,
+    closed_at: 1500,
+    request: { method: 'GET', url: 'https://api.example/open-uuid', headers: { rows: [] }, last_run_at: 1500 },
+  }, 'win-self', policy, 1500);
+  await closeSharedHistoryTab(db, {
+    id: 3,
+    uuid: closedOwnId,
+    history_id: closedOwnId,
+    closed_at: 2000,
+    request: { method: 'POST', url: 'https://api.example/closed-self', headers: { rows: [] }, last_run_at: 2000 },
+  }, 'win-self', policy, 2000);
+  await upsertSharedRunHistory(db, {
+    id: 4,
+    uuid: otherWinActiveId,
+    request: { method: 'GET', url: 'https://api.example/other', headers: { rows: [] }, last_run_at: 2500 },
+  }, 'win-other', policy, 2500);
+  await seedHistory(db, [{
+    id: 5,
+    uuid: closedOldId,
+    history_id: closedOldId,
+    closed_at: 500,
+    request: { method: 'DELETE', url: 'https://api.example/closed-old', headers: { rows: [] }, last_run_at: 500 },
+  }]);
+
+  const liveWinOpenId = '00000000-0000-4000-8000-000000000406';
+  const liveWinClosedId = '00000000-0000-4000-8000-000000000407';
+  await markWindowActive(db, 'win-live', 3000);
+  await upsertSharedRunHistory(db, {
+    id: 6,
+    uuid: liveWinOpenId,
+    request: { method: 'GET', url: 'https://api.example/live', headers: { rows: [] }, last_run_at: 2600 },
+  }, 'win-live', policy, 2600);
+  await closeSharedHistoryTab(db, {
+    id: 7,
+    uuid: liveWinClosedId,
+    history_id: liveWinClosedId,
+    closed_at: 2700,
+    request: { method: 'GET', url: 'https://api.example/live-closed', headers: { rows: [] }, last_run_at: 2700 },
+  }, 'win-live', policy, 2700);
+
+  // win-other has no heartbeat, so its "open" row belongs to a window that is gone.
+  const cleared = await clearSharedHistory(db, 'win-self', new Set([1]), new Set([ownUuidOnlyId]), 3000);
+  const kept = [ownOpenId, ownUuidOnlyId, liveWinOpenId].sort();
+  assert.deepEqual(cleared.retained.map(entry => historyEntryId(entry)).sort(), kept);
+  assert.deepEqual(cleared.removedIds.sort(), [closedOwnId, otherWinActiveId, closedOldId, liveWinClosedId].sort());
+
+  const remaining = await readSharedHistory(db);
+  assert.deepEqual(remaining.map(entry => historyEntryId(entry)).sort(), kept);
+});
+
+// Web Locks where only `heldIds` windows hold their lock; requests for a held lock wait for abort.
+function fakeWindowLocks(heldIds) {
+  const held = new Set(heldIds.map(windowLockName));
+  return {
+    query: async () => ({ held: [...held, 'unrelated-lock'].map(name => ({ name })), pending: [] }),
+    request: (name, options, callback) => (held.has(name)
+      ? new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)))
+      : Promise.resolve().then(callback)),
+  };
+}
+
+test('with Web Locks, a crashed window with a fresh heartbeat is no longer treated as open', async () => {
+  const { db } = makeDb();
+  const now = 1000;
+  const policy = { mode: 'entries', entries: 20 };
+  const closingId = '00000000-0000-4000-8000-000000000701';
+  const crashedOpenId = '00000000-0000-4000-8000-000000000702';
+  await markWindowActive(db, 'win-crashed', now);
+  await markWindowActive(db, 'win-live', now);
+  // win-crashed died while closing one tab, with another tab still open.
+  await closeSharedHistoryTab(db, {
+    id: 1,
+    uuid: closingId,
+    history_id: closingId,
+    close_token: 'tok-crashed',
+    closed_at: now,
+    request: { method: 'GET', url: 'https://api.example/closing', headers: { rows: [] }, body_format: 'json' },
+    json_body: '',
+  }, 'win-crashed', policy, now);
+  await upsertSharedRunHistory(db, {
+    id: 2,
+    uuid: crashedOpenId,
+    request: { method: 'GET', url: 'https://api.example/open', headers: { rows: [] }, last_run_at: now },
+  }, 'win-crashed', policy, now);
+
+  setWindowLocks(fakeWindowLocks(['win-live']));
+  try {
+    assert.equal(await isWindowActive(db, 'win-crashed', now), false);
+    assert.equal(await isWindowActive(db, 'win-live', now), true);
+    assert.deepEqual([...await readActiveWindowIds(db, now)], ['win-live']);
+    assert.equal(await isWindowLockHeld('win-crashed'), false);
+    assert.equal(await isWindowLockHeld('win-live', 10), true);
+    // The interrupted close heals right away instead of blocking reopen and export for days.
+    assert.deepEqual((await clearOrphanedCloseTokens(db, now)).healed.map(item => item.id), [closingId]);
+    // Clearing history drops the crashed window's "open" row.
+    const cleared = await clearSharedHistory(db, 'win-live', new Set(), null, now);
+    assert.deepEqual(cleared.retained, []);
+  } finally {
+    setWindowLocks(null);
+  }
+  // Without Web Locks, the heartbeat still decides.
+  assert.equal(await isWindowActive(db, 'win-crashed', now), true);
+  assert.equal(await isWindowLockHeld('win-crashed'), null);
 });

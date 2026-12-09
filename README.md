@@ -111,13 +111,16 @@ See the [extension README](extensions/editor/README.md) for loading instructions
 
 ## Release artifacts
 
-- Build the standalone app and both browser extensions first.
-- From the project root, run `node scripts/generate-release-artifacts.mjs`,
-  `scripts\generate-release-artifacts.bat` on Windows, or
-  `sh scripts/generate-release-artifacts.sh` on macOS/Linux. Node.js 24+ is required;
-  no additional dependencies are needed.
-- The script packages the contents of `extensions/editor/dist/`,
-  `extensions/editor/dist-firefox/`, and `editor/dist/` with maximum ZIP compression as
+- Build the standalone app and both browser extensions for the target (`editor` or
+  `http_client`) first.
+- From the project root, pass the extension name as an argument — for example
+  `node scripts/generate-release-artifacts.mjs editor`,
+  `scripts\generate-release-artifacts.bat http_client` on Windows, or
+  `sh scripts/generate-release-artifacts.sh http_client` on macOS/Linux — or omit the
+  argument to select `1` (`editor`) or `2` (`http_client`) interactively. Node.js 24+ is
+  required; no additional dependencies are needed.
+- For the chosen `<name>`, the script packages `extensions/<name>/dist/`,
+  `extensions/<name>/dist-firefox/`, and `<name>/dist/` with maximum ZIP compression as
   `chrome-extension-unpacked.zip`, `firefox-extension-unpacked.zip`, and
   `standalone.zip`, respectively, in the project root.
 - It also copies `assets/sbom.json` to the project root as `sbom.json`.

@@ -4399,6 +4399,15 @@ enum ArchivedEntryLookup {
     Unavailable,
 }
 
+enum PendingSavedDelete {
+    Single {
+        list: RequestList,
+        row_id: SharedString,
+        source_id: SharedString,
+    },
+    Clear(RequestList),
+}
+
 const WORKSPACE_TAB_SLIDE: Duration = Duration::from_millis(150);
 
 pub(super) struct Workspace {
@@ -4417,7 +4426,7 @@ pub(super) struct Workspace {
     saved_requests: Option<Entity<SavedRequestsPane>>,
     saved_request_restore_in_progress: bool,
     saved_request_restore_tab: Option<u32>,
-    saved_request_delete_in_progress: Option<(RequestList, SharedString, SharedString)>,
+    saved_request_delete_in_progress: Option<PendingSavedDelete>,
     saved_requests_previous_focus: Option<FocusHandle>,
     archive_confirm: Option<Entity<ArchiveConfirmDialog>>,
     archive_confirm_previous_focus: Option<FocusHandle>,
@@ -5556,7 +5565,40 @@ impl Workspace {
             )
             .map(|_| ())
             .map_err(|error| format!("Could not delete the saved request: {error:?}"))?;
-        self.saved_request_delete_in_progress = Some((list, row_id, source_id.to_owned().into()));
+        self.saved_request_delete_in_progress = Some(PendingSavedDelete::Single {
+            list,
+            row_id,
+            source_id: source_id.to_owned().into(),
+        });
+        Ok(())
+    }
+
+    pub(super) fn clear_saved_requests(&mut self, list: RequestList) -> Result<(), String> {
+        if !matches!(list, RequestList::Archive | RequestList::History) {
+            return Err("Only archive or history lists can be cleared.".into());
+        }
+        if self.saved_request_delete_in_progress.is_some() || self.saved_request_restore_in_progress
+        {
+            return Err("Another saved request action is already in progress.".into());
+        }
+        let open_uuids = if list == RequestList::History {
+            let uuids: Vec<&str> = self.open_tab_uuids().into_iter().collect();
+            let json = serde_json::to_string(&uuids).map_err(|error| error.to_string())?;
+            JsValue::from_str(&json)
+        } else {
+            JsValue::UNDEFINED
+        };
+        self.callbacks
+            .delete_saved_request
+            .call3(
+                &JsValue::UNDEFINED,
+                &JsValue::from_str(list.key()),
+                &JsValue::UNDEFINED,
+                &open_uuids,
+            )
+            .map(|_| ())
+            .map_err(|error| format!("Could not clear the saved requests: {error:?}"))?;
+        self.saved_request_delete_in_progress = Some(PendingSavedDelete::Clear(list));
         Ok(())
     }
 
@@ -5568,25 +5610,45 @@ impl Workspace {
     ) {
         let pending = self.saved_request_delete_in_progress.take();
         if error.is_empty() {
-            if let Some((list, row_id, source_id)) = pending {
-                if list == RequestList::Archive {
-                    for tab in &mut self.tabs {
-                        if tab.archive_id.as_deref() == Some(source_id.as_ref()) {
+            match pending {
+                Some(PendingSavedDelete::Single {
+                    list,
+                    row_id,
+                    source_id,
+                }) => {
+                    if list == RequestList::Archive {
+                        for tab in &mut self.tabs {
+                            if tab.archive_id.as_deref() == Some(source_id.as_ref()) {
+                                tab.archive_id = None;
+                            }
+                        }
+                    }
+                    self.prune_unused_tags(cx);
+                    if let Some(archive) = &self.saved_requests {
+                        archive.update(cx, |archive, cx| {
+                            archive.finish_delete(
+                                Some((&row_id, list, source_id.as_ref())),
+                                None,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                }
+                Some(PendingSavedDelete::Clear(list)) => {
+                    if list == RequestList::Archive {
+                        for tab in &mut self.tabs {
                             tab.archive_id = None;
                         }
                     }
+                    self.prune_unused_tags(cx);
+                    if let Some(archive) = &self.saved_requests {
+                        archive.update(cx, |archive, cx| {
+                            archive.finish_clear(list, window, cx);
+                        });
+                    }
                 }
-                self.prune_unused_tags(cx);
-                if let Some(archive) = &self.saved_requests {
-                    archive.update(cx, |archive, cx| {
-                        archive.finish_delete(
-                            Some((&row_id, list, source_id.as_ref())),
-                            None,
-                            window,
-                            cx,
-                        );
-                    });
-                }
+                None => {}
             }
         } else if let Some(archive) = &self.saved_requests {
             archive.update(cx, |archive, cx| {

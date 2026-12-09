@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  archiveRequest, attachmentToDataUrl, dataUrlToStoredAttachment, listArchivedRequestsFromEntries,
-  readArchive, readArchivedPreviewFromEntries, readArchivedRequest, removeArchivedRequest,
-  restoreBinaryFile, serializeBinaryFile,
+  archiveRequest, attachmentToDataUrl, clearArchive, dataUrlToStoredAttachment,
+  listArchivedRequestsFromEntries, readArchive, readArchivedPreviewFromEntries,
+  readArchivedRequest, removeArchivedRequest, restoreBinaryFile, serializeBinaryFile,
 } from './request-archive.js';
 import { STORE_ARCHIVE, STORE_HISTORY, createRequestDatabase } from './request-db.js';
 import { createMemoryIndexedDB } from './test-idb.js';
@@ -221,4 +221,55 @@ test('archiveRequest overwrite enforces expectedRevision and rejects overwriting
 
   const fallback = await archiveRequest(db, { method: 'GET', url: 'https://example.com/fallback', body: '' }, 'missing-id');
   assert.notEqual(fallback.id, 'missing-id');
+});
+
+test('clearArchive removes all archived entries and unlinks history rows atomically', async () => {
+  const db = createRequestDatabase({ idbFactory: createMemoryIndexedDB() });
+  const first = await archiveRequest(db, { method: 'GET', url: 'https://example.com/one', body: '' });
+  const second = await archiveRequest(db, { method: 'POST', url: 'https://example.com/two', body: '{"x":1}' });
+
+  await db.runTransaction([STORE_HISTORY], 'readwrite', async stores => {
+    await stores.history.put({
+      uuid: '00000000-0000-4000-8000-000000000101',
+      history_id: '00000000-0000-4000-8000-000000000101',
+      archive_id: first.id,
+      revision: 'rev-linked-1',
+      closed_at: 1000,
+    });
+    await stores.history.put({
+      uuid: '00000000-0000-4000-8000-000000000102',
+      history_id: '00000000-0000-4000-8000-000000000102',
+      archive_id: second.id,
+      revision: 'rev-linked-2',
+      closed_at: 2000,
+    });
+    await stores.history.put({
+      uuid: '00000000-0000-4000-8000-000000000103',
+      history_id: '00000000-0000-4000-8000-000000000103',
+      revision: 'rev-unlinked',
+      closed_at: 3000,
+    });
+  });
+
+  const cleared = await clearArchive(db);
+  assert.deepEqual(cleared.archive, []);
+  assert.deepEqual(await readArchive(db), []);
+
+  const byId = new Map(cleared.history.map(item => [item.uuid, item]));
+  const unlinkedOne = byId.get('00000000-0000-4000-8000-000000000101');
+  const unlinkedTwo = byId.get('00000000-0000-4000-8000-000000000102');
+  const untouched = byId.get('00000000-0000-4000-8000-000000000103');
+  assert.equal('archive_id' in unlinkedOne, false);
+  assert.equal('archive_id' in unlinkedTwo, false);
+  assert.notEqual(unlinkedOne.revision, 'rev-linked-1');
+  assert.notEqual(unlinkedTwo.revision, 'rev-linked-2');
+  assert.equal(untouched.revision, 'rev-unlinked');
+
+  const storedHistory = await db.runTransaction([STORE_HISTORY], 'readonly', stores => stores.history.getAll());
+  assert.equal(storedHistory.length, 3);
+  assert.equal(storedHistory.some(item => item.archive_id != null), false);
+
+  const clearedEmpty = await clearArchive(db);
+  assert.deepEqual(clearedEmpty.archive, []);
+  assert.equal(clearedEmpty.history.length, 3);
 });

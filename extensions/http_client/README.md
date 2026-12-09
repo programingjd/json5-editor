@@ -70,12 +70,21 @@ raw TCP-level overrides for those cases.
 
 ## Multi-tab storage model
 
-- **Shared across all open extension tabs (`localStorage`)**: closed History,
-  open tabs that have been run (without duplicating inside the browser tab that
-  currently owns them, and preserved in History if that browser tab closes),
-  Archived requests, Tags, Settings / Defaults, and retention policy. Changes in
-  one tab sync to other open tabs via `storage` events.
-- **Isolated per extension tab (`sessionStorage`)**: Open tabs and active drafts.
-  Opening a second extension tab always starts fresh without copying or
-  overwriting another window's open tabs (unrun drafts stay private to their
-  tab), while reloading a tab restores its own open tabs.
+Everything is saved in the extension's IndexedDB database (`gpui-http-client.v1`),
+including request bodies and binary attachments.
+
+- **Shared across all open extension tabs**: closed History, open tabs that have
+  been run (without duplicating inside the browser tab that currently owns them,
+  and preserved in History if that browser tab closes), Archived requests, Tags,
+  Settings / Defaults, and retention policy. Changes in one tab sync to other open
+  tabs via a `BroadcastChannel`. Clearing History keeps the requests that are open
+  in any tab.
+- **Isolated per extension tab**: Open tabs and active drafts, saved under the
+  browser tab's own window ID. Only that ID lives in `sessionStorage`, so
+  reloading a tab restores its own open tabs, while opening a second extension
+  tab starts fresh without copying or overwriting another window's open tabs
+  (unrun drafts stay private to their tab).
+- **Coordination**: each extension tab holds a Web Lock for as long as it is
+  open, so the other tabs can tell when it has closed or crashed.
+  Imports and exports also take a Web Lock, so only one runs at a time across
+  tabs.

@@ -153,6 +153,9 @@ pub(super) struct SavedRequestEntry {
     dates: RequestDates,
     #[serde(default)]
     open: bool,
+    /// A history row whose tab is open in another window. Clearing history keeps it.
+    #[serde(default)]
+    open_elsewhere: bool,
     #[serde(skip)]
     open_tab: Option<(u32, Hsla)>,
 }
@@ -178,6 +181,7 @@ impl SavedRequestEntry {
             tags,
             dates,
             open: true,
+            open_elsewhere: false,
             open_tab: Some((id, color)),
         }
     }
@@ -192,6 +196,11 @@ impl SavedRequestEntry {
 
     pub(super) fn open_history_tab_id(&self) -> Option<u32> {
         self.open.then(|| self.open_tab.map(|(id, _)| id)).flatten()
+    }
+
+    /// Clearing history keeps the rows of tabs open in any window.
+    fn kept_on_clear(&self) -> bool {
+        self.open_history_tab_id().is_some() || self.open_elsewhere
     }
 
     pub(super) fn set_id(&mut self, id: SharedString) {
@@ -270,6 +279,14 @@ impl RequestList {
             Self::Archive => "No archived requests yet.",
             Self::History => "No requests in history yet.",
             Self::Search => "No matching requests.",
+        }
+    }
+
+    fn clear_accessibility_label(self) -> &'static str {
+        match self {
+            Self::Archive => "Clear archived requests",
+            Self::History => "Clear request history",
+            Self::Search => "Clear requests",
         }
     }
 
@@ -407,6 +424,14 @@ impl ExpandedRequest {
     }
 }
 
+enum DeleteConfirmation {
+    Single {
+        id: SharedString,
+        revision: SharedString,
+    },
+    Clear,
+}
+
 pub(super) struct SavedRequestsPane {
     workspace: WeakEntity<Workspace>,
     tag_catalog: Entity<TagCatalog>,
@@ -423,7 +448,7 @@ pub(super) struct SavedRequestsPane {
     restoring: bool,
     deleting: bool,
     exporting: bool,
-    confirm_delete: Option<(SharedString, SharedString)>,
+    confirm_delete: Option<DeleteConfirmation>,
     error: Option<SharedString>,
     _tag_catalog_subscription: Subscription,
 }
@@ -473,6 +498,31 @@ impl SavedRequestsPane {
 
     fn is_busy(&self) -> bool {
         self.restoring || self.deleting || self.exporting
+    }
+
+    fn clearable_count_in(list: RequestList, entries: &[SavedRequestEntry]) -> usize {
+        match list {
+            RequestList::Archive => entries.len(),
+            RequestList::History => entries
+                .iter()
+                .filter(|entry| !entry.kept_on_clear())
+                .count(),
+            RequestList::Search => 0,
+        }
+    }
+
+    fn has_clearable_entries(&self) -> bool {
+        Self::clearable_count_in(self.list, &self.entries) > 0
+    }
+
+    fn cancel_confirmation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.deleting {
+            return;
+        }
+        self.confirm_delete = None;
+        self.error = None;
+        self.focus.focus(window, cx);
+        cx.notify();
     }
 
     fn run_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -578,6 +628,33 @@ impl SavedRequestsPane {
         cx.notify();
     }
 
+    pub(super) fn finish_clear(
+        &mut self,
+        list: RequestList,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.deleting = false;
+        self.confirm_delete = None;
+        self.error = None;
+        if self.list == list {
+            match list {
+                RequestList::Archive => {
+                    self.entries.clear();
+                    self.expanded.clear();
+                }
+                RequestList::History => {
+                    self.entries.retain(SavedRequestEntry::kept_on_clear);
+                    self.expanded
+                        .retain(|id, _| self.entries.iter().any(|entry| entry.id == *id));
+                }
+                RequestList::Search => {}
+            }
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
     fn export_results(&mut self, cx: &mut Context<Self>) {
         if self.is_busy() || self.entries.is_empty() {
             return;
@@ -618,13 +695,25 @@ impl SavedRequestsPane {
                             })
                     })
                 });
-                if let Some((confirm_id, confirm_rev)) = &self.confirm_delete
-                    && !entries.iter().any(|entry| {
-                        entry.id == *confirm_id
-                            && entry.revision.as_deref().unwrap_or("") == confirm_rev.as_ref()
-                    })
-                {
-                    self.confirm_delete = None;
+                if !self.deleting {
+                    match &self.confirm_delete {
+                        Some(DeleteConfirmation::Single {
+                            id: confirm_id,
+                            revision: confirm_rev,
+                        }) if !entries.iter().any(|entry| {
+                            entry.id == *confirm_id
+                                && entry.revision.as_deref().unwrap_or("") == confirm_rev.as_ref()
+                        }) =>
+                        {
+                            self.confirm_delete = None;
+                        }
+                        Some(DeleteConfirmation::Clear)
+                            if Self::clearable_count_in(self.list, &entries) == 0 =>
+                        {
+                            self.confirm_delete = None;
+                        }
+                        _ => {}
+                    }
                 }
                 self.entries = entries;
             }
@@ -768,7 +857,11 @@ impl SavedRequestsPane {
         if self.is_busy() {
             return;
         }
-        let Some((confirm_id, confirmed_revision)) = self.confirm_delete.as_ref() else {
+        let Some(DeleteConfirmation::Single {
+            id: confirm_id,
+            revision: confirmed_revision,
+        }) = self.confirm_delete.as_ref()
+        else {
             return;
         };
         let (list, source_id, open_tab, expected_revision) = self.entry_target(id);
@@ -800,6 +893,43 @@ impl SavedRequestsPane {
                 Some(confirmed_revision.as_ref()),
             )
         });
+        if let Err(error) = result
+            .map_err(|error| error.to_string())
+            .and_then(|res| res)
+        {
+            self.deleting = false;
+            self.error = Some(error.into());
+        }
+        cx.notify();
+    }
+
+    fn request_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_busy() || !self.has_clearable_entries() {
+            return;
+        }
+        self.confirm_delete = Some(DeleteConfirmation::Clear);
+        self.error = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_busy() || !matches!(self.confirm_delete, Some(DeleteConfirmation::Clear)) {
+            return;
+        }
+        if !self.has_clearable_entries() {
+            self.confirm_delete = None;
+            self.error = None;
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        self.deleting = true;
+        self.error = None;
+        self.focus.focus(window, cx);
+        let result = self
+            .workspace
+            .update(cx, |workspace, _| workspace.clear_saved_requests(self.list));
         if let Err(error) = result
             .map_err(|error| error.to_string())
             .and_then(|res| res)
@@ -856,10 +986,10 @@ impl SavedRequestsPane {
         } else {
             include_bytes!("../../../assets/icons/chevron-right.svg").as_slice()
         };
-        let confirming = self
-            .confirm_delete
-            .as_ref()
-            .is_some_and(|(confirm_id, _)| confirm_id == &id);
+        let confirming = matches!(
+            &self.confirm_delete,
+            Some(DeleteConfirmation::Single { id: confirm_id, .. }) if confirm_id == &id
+        );
         let busy = self.is_busy() || self.confirm_delete.is_some();
         let open_history_tab = entry.open_history_tab_id().is_some();
         let restore_label = if open_history_tab {
@@ -1007,8 +1137,10 @@ impl SavedRequestsPane {
                                         .data(include_bytes!("../../../assets/icons/delete.svg")),
                                 )
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.confirm_delete =
-                                        Some((delete_id.clone(), delete_revision.clone()));
+                                    this.confirm_delete = Some(DeleteConfirmation::Single {
+                                        id: delete_id.clone(),
+                                        revision: delete_revision.clone(),
+                                    });
                                     this.error = None;
                                     this.focus.focus(window, cx);
                                     cx.notify();
@@ -1125,13 +1257,7 @@ impl SavedRequestsPane {
                                 .disabled(self.deleting)
                                 .label("Cancel")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    if this.deleting {
-                                        return;
-                                    }
-                                    this.confirm_delete = None;
-                                    this.error = None;
-                                    this.focus.focus(window, cx);
-                                    cx.notify();
+                                    this.cancel_confirmation(window, cx)
                                 })),
                         )
                         .child(
@@ -1165,6 +1291,21 @@ impl Render for SavedRequestsPane {
         let viewport = window.viewport_size();
         let palette = palette::get(cx);
         let muted = cx.theme().muted_foreground;
+        let show_clear = self.list != RequestList::Search && !self.entries.is_empty();
+        let has_clearable = self.has_clearable_entries();
+        let busy = self.is_busy() || self.confirm_delete.is_some();
+        let confirming_clear = matches!(self.confirm_delete, Some(DeleteConfirmation::Clear));
+        let clear_message = match self.list {
+            RequestList::Archive => "Permanently clear all archived requests?",
+            RequestList::History => {
+                if self.entries.iter().any(SavedRequestEntry::kept_on_clear) {
+                    "Permanently clear saved history? Requests open in a tab, in any window, are kept."
+                } else {
+                    "Permanently clear all request history?"
+                }
+            }
+            RequestList::Search => "",
+        };
         let pane = div()
             .id(self.list.key())
             .role(Role::Dialog)
@@ -1173,7 +1314,11 @@ impl Render for SavedRequestsPane {
                 if event.keystroke.key == "escape" {
                     window.prevent_default();
                     cx.stop_propagation();
-                    this.close(window, cx);
+                    if !this.deleting && this.confirm_delete.is_some() {
+                        this.cancel_confirmation(window, cx);
+                    } else {
+                        this.close(window, cx);
+                    }
                 }
             }))
             .flex()
@@ -1196,7 +1341,32 @@ impl Render for SavedRequestsPane {
                     .flex_none()
                     .items_center()
                     .justify_between()
-                    .child(div().font_semibold().child(self.list.title()))
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().font_semibold().child(self.list.title()))
+                            .when(show_clear, |header| {
+                                header.child(
+                                    action_button("clear-saved-requests", cx)
+                                        .with_size(Size::Small)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .label("Clear")
+                                        .accessibility_label(self.list.clear_accessibility_label())
+                                        .when(!has_clearable, |button| {
+                                            button
+                                                .tooltip("Close open tabs before clearing history")
+                                        })
+                                        .disabled(busy || !has_clearable)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.request_clear(window, cx)
+                                        })),
+                                )
+                            }),
+                    )
                     .child(
                         action_button("close-archive", cx)
                             .with_size(Size::Small)
@@ -1209,6 +1379,44 @@ impl Render for SavedRequestsPane {
                             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     ),
             )
+            .when(confirming_clear, |pane| {
+                pane.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(palette.border)
+                        .child(div().flex_1().child(clear_message))
+                        .child(
+                            action_button("cancel-clear", cx)
+                                .with_size(Size::Small)
+                                .disabled(self.deleting)
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cancel_confirmation(window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("confirm-clear")
+                                .danger()
+                                .cursor_pointer()
+                                .with_size(Size::Small)
+                                .disabled(self.deleting)
+                                .label(if self.deleting {
+                                    "Clearing…"
+                                } else {
+                                    "Clear"
+                                })
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.clear(window, cx)),
+                                ),
+                        ),
+                )
+            })
             .when_some(self.search.as_ref(), |pane, search| {
                 pane.child(search.render(window, cx)).child(
                     div().flex().flex_none().justify_end().child(

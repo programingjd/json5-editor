@@ -1,3 +1,5 @@
+import { sniffResponseFormat } from '../../../http_client/src/transport.js';
+
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
   'content-length',
@@ -129,12 +131,13 @@ export function statusTextFromLine(statusLine) {
   return match?.[1]?.trim() ?? '';
 }
 
+// Bodies without a MIME type are classified from their bytes by sniffResponseFormat instead.
 export function classifyResponseFormat(mimeType) {
   const mime = String(mimeType ?? '').split(';', 1)[0].trim().toLowerCase();
   if (mime.startsWith('text/') || /(?:\/|\+)xml$/.test(mime) || mime === 'application/javascript') {
     return 'text';
   }
-  if (!mime || /(?:\/|\+)json5?$/.test(mime)) {
+  if (/(?:\/|\+)json5?$/.test(mime)) {
     return 'json';
   }
   return 'binary';
@@ -813,7 +816,8 @@ export function createExtensionTransport({
           timeline.push({ label: `${status} response received`, elapsed_ms: elapsed, side: 'response' });
           const contentType = rawHeaders.find(([name]) => name.toLowerCase() === 'content-type')?.[1] ?? '';
           const mime = contentType.split(';', 1)[0].trim().toLowerCase();
-          const format = classifyResponseFormat(mime);
+          const sniffed = mime ? null : sniffResponseFormat(buffer);
+          const format = sniffed?.format ?? classifyResponseFormat(mime);
 
           return {
             status,
@@ -826,8 +830,8 @@ export function createExtensionTransport({
             bytes: buffer.byteLength,
             format,
             body: format === 'binary'
-              ? new Blob([buffer], mime ? { type: mime } : undefined)
-              : decodeBodyText(buffer, contentType),
+              ? new Blob([buffer], { type: mime || 'application/octet-stream' })
+              : sniffed?.text ?? decodeBodyText(buffer, contentType),
           };
         }
       } finally {

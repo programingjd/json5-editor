@@ -1,3 +1,5 @@
+import { sniffResponseFormat } from '../src/transport.js';
+
 const MEDIA_TYPE = 'application/vnd.http-client.proxy';
 const encoder = new TextEncoder();
 const utf8 = new TextDecoder();
@@ -70,9 +72,13 @@ async function readResponse(response, request) {
   metadata.timeline.push({ label: `${metadata.status} response received`, elapsed_ms: elapsed, side: 'response' });
   const type = metadata.headers.find(([name]) => name.toLowerCase() === 'content-type')?.[1] ?? '';
   const mime = type.split(';', 1)[0].trim().toLowerCase();
-  const body = packet.slice(4 + length, -8, mime);
+  const body = packet.slice(4 + length, -8, mime || 'application/octet-stream');
+  if (!mime) {
+    const sniffed = sniffResponseFormat(await body.arrayBuffer());
+    return { ...metadata, bytes: body.size, format: sniffed.format, body: sniffed.text ?? body };
+  }
   const format = mime.startsWith('text/') || /(?:\/|\+)xml$/.test(mime) || mime === 'application/javascript'
-    ? 'text' : !mime || /(?:\/|\+)json5?$/.test(mime) ? 'json' : 'binary';
+    ? 'text' : /(?:\/|\+)json5?$/.test(mime) ? 'json' : 'binary';
   if (format === 'binary') return { ...metadata, bytes: body.size, format, body };
   const charset = /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(type)?.[1];
   let decoder = utf8;

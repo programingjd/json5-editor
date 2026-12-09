@@ -101,6 +101,21 @@ export async function removeArchivedRequest(db, id, expectedRevision = undefined
   });
 }
 
+// Clears all archived requests and unlinks history rows from them in the same transaction.
+export async function clearArchive(db) {
+  return db.runTransaction([STORE_ARCHIVE, STORE_HISTORY], 'readwrite', async stores => {
+    await stores.archive.clear();
+    const history = await stores.history.getAll();
+    for (const [index, item] of history.entries()) {
+      if (item?.archive_id == null) continue;
+      const { archive_id: _archiveId, ...rest } = item;
+      history[index] = { ...rest, revision: crypto.randomUUID() };
+      await stores.history.put(history[index]);
+    }
+    return { archive: [], history };
+  });
+}
+
 export async function serializeBinaryFile(file) {
   const type = file.type ?? '';
   return {

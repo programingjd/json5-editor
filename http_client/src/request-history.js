@@ -7,8 +7,54 @@ export const ACTIVE_WINDOW_REFRESH_MS = 60 * 60 * 1000;
 export const META_DEFAULTS_KEY = 'request-defaults';
 export const META_TAGS_KEY = 'request-tags';
 const ACTIVE_WINDOW_META_PREFIX = 'active-window:';
+const WINDOW_LOCK_PREFIX = 'gpui-http-client.window:';
 
 const activeWindowMetaKey = windowId => `${ACTIVE_WINDOW_META_PREFIX}${windowId}`;
+export const windowLockName = windowId => `${WINDOW_LOCK_PREFIX}${windowId}`;
+
+// Window liveness. With Web Locks, each window holds its own lock for its lifetime: the browser
+// drops it when the page closes or crashes, while a frozen background tab keeps it. Without Web
+// Locks, a heartbeat younger than ACTIVE_WINDOW_TTL_MS counts as alive, so a crashed window looks
+// alive until its heartbeat expires.
+let windowLocks = null;
+
+export function setWindowLocks(locks) {
+  windowLocks = typeof locks?.query === 'function' && typeof locks?.request === 'function' ? locks : null;
+}
+
+// Ids of windows holding their lock, or null when liveness falls back to heartbeats. IndexedDB
+// transactions cannot await other APIs, so callers read this before opening their transaction.
+export async function readLockedWindowIds() {
+  if (!windowLocks) return null;
+  try {
+    const { held } = await windowLocks.query();
+    const ids = new Set();
+    for (const lock of Array.isArray(held) ? held : []) {
+      if (typeof lock?.name === 'string' && lock.name.startsWith(WINDOW_LOCK_PREFIX)) {
+        ids.add(lock.name.slice(WINDOW_LOCK_PREFIX.length));
+      }
+    }
+    return ids;
+  } catch {
+    return null;
+  }
+}
+
+// Whether another page holds `windowId`'s lock, waiting briefly for a page that is unloading (a
+// reload) to release it. Null when Web Locks are unavailable.
+export async function isWindowLockHeld(windowId, waitMs = 1000) {
+  if (!windowLocks || !isNonEmptyString(windowId)) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), waitMs);
+  try {
+    await windowLocks.request(windowLockName(windowId), { signal: controller.signal }, () => {});
+    return false;
+  } catch (error) {
+    return error?.name === 'AbortError' ? true : null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 const isNonEmptyString = value => typeof value === 'string' && value.length > 0;
 const hasCloseToken = entry => isNonEmptyString(entry?.close_token);
 
@@ -101,10 +147,16 @@ function sameAttachment(a, b) {
     && (a.blob?.size ?? null) === (b.blob?.size ?? null);
 }
 
+// Serializes with sorted object keys: rows built by different writers list the same fields in
+// different orders, and that alone must not count as a change (it would bump the revision).
+const sortedKeys = (_key, value) => (value && typeof value === 'object' && !Array.isArray(value)
+  ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+  : value);
+
 function sameHistoryRecord(a, b) {
   if (a === b) return true;
   if (!a || !b) return false;
-  return JSON.stringify(a) === JSON.stringify(b) && sameAttachment(a.attachment, b.attachment);
+  return JSON.stringify(a, sortedKeys) === JSON.stringify(b, sortedKeys) && sameAttachment(a.attachment, b.attachment);
 }
 
 export async function syncHistoryStore(store, existingEntries, nextEntries) {
@@ -154,24 +206,31 @@ const isFreshHeartbeat = (record, now) => {
   return Number.isFinite(timestamp) && now - timestamp <= ACTIVE_WINDOW_TTL_MS;
 };
 
-export function extractActiveWindowIdsFromMeta(metaRecords, now = Date.now()) {
+// `lockedWindowIds` (from readLockedWindowIds) replaces the heartbeats when Web Locks are available.
+export function extractActiveWindowIdsFromMeta(metaRecords, now = Date.now(), lockedWindowIds = null) {
+  if (lockedWindowIds) return new Set(lockedWindowIds);
   return new Set(metaRecords
     .filter(record => record?.key?.startsWith?.(ACTIVE_WINDOW_META_PREFIX) && isFreshHeartbeat(record, now))
     .map(record => record.key.slice(ACTIVE_WINDOW_META_PREFIX.length)));
 }
 
-async function readActiveIdsInTransaction(stores, now) {
+async function readActiveIdsInTransaction(stores, now, lockedWindowIds = null) {
+  if (lockedWindowIds) return new Set(lockedWindowIds);
   return extractActiveWindowIdsFromMeta(await stores.meta.getAll(), now);
 }
 
 export async function isWindowActive(db, windowId, now = Date.now()) {
   if (!isNonEmptyString(windowId)) return false;
+  const locked = await readLockedWindowIds();
+  if (locked) return locked.has(windowId);
   const record = await db.runTransaction([STORE_META], 'readonly', stores =>
     stores.meta.get(activeWindowMetaKey(windowId)));
   return isFreshHeartbeat(record, now);
 }
 
 export async function readActiveWindowIds(db, now = Date.now()) {
+  const locked = await readLockedWindowIds();
+  if (locked) return locked;
   return db.runTransaction([STORE_META], 'readonly', stores => readActiveIdsInTransaction(stores, now));
 }
 
@@ -211,18 +270,20 @@ export async function writeOpenTabsSnapshot(db, windowId, workspace, pendingClos
 
 export async function deleteOpenTabsSnapshotIfInactive(db, targetWindowId, now = Date.now()) {
   if (!isNonEmptyString(targetWindowId)) return false;
+  const locked = await readLockedWindowIds();
   return db.runTransaction([STORE_OPEN_TABS, STORE_META], 'readwrite', async stores => {
-    if ((await readActiveIdsInTransaction(stores, now)).has(targetWindowId)) return false;
+    if ((await readActiveIdsInTransaction(stores, now, locked)).has(targetWindowId)) return false;
     await stores.open_tabs.delete(targetWindowId);
     return true;
   });
 }
 
 export async function pruneInactiveOpenTabs(db, keepWindowId = null, now = Date.now()) {
+  const locked = await readLockedWindowIds();
   return db.runTransaction([STORE_OPEN_TABS, STORE_META], 'readwrite', async stores => {
     const [snapshots, activeWindowIds] = await Promise.all([
       stores.open_tabs.getAll(),
-      readActiveIdsInTransaction(stores, now),
+      readActiveIdsInTransaction(stores, now, locked),
     ]);
     const removed = [];
     for (const snapshot of snapshots) {
@@ -252,11 +313,16 @@ export async function pruneSharedHistory(db, retention, now = Date.now()) {
   });
 }
 
+function isOwnOpenHistoryEntry(entry, windowId, openTabIds, openTabUuids) {
+  return (
+    (windowId != null && entry.owner_window_id === windowId && entry.active_in_window === true
+      && Boolean(openTabIds?.has?.(entry.owner_tab_id)))
+    || Boolean(openTabUuids?.has?.(historyEntryId(entry)))
+  );
+}
+
 export function visibleSharedHistory(entries, windowId, openTabIds, openTabUuids = null) {
-  return entries.filter(entry => !(
-    (entry.owner_window_id === windowId && entry.active_in_window === true && openTabIds.has(entry.owner_tab_id))
-    || openTabUuids?.has(historyEntryId(entry))
-  ));
+  return entries.filter(entry => !isOwnOpenHistoryEntry(entry, windowId, openTabIds, openTabUuids));
 }
 
 // Inserts or replaces the row this window's tab currently owns, keeping its history id stable.
@@ -314,7 +380,7 @@ export async function syncSharedRunHistory(db, activeTabs, windowId, retention, 
     });
     const retained = pruneClosedTabs(entries, retention, now);
     if (changed) await syncHistoryStore(stores.history, existing, retained);
-    return { retained };
+    return { retained, changed };
   });
 }
 
@@ -419,6 +485,44 @@ export async function removeSharedHistory(db, id, expectedRevision = undefined) 
   });
 }
 
+// A row another window still shows as an open tab. This window's rows go through
+// isOwnOpenHistoryEntry instead, which also checks that the tab is still open.
+const isOpenInOtherLiveWindow = (entry, windowId, activeWindowIds) => entry.active_in_window === true
+  && isNonEmptyString(entry.owner_window_id)
+  && entry.owner_window_id !== windowId
+  && activeWindowIds.has(entry.owner_window_id);
+
+// Deletes saved history but keeps the rows of tabs still open in any window: nothing recreates
+// those rows until their tab runs again or closes.
+export async function clearSharedHistory(
+  db,
+  windowId = null,
+  openTabIds = null,
+  openTabUuids = null,
+  now = Date.now(),
+) {
+  const locked = await readLockedWindowIds();
+  return db.runTransaction([STORE_HISTORY, STORE_META], 'readwrite', async stores => {
+    const [existing, activeWindowIds] = await Promise.all([
+      stores.history.getAll(),
+      readActiveIdsInTransaction(stores, now, locked),
+    ]);
+    const retained = [];
+    const removedIds = [];
+    for (const entry of existing) {
+      if (isOwnOpenHistoryEntry(entry, windowId, openTabIds, openTabUuids)
+        || isOpenInOtherLiveWindow(entry, windowId, activeWindowIds)) {
+        retained.push(entry);
+        continue;
+      }
+      const id = historyEntryId(entry);
+      await stores.history.delete(entry.uuid ?? id);
+      removedIds.push(id);
+    }
+    return { retained, removedIds, activeWindowIds };
+  });
+}
+
 export async function recoverPendingCloseTab(db, pendingSnapshot, previousWindowId, retention, now = Date.now()) {
   const closeToken = hasCloseToken(pendingSnapshot) ? pendingSnapshot.close_token : null;
   const provisionalCommitted = pendingSnapshot?.provisional_committed === true;
@@ -448,10 +552,11 @@ export async function recoverPendingCloseTab(db, pendingSnapshot, previousWindow
 }
 
 export async function clearOrphanedCloseTokens(db, now = Date.now()) {
+  const locked = await readLockedWindowIds();
   return db.runTransaction([STORE_HISTORY, STORE_META], 'readwrite', async stores => {
     const [entries, activeWindowIds] = await Promise.all([
       stores.history.getAll(),
-      readActiveIdsInTransaction(stores, now),
+      readActiveIdsInTransaction(stores, now, locked),
     ]);
     const healed = [];
     for (const entry of entries) {
@@ -489,8 +594,10 @@ export async function reclaimWindowHistory(
   now = Date.now(),
 ) {
   if (!previousWindowId) return { changed: false };
+  const locked = previousWindowId !== windowId ? await readLockedWindowIds() : null;
   return db.runTransaction([STORE_HISTORY, STORE_META], 'readwrite', async stores => {
-    if (previousWindowId !== windowId && (await readActiveIdsInTransaction(stores, now)).has(previousWindowId)) {
+    if (previousWindowId !== windowId
+      && (await readActiveIdsInTransaction(stores, now, locked)).has(previousWindowId)) {
       return { changed: false, skippedActiveWindow: true };
     }
     let changed = false;

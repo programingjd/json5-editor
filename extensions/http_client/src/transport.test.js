@@ -465,3 +465,25 @@ test('enforces redirect limit, rejects non-empty GET body, enriches network erro
   slowTransport.dispose();
   transport.dispose();
 });
+
+test('responses without a Content-Type are sniffed from their bytes', async () => {
+  const bodies = [new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), 'plain words'];
+  const fake = createFakeExtension({
+    onFetchHeaders: () => ({ statusCode: 200, statusLine: 'HTTP/1.1 200 OK', responseHeaders: [], body: bodies.shift() }),
+  });
+  const transport = createExtensionTransport({
+    fetchImpl: fake.fetchImpl,
+    extension: fake.extension,
+    locationOrigin: 'chrome-extension://ext-id-1234',
+    now: fake.now,
+  });
+  const request = { method: 'GET', url: 'https://api.example/', headers: '', timeout_ms: 0, follow_redirects: true };
+  const binary = await transport.send(request);
+  assert.equal(binary.format, 'binary');
+  assert.equal(binary.body.type, 'application/octet-stream');
+  assert.equal(binary.body.size, 8);
+  const text = await transport.send(request);
+  assert.equal(text.format, 'text');
+  assert.equal(text.body, 'plain words');
+  transport.dispose();
+});

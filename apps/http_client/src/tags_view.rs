@@ -346,6 +346,14 @@ impl TagsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .filter_tag
+            .as_deref()
+            .zip(tag_name.as_deref())
+            .is_some_and(|(cur, next)| cur.trim().eq_ignore_ascii_case(next.trim()))
+        {
+            return;
+        }
         let loaded = self
             .workspace
             .update(cx, |workspace, cx| {
@@ -473,11 +481,10 @@ impl TagsView {
             .hover(palette::get(cx).hover)
             .active(palette::get(cx).active);
 
-        let sibling_tags: Vec<(SharedString, SharedString)> = {
+        let resolved_tags: Vec<(SharedString, SharedString)> = {
             let catalog = self.tag_catalog.read(cx);
             item.tags
                 .iter()
-                .filter(|tag| !tag.name.trim().eq_ignore_ascii_case(section_key))
                 .map(|tag| {
                     let color = catalog
                         .color_for(&tag.name)
@@ -670,7 +677,7 @@ impl TagsView {
                                     .text_color(foreground)
                                     .child(item.name.clone()),
                             )
-                            .when(!sibling_tags.is_empty(), |line| {
+                            .when(!resolved_tags.is_empty(), |line| {
                                 line.child(
                                     div()
                                         .flex_none()
@@ -680,12 +687,12 @@ impl TagsView {
                                         .justify_end()
                                         .items_center()
                                         .gap_1()
-                                        .children(sibling_tags.into_iter().enumerate().map(
+                                        .children(resolved_tags.into_iter().enumerate().map(
                                             |(idx, (name, color))| {
                                                 let tag_name = name.clone();
                                                 clickable_tag_chip_badge(
                                                     ElementId::Name(SharedString::from(format!(
-                                                        "tags-sibling-{section_key}-{}-{idx}",
+                                                        "tags-item-tag-{section_key}-{}-{idx}",
                                                         item.key
                                                     ))),
                                                     name,

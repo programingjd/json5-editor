@@ -13,22 +13,22 @@ import {
   formatStorageError,
 } from './request-db.js';
 import {
-  archiveRequest, listArchivedRequestsFromEntries, readArchive,
+  archiveRequest, clearArchive, listArchivedRequestsFromEntries, readArchive,
   readArchivedPreviewFromEntries, readArchivedRequest, removeArchivedRequest,
   requestPreview, restoreBinaryFile, serializeBinaryFile, sortArchiveEntries,
 } from './request-archive.js';
 import {
   ACTIVE_WINDOW_REFRESH_MS, META_DEFAULTS_KEY, META_TAGS_KEY,
-  clearOrphanedCloseTokens, closeSharedHistoryTab, deleteOpenTabsSnapshotIfInactive,
-  historyEntryId, historyRequestPreview, incompletePartsList, inferIncompleteParts,
-  isClosedTab, isWindowActive, markSharedHistoryCloseFailed, markWindowActive,
-  markWindowInactive, patchSharedHistoryEntryWithRevision, pickUnusedTabId,
+  clearOrphanedCloseTokens, clearSharedHistory, closeSharedHistoryTab,
+  deleteOpenTabsSnapshotIfInactive, historyEntryId, historyRequestPreview, incompletePartsList,
+  inferIncompleteParts, isClosedTab, isWindowActive, isWindowLockHeld, markSharedHistoryCloseFailed,
+  markWindowActive, markWindowInactive, patchSharedHistoryEntryWithRevision, pickUnusedTabId,
   pruneClosedTabs, pruneInactiveOpenTabs, pruneSharedHistory, readActiveWindowIds,
   readMetaValue, readOpenTabsSnapshot, readSharedHistory, reconcileLiveTabUuids,
   reconcileRestoredTabUuids, reclaimWindowHistory, recoverPendingCloseTab,
-  releaseWindowHistory, removeSharedHistory, syncSharedRunHistory,
+  releaseWindowHistory, removeSharedHistory, setWindowLocks, syncSharedRunHistory,
   tabRestoredIncompleteParts, transferOrRemoveRestoredHistory,
-  upsertSharedRunHistory, visibleSharedHistory, writeMetaValue,
+  upsertSharedRunHistory, visibleSharedHistory, windowLockName, writeMetaValue,
   writeOpenTabsSnapshot,
 } from './request-history.js';
 import {
@@ -146,7 +146,7 @@ function createTabDocuments(
             pendingRestore = undefined;
           }
         } else {
-          pendingRequestBody = undefined;
+          // DocumentClient reports the failed install next; rejectRequestBody settles the pending body.
           incompleteBody.finishLoad(false);
         }
       }
@@ -158,6 +158,16 @@ function createTabDocuments(
   });
   const pendingBodies = [];
   const rejectRequestBody = error => {
+    // Load failures abort the load before reporting, so a load still pending means the installed
+    // document failed: its saves were already rejected, and the load stays tracked until it settles.
+    if (requestDocuments.pendingLoad) {
+      if (pendingBodies.length === 0) finish(false, 'open', error?.message ?? error);
+      for (const pending of pendingBodies.splice(0)) pending.reject(error);
+      return;
+    }
+    // Before any document installs, the editor is empty: keep the failed body so the next
+    // workspace save does not overwrite the stored request with ''.
+    if (pendingRequestBody !== undefined && !requestDocuments.active) sourceBody = pendingRequestBody;
     pendingRequestBody = undefined;
     incompleteBody.failLoad();
     if (pendingRestore) {
@@ -193,8 +203,6 @@ function createTabDocuments(
     incompleteBody.beginLoad({ clearIncomplete, revert });
     try { requestDocuments.openText(name, body); }
     catch (error) {
-      pendingRequestBody = undefined;
-      incompleteBody.failLoad();
       requestDocuments.abortOpen();
       set_request_loading(tab, false);
       rejectRequestBody(error);
@@ -441,7 +449,9 @@ function createTabDocuments(
     const parts = incompleteBodyParts();
     if (bodyFormat === 'json') return parts.json;
     if (bodyFormat === 'binary') return parts.binary;
-    if (bodyFormat) return hasPendingRequestRead() || hasUnencodedBinaryFile();
+    // Text and form bodies are complete. A JSON document or attachment of another format that is
+    // still pending (or failed to encode) is recorded in incomplete_parts instead.
+    if (bodyFormat) return false;
     return parts.json || parts.binary;
   };
   // Encodes the selected file, retrying once when a background encode failed.
@@ -526,6 +536,14 @@ export async function startHttpClient({
     // Session storage may be unavailable; treat as a fresh window.
   }
   const windowId = crypto.randomUUID();
+  // Hold this window's lock for the page's lifetime: other windows treat it as open while held.
+  const locks = globalThis.navigator?.locks;
+  setWindowLocks(locks);
+  let releaseWindowLock = () => {};
+  if (typeof locks?.request === 'function') {
+    locks.request(windowLockName(windowId), () => new Promise(resolve => { releaseWindowLock = resolve; }))
+      .catch(error => console.warn('Could not hold the window lock:', error));
+  }
   const rememberWindowId = () => {
     try {
       windowSessionStorage?.setItem?.(windowIdKey, windowId);
@@ -610,7 +628,16 @@ export async function startHttpClient({
       return null;
     }
   };
-  const refreshHistoryCache = cacheRefresher(readSharedHistory, (entries, error) => {
+  // Windows with a live heartbeat, refreshed with the history: their open tabs' rows survive a clear.
+  let liveWindowIds = new Set();
+  const refreshHistoryCache = cacheRefresher(async database => {
+    const [entries, windowIds] = await Promise.all([
+      readSharedHistory(database),
+      readActiveWindowIds(database).catch(() => liveWindowIds),
+    ]);
+    liveWindowIds = windowIds;
+    return entries;
+  }, (entries, error) => {
     if (entries) historyCache = entries;
     historyCacheError = error;
   }, 'request history');
@@ -662,7 +689,9 @@ export async function startHttpClient({
 
   if (!dbOpenError) {
     if (rememberTabs && previousWindowId) {
-      const liveProbe = await probeWindowAlive(previousWindowId);
+      // A reload or a crash leaves the previous lock free; a duplicated browser tab still holds it.
+      const lockHeld = await isWindowLockHeld(previousWindowId);
+      const liveProbe = lockHeld ?? await probeWindowAlive(previousWindowId);
       if (liveProbe !== null) {
         previousWindowActive = liveProbe;
       } else {
@@ -705,6 +734,8 @@ export async function startHttpClient({
   }
 
   const refreshActiveWindow = () => {
+    // A save that finishes after pagehide must not revive the heartbeat of a closing page.
+    if (pageClosing) return;
     void markWindowActive(db, windowId).catch(error => {
       console.warn('Could not register active window:', error);
     });
@@ -1327,10 +1358,13 @@ export async function startHttpClient({
     return JSON.stringify(closed.map(entry => {
       const { archive_id, request, revision } = entry;
       const name = entry.name;
+      const openElsewhere = entry.active_in_window === true && entry.owner_window_id !== windowId
+        && liveWindowIds.has(entry.owner_window_id);
       return {
         id: historyEntryId(entry),
         method: request.method,
         url: request.url,
+        ...(openElsewhere && { open_elsewhere: true }),
         ...(revision != null && { revision }),
         ...(name != null && { name }),
         ...(archive_id != null && { archive_id }),
@@ -1370,7 +1404,50 @@ export async function startHttpClient({
     return JSON.stringify(requestPreview(historyRequestPreview(entry)));
   };
 
-  const deleteSavedRequest = (list, id, expectedRevision) => {
+  const deleteSavedRequest = (list, id, expectedRevisionOrOpenUuids) => {
+    const clear = id == null || id === '';
+    if (clear) {
+      if (list !== 'archive' && list !== 'history') {
+        void Promise.resolve().then(() => finish_saved_request_delete('Unsupported saved request list.'));
+        return;
+      }
+      void (async () => {
+        if (list === 'history') {
+          await Promise.all(Array.from(pendingCloseUpdates.values()));
+        }
+        await enqueueRunHistoryTask(async () => {
+          if (list === 'archive') {
+            const updated = await clearArchive(db);
+            dbOpenError = null;
+            archiveCache = updated.archive;
+            archiveCacheError = null;
+            historyCache = updated.history;
+            historyCacheError = null;
+            broadcastSync(['archive', 'history']);
+            return;
+          }
+          const openUuids = typeof expectedRevisionOrOpenUuids === 'string' && expectedRevisionOrOpenUuids
+            ? new Set(JSON.parse(expectedRevisionOrOpenUuids))
+            : null;
+          const cleared = await clearSharedHistory(db, windowId, openTabIds(), openUuids);
+          dbOpenError = null;
+          historyCache = cleared.retained;
+          historyCacheError = null;
+          liveWindowIds = cleared.activeWindowIds;
+          const retainedIds = new Set(cleared.retained.map(historyEntryId));
+          for (const key of Array.from(failedCloseUpdates.keys())) {
+            if (!retainedIds.has(key)) failedCloseUpdates.delete(key);
+          }
+          broadcastSync(['history']);
+        });
+      })().then(
+        () => finish_saved_request_delete(''),
+        error => finish_saved_request_delete(formatStorageError(error)),
+      );
+      return;
+    }
+
+    const expectedRevision = expectedRevisionOrOpenUuids;
     void enqueueRunHistoryTask(async () => {
       if (list === 'archive') {
         const updated = await removeArchivedRequest(db, id, expectedRevision);
@@ -1510,7 +1587,9 @@ export async function startHttpClient({
       const tab = open_archived_request(id, JSON.stringify(request), text);
       openedTab = tab;
       const documents = documentsFor(tab);
-      if (request.body_format === 'json') await documents.loadArchivedJson(body);
+      // Every tab needs a JSON document, even when archived with another format; otherwise switching
+      // to JSON leaves an editor without syntax updates whose Send fails with "not ready to save".
+      await documents.loadArchivedJson(request.body_format === 'json' ? body : '');
       if (file) documents.setBinaryFile(file, body);
       else if (binary && body) documents.markBodyIncomplete({ binary: true });
     }).then(
@@ -1603,6 +1682,8 @@ export async function startHttpClient({
           const synced = await syncSharedRunHistory(db, session.tabs, windowId, currentRetention());
           historyCache = synced.retained;
           historyCacheError = null;
+          // New revisions must reach other windows, or their restore/delete of these rows fails as "changed".
+          if (synced.changed) broadcastSync(['history']);
         });
       } catch (error) {
         console.warn('Could not save the request workspace:', error);
@@ -1713,6 +1794,8 @@ export async function startHttpClient({
   const ready = history => queueMicrotask(() => {
     retention = parseRetentionFromDefaults(requestDefaults) ?? JSON.parse(history);
     workspaceReady = true;
+    // Start after ClientView exists so the initial clipboard check isn't dropped during async graphics init.
+    if (!pageClosing) clipboardMonitor.start();
     const restored = rememberTabs && restoreOpenTabs();
     if (rememberTabs) recoverPreviousWindowHistory();
     if (remoteTransferBusy) {
@@ -2137,12 +2220,12 @@ export async function startHttpClient({
     window.removeEventListener('focus', onWindowResume);
     stopActiveWindowRefresh();
     closeSyncChannel();
+    releaseWindowLock();
     void markWindowInactive(db, windowId).catch(() => {});
     stopContextMenu();
     throw error;
   }
 
-  clipboardMonitor.start();
   const stopEditorShortcuts = installEditorShortcuts(({ key, shift, repeat }) =>
     handle_editor_shortcut(key, shift, repeat),
   );
@@ -2272,6 +2355,12 @@ export async function startHttpClient({
       }
     }
     stopActiveWindowRefresh();
+    // Callbacks queued behind the flush never run once the page is discarded (reload, close), so
+    // drop the heartbeat now. Otherwise the next load sees this window as alive for up to a week.
+    if (!event.persisted) {
+      releaseWindowLock();
+      void markWindowInactive(db, windowId).catch(() => {});
+    }
     if (!event.persisted || pendingCloseUpdates.size === 0) {
       void Promise.resolve(flushPromise).finally(() => {
         if (!event.persisted) {
@@ -2283,6 +2372,8 @@ export async function startHttpClient({
             void db.close();
           });
         }
+        // A bfcache restore may resume this chain after pageshow re-registered the window.
+        if (!pageClosing) return undefined;
         return markWindowInactive(db, windowId).catch(() => {});
       });
     }

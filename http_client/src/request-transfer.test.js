@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   EXPORT_FORMAT,
   EXPORT_VERSION,
+  INCOMPLETE_BODY_ARCHIVE_ERROR,
   INCOMPLETE_BODY_HISTORY_ERROR,
   INCOMPLETE_HISTORY_ERROR,
   RECOVERED_INCOMPLETE_HISTORY_ERROR,
@@ -43,6 +44,7 @@ import {
   readActiveWindowIds,
   readSharedHistory,
   reconcileLiveTabUuids,
+  syncSharedRunHistory,
   upsertSharedRunHistory,
   visibleSharedHistory,
   pruneSharedHistory,
@@ -1627,7 +1629,7 @@ test('resolveArchiveBody rejects incomplete restored tabs and pending failed rea
         hasBinaryFile: () => false,
       },
     ),
-    new RegExp(INCOMPLETE_BODY_HISTORY_ERROR.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+    new RegExp(INCOMPLETE_BODY_ARCHIVE_ERROR.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
   );
 
   // 2. Pending JSON file read rejection rejects archiving instead of storing stale draft.
@@ -2515,7 +2517,8 @@ test('Replace import skips requests active in another live window so reconciliat
   });
   assert.equal(committed.counts.skipped_history, 1);
   assert.equal(committed.counts.added_history, 0);
-  assert.deepEqual(committed.nextHistory, []);
+  // Window A's row stays: its tab is still open there.
+  assert.deepEqual(committed.nextHistory.map(row => [row.uuid, row.owner_window_id]), [[UUID_RUN, 'win-a']]);
 
   // When Window A reconciles and exports, it keeps UUID_RUN and emits only a single copy.
   const winATabs = [{ ...winATab }];
@@ -2875,4 +2878,99 @@ test('createTransferLockCoordinator enforces single exclusive transfer across ta
   releaseNoLocksImport('done');
   assert.equal(await localRun, 'done');
   assert.equal(noLocksTab.isLocallyActive(), false);
+});
+
+test('Replace import keeps this window\'s open-tab history rows and previews only the file rows it keeps', async () => {
+  const now = 60 * DAY_MS;
+  const { db } = makeDb();
+  const retention = { mode: 'entries', entries: 20 };
+  const openTab = {
+    id: 3,
+    uuid: UUID_RUN,
+    name: 'Open run tab',
+    color: 0,
+    request: sampleSavedRequest({ last_run_at: { epoch_ms: now - 1000, utc_offset_minutes: 0 } }),
+    json_body: '{"open":true}',
+  };
+  await markWindowActive(db, 'win-me', now);
+  await upsertSharedRunHistory(db, openTab, 'win-me', retention, now - 1000);
+  await closeSharedHistoryTab(db, {
+    id: 4,
+    uuid: UUID_CLOSED,
+    name: 'Closed',
+    color: 0,
+    request: sampleSavedRequest(),
+    json_body: '{}',
+    closed_at: now - 2000,
+  }, 'win-me', retention, now - 2000);
+
+  const parsed = parseImportPayload(JSON.stringify({
+    format: EXPORT_FORMAT,
+    version: EXPORT_VERSION,
+    history: [{ uuid: UUID_NEW_HIST, request: sampleSavedRequest(), json_body: '{"file":1}', closed_at: now - 500 }],
+  }), now);
+  const options = { parsed, openTabs: [openTab], nextTabId: 5, retention, windowId: 'win-me', now };
+  const preview = computeImportPreview({ ...options, existingHistory: await readSharedHistory(db) });
+  assert.equal(preview.replaceHistoryCount, 1);
+
+  const result = await commitImportToDatabase(db, {
+    ...options,
+    mode: 'replace',
+    expectedPreview: { replaceHistoryCount: preview.replaceHistoryCount, replaceArchiveCount: null },
+  });
+  assert.equal(result.stalePreview, null);
+  const rows = await readSharedHistory(db);
+  assert.deepEqual(rows.map(row => row.uuid).sort(), [UUID_RUN, UUID_NEW_HIST].sort());
+  const kept = rows.find(row => row.uuid === UUID_RUN);
+  assert.equal(kept.owner_window_id, 'win-me');
+  assert.equal(kept.active_in_window, true);
+  assert.equal(kept.json_body, '{"open":true}');
+});
+
+test('syncSharedRunHistory keeps the revision when only key order differs from the stored row', async () => {
+  const { db } = makeDb();
+  const retention = { mode: 'entries', entries: 20 };
+  const tab = () => ({ id: 3, uuid: UUID_RUN, name: null, color: 0, request: sampleSavedRequest(), json_body: '' });
+  await upsertSharedRunHistory(db, tab(), 'win-me', retention, 1000);
+  const before = (await readSharedHistory(db))[0].revision;
+  const synced = await syncSharedRunHistory(db, [tab()], 'win-me', retention, 2000);
+  assert.equal(synced.changed, false);
+  assert.equal((await readSharedHistory(db))[0].revision, before);
+  const edited = await syncSharedRunHistory(db, [{ ...tab(), json_body: '{"a":1}' }], 'win-me', retention, 3000);
+  assert.equal(edited.changed, true);
+  assert.notEqual((await readSharedHistory(db))[0].revision, before);
+});
+
+test('Replace import keeps rows of tabs open in other live windows and drops those of closed windows', async () => {
+  const now = 60 * DAY_MS;
+  const { db } = makeDb();
+  const retention = { mode: 'entries', entries: 20 };
+  const liveId = '00000000-0000-4000-8000-000000000601';
+  const deadId = '00000000-0000-4000-8000-000000000602';
+  const tab = (id, uuid) => ({
+    id,
+    uuid,
+    name: null,
+    color: 0,
+    request: sampleSavedRequest({ last_run_at: { epoch_ms: now - 1000, utc_offset_minutes: 0 } }),
+    json_body: '{}',
+  });
+  await markWindowActive(db, 'win-me', now);
+  await markWindowActive(db, 'win-other', now);
+  await upsertSharedRunHistory(db, tab(1, liveId), 'win-other', retention, now - 1000);
+  // win-dead never registered a heartbeat, so its row is no longer an open tab.
+  await upsertSharedRunHistory(db, tab(2, deadId), 'win-dead', retention, now - 1000);
+
+  const parsed = parseImportPayload(JSON.stringify({
+    format: EXPORT_FORMAT,
+    version: EXPORT_VERSION,
+    history: [{ uuid: UUID_NEW_HIST, request: sampleSavedRequest(), json_body: '{"file":1}', closed_at: now - 500 }],
+  }), now);
+  const result = await commitImportToDatabase(db, {
+    parsed, mode: 'replace', openTabs: [], nextTabId: 0, retention, windowId: 'win-me', now,
+  });
+  assert.equal(result.counts.added_history, 1);
+  const rows = await readSharedHistory(db);
+  assert.deepEqual(rows.map(row => row.uuid).sort(), [liveId, UUID_NEW_HIST].sort());
+  assert.equal(rows.find(row => row.uuid === liveId).owner_window_id, 'win-other');
 });

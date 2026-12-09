@@ -79,3 +79,40 @@ test('save stays between edits made before and after the save action', async () 
   assert.deepEqual(client.download.mock.calls[0].arguments, ['saved.json5', 'before']);
   assert.partialDeepStrictEqual(sent.at(-1), { type: 'edit', fromRevision: 1, revision: 2 });
 });
+
+const reportedMessages = client => client.reportError.mock.calls
+  .map(call => call.arguments[0]?.message ?? call.arguments[0]);
+
+test('a failed edit retires the document so saves fail fast and a reload can install', async () => {
+  const { client, workers } = harness();
+  client.openText('example.json', '{}');
+  await client.receive(opened(1));
+  client.edit({ revision: 1, edit: { replacement: 'a' } });
+  client.flush();
+  client.save('saved.json5', 'keep');
+  client.receive({ type: 'error', id: 1, operation: 'edit', message: 'boom' });
+  assert.equal(client.active, 0);
+  assert.equal(client.busy, false);
+  assert.equal(workers[0].terminate.mock.callCount(), 1);
+  // The save queued behind the failed edit is reported instead of waiting forever.
+  assert.deepEqual(reportedMessages(client), ['boom', 'boom']);
+  client.save('later.json5', 'keep');
+  await Promise.resolve();
+  assert.equal(reportedMessages(client).at(-1), 'The document is not ready to save');
+  client.openText('reload.json', '{}');
+  await client.receive(opened(2));
+  assert.equal(client.active, 2);
+});
+
+test('a crashed worker fails the save it was answering', async () => {
+  const { client, workers } = harness();
+  client.openText('example.json', '{}');
+  await client.receive(opened(1));
+  client.save('saved.json5', 'keep');
+  workers[0].onerror({ message: 'out of memory' });
+  assert.equal(client.active, 0);
+  assert.deepEqual(reportedMessages(client), [
+    'Document worker failed: out of memory',
+    'Document worker failed: out of memory',
+  ]);
+});

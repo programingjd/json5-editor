@@ -2,7 +2,7 @@ import { attachmentToDataUrl, dataUrlToStoredAttachment, sortArchiveEntries } fr
 import { STORE_ARCHIVE, STORE_HISTORY, STORE_META } from './request-db.js';
 import {
   extractActiveWindowIdsFromMeta, historyEntryId, incompletePartsList,
-  normalizeIncompleteParts, pruneClosedTabs, syncHistoryStore,
+  normalizeIncompleteParts, pruneClosedTabs, readLockedWindowIds, syncHistoryStore,
 } from './request-history.js';
 
 export const EXPORT_FORMAT = 'gpui-http-client-export';
@@ -10,6 +10,7 @@ export const EXPORT_VERSION = 1;
 export const INCOMPLETE_HISTORY_ERROR = 'A recently closed request did not finish saving its body or attachment.';
 export const RECOVERED_INCOMPLETE_HISTORY_ERROR = 'A closed request in history did not finish saving its body or attachment before its window closed. Delete it from history, or reopen it and replace or clear its body before exporting.';
 export const INCOMPLETE_BODY_HISTORY_ERROR = 'A request in history has not finished saving its body or attachment. Wait for it to finish, delete it from history, or replace or clear its body before exporting.';
+export const INCOMPLETE_BODY_ARCHIVE_ERROR = 'This request has not finished saving its body or attachment. Wait for it to finish, or replace or clear its body before archiving.';
 export const TRANSFER_LOCK_NAME = 'gpui-http-client.transfer';
 export const TRANSFER_LOCK_IMPORT_NAME = 'gpui-http-client.transfer:import';
 export const TRANSFER_LOCK_EXPORT_NAME = 'gpui-http-client.transfer:export';
@@ -517,9 +518,31 @@ export function applyImportData({
 
   let nextHistory = existingHistory;
   let historyChanged = false;
+  let retainedImportedHistoryCount = null;
   if (parsed.history !== undefined) {
     const seen = new Set(openTabUuids);
-    nextHistory = replace ? [] : existingHistory.map(entry => {
+    // Replace keeps the rows of tabs open in any live window, as Clear History does: nothing
+    // recreates them until the tab runs again or closes.
+    const ownOpenTabIds = new Set(openTabs.map(tab => tab?.id).filter(isValidTabId));
+    const isOpenRow = entry => {
+      if (entry?.active_in_window !== true) return false;
+      const owner = nonEmptyString(entry.owner_window_id);
+      if (windowId != null && owner === windowId) return ownOpenTabIds.has(entry.owner_tab_id);
+      return owner != null && (typeof isOwnerWindowActive !== 'function' || isOwnerWindowActive(owner));
+    };
+    const liveArchiveIds = parsed.archive !== undefined ? new Set(nextArchive.map(entry => entry.id)) : null;
+    const keptOpenRows = replace
+      ? existingHistory
+        .filter(isOpenRow)
+        .map(entry => {
+          seen.add(historyEntryId(entry));
+          if (nonEmptyString(entry.uuid)) seen.add(entry.uuid.trim());
+          return liveArchiveIds && entry.archive_id !== undefined && !liveArchiveIds.has(entry.archive_id)
+            ? { ...withoutFields(entry, ['archive_id']), revision: crypto.randomUUID() }
+            : { ...entry };
+        })
+      : [];
+    nextHistory = replace ? keptOpenRows : existingHistory.map(entry => {
       seen.add(historyEntryId(entry));
       if (nonEmptyString(entry.uuid)) seen.add(entry.uuid.trim());
       if (!isolateOpenTabs && isValidTabId(entry.id)) {
@@ -555,7 +578,9 @@ export function applyImportData({
       counts.evicted_history = retainedBefore.filter(entry => !retained.has(entry)).length;
     }
     const retainedSet = new Set(nextHistory);
-    added.filter(entry => retainedSet.has(entry)).forEach(rememberTags);
+    const retainedAdded = added.filter(entry => retainedSet.has(entry));
+    retainedImportedHistoryCount = retainedAdded.length;
+    retainedAdded.forEach(rememberTags);
   } else if (parsed.archive !== undefined && replace) {
     // Archive-only Replace unlinks history rows from archive entries that no longer exist.
     const liveArchiveIds = new Set(nextArchive.map(entry => entry.id));
@@ -571,6 +596,8 @@ export function applyImportData({
     nextHistory,
     archiveChanged,
     historyChanged,
+    // File rows that survive the import; Replace previews report this, not rows kept for open tabs.
+    retainedImportedHistoryCount,
     importedTags: collectImportedTags(importedTagLists),
     counts,
   };
@@ -579,7 +606,7 @@ export function applyImportData({
 export function computeImportPreview({ parsed, existingHistory = [], ...options }) {
   const replacePlan = applyImportData({ ...options, parsed, existingHistory, mode: 'replace' });
   return {
-    replaceHistoryCount: parsed.history !== undefined ? replacePlan.nextHistory.length : null,
+    replaceHistoryCount: parsed.history !== undefined ? replacePlan.retainedImportedHistoryCount : null,
     replaceArchiveCount: parsed.archive !== undefined ? replacePlan.nextArchive.length : null,
     addEvictedHistoryCount: parsed.history !== undefined
       ? applyImportData({ ...options, parsed: { history: parsed.history }, existingHistory, mode: 'add' })
@@ -620,7 +647,7 @@ function stalePreviewFor(mode, plan, fingerprints, expected, hasHistory, hasArch
       : null;
   }
   const current = {
-    replaceHistoryCount: hasHistory ? plan.nextHistory.length : null,
+    replaceHistoryCount: hasHistory ? plan.retainedImportedHistoryCount : null,
     replaceArchiveCount: hasArchive ? plan.nextArchive.length : null,
     ...fingerprints,
   };
@@ -653,6 +680,7 @@ export async function commitImportToDatabase(db, {
     ...(hasHistory ? [STORE_META] : []),
   ];
   invalid(storeNames.length === 0, 'This export file doesn’t contain history or archived items.');
+  const lockedWindowIds = hasHistory ? await readLockedWindowIds() : null;
   return db.runTransaction(storeNames, 'readwrite', async stores => {
     const [existingHistory, rawArchive, metaRecords] = await Promise.all([
       needHistory ? stores.history.getAll() : [],
@@ -660,7 +688,7 @@ export async function commitImportToDatabase(db, {
       hasHistory ? stores.meta.getAll() : [],
     ]);
     const existingArchive = sortArchiveEntries(rawArchive);
-    const activeWindowIds = extractActiveWindowIdsFromMeta(metaRecords, now);
+    const activeWindowIds = extractActiveWindowIdsFromMeta(metaRecords, now, lockedWindowIds);
     const plan = applyImportData({
       parsed: prepared,
       mode,
@@ -835,7 +863,7 @@ export async function ensurePendingJsonBody(getPendingRead, getBody, getFailedCl
 
 export async function resolveArchiveBody(request, text, documents) {
   const format = request?.body_format;
-  const assertComplete = () => invalid(documents?.hasRestoredIncompleteBody?.(format), INCOMPLETE_BODY_HISTORY_ERROR);
+  const assertComplete = () => invalid(documents?.hasRestoredIncompleteBody?.(format), INCOMPLETE_BODY_ARCHIVE_ERROR);
   assertComplete();
   let body = text;
   if (format === 'json') {
@@ -843,15 +871,15 @@ export async function resolveArchiveBody(request, text, documents) {
       body = await documents.readJsonBody();
     } else if (documents.ensureJsonBodySnapshot) {
       const snapshot = await documents.ensureJsonBodySnapshot(text);
-      invalid(snapshot.incomplete === true, INCOMPLETE_BODY_HISTORY_ERROR);
+      invalid(snapshot.incomplete === true, INCOMPLETE_BODY_ARCHIVE_ERROR);
       body = snapshot.body;
     } else {
       body = await documents.ensureJsonBody(text);
     }
-    invalid(documents?.hasPendingRequestRead?.(), INCOMPLETE_BODY_HISTORY_ERROR);
+    invalid(documents?.hasPendingRequestRead?.(), INCOMPLETE_BODY_ARCHIVE_ERROR);
   } else if (format === 'binary' && documents?.hasBinaryFile?.()) {
     body = await documents.ensureAttachment();
-    invalid(documents?.hasBinaryFile?.() && !body, INCOMPLETE_BODY_HISTORY_ERROR);
+    invalid(documents?.hasBinaryFile?.() && !body, INCOMPLETE_BODY_ARCHIVE_ERROR);
   }
   assertComplete();
   return body;
