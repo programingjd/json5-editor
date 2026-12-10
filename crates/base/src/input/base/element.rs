@@ -1,6 +1,6 @@
 use crate::input::{
-    DisplayMap, EditorLineNumberRenderer, FoldRange, InputExtras as _, InputModeKind,
-    OverviewRulerLane,
+    DiagnosticColors, DiagnosticEntry, DiagnosticSeverity, DiagnosticTag, DisplayMap,
+    EditorLineNumberRenderer, FoldRange, InputExtras as _, InputModeKind, OverviewRulerLane,
 };
 use gpui::Corners;
 use gpui::Half;
@@ -12,9 +12,9 @@ use gpui::{
 use gpui::{
     HighlightStyle, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement, LayoutId,
     LongPressEvent, MouseButton, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement as _, Path,
-    Pixels, Point, Position, ShapedLine, SharedString, Size, Style, Styled as _, TextAlign,
-    TextRun, TextStyle, TouchDragEvent, TouchPhase, UnderlineStyle, Window, fill, point, px,
-    relative, size,
+    Pixels, Point, Position, ShapedLine, SharedString, Size, StrikethroughStyle, Style,
+    Styled as _, TextAlign, TextRun, TextStyle, TouchDragEvent, TouchPhase, UnderlineStyle, Window,
+    fill, point, px, relative, size,
 };
 use ropey::Rope;
 use smallvec::SmallVec;
@@ -36,24 +36,66 @@ use super::{
     tab_stops::{expand_tabs, expanded_width, tab_stop_width},
 };
 
+const UNNECESSARY_DIAGNOSTIC_FADE_OUT: f32 = 0.5;
+
 fn diagnostic_highlight_style(
-    severity: crate::input::DiagnosticSeverity,
-    colors: crate::input::DiagnosticColors,
+    severity: DiagnosticSeverity,
+    tags: &[DiagnosticTag],
+    colors: DiagnosticColors,
 ) -> HighlightStyle {
+    let unnecessary = tags.contains(&DiagnosticTag::UNNECESSARY);
+    let deprecated = tags.contains(&DiagnosticTag::DEPRECATED);
+    let tagged_hint = severity == DiagnosticSeverity::Hint && (unnecessary || deprecated);
     let color = match severity {
-        crate::input::DiagnosticSeverity::Error => colors.error,
-        crate::input::DiagnosticSeverity::Warning => colors.warning,
-        crate::input::DiagnosticSeverity::Info => colors.info,
-        crate::input::DiagnosticSeverity::Hint => colors.hint,
+        DiagnosticSeverity::Error => colors.error,
+        DiagnosticSeverity::Warning => colors.warning,
+        DiagnosticSeverity::Info => colors.info,
+        DiagnosticSeverity::Hint => colors.hint,
     };
     HighlightStyle {
-        underline: Some(UnderlineStyle {
+        underline: (!tagged_hint).then_some(UnderlineStyle {
             color: Some(color),
             thickness: px(1.),
             wavy: true,
         }),
+        strikethrough: deprecated.then_some(StrikethroughStyle {
+            thickness: px(1.),
+            color: None,
+        }),
+        fade_out: unnecessary.then_some(UNNECESSARY_DIAGNOSTIC_FADE_OUT),
         ..Default::default()
     }
+}
+
+fn diagnostic_highlights<'a>(
+    diagnostics: impl Iterator<Item = &'a DiagnosticEntry>,
+    colors: DiagnosticColors,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut faded_count = 0;
+    let mut styles = diagnostics
+        .map(|entry| {
+            let style = diagnostic_highlight_style(
+                entry.severity,
+                entry.tags.as_deref().unwrap_or_default(),
+                colors,
+            );
+            faded_count += usize::from(style.fade_out.is_some());
+            (entry.range.clone(), style)
+        })
+        .collect::<Vec<_>>();
+
+    if faded_count > 1 {
+        // GPUI combines fade factors cumulatively. Merge diagnostic ranges first
+        // so overlapping Unnecessary tags fade each byte only once.
+        styles = combine_highlights([], styles);
+        for (_, style) in &mut styles {
+            if style.fade_out.is_some() {
+                style.fade_out = Some(UNNECESSARY_DIAGNOSTIC_FADE_OUT);
+            }
+        }
+    }
+
+    styles
 }
 
 const BOTTOM_MARGIN_ROWS: usize = 3;
@@ -453,14 +495,6 @@ pub(super) struct EditorScrollbar<M: InputModeKind> {
 impl<M: InputModeKind> EditorScrollbar<M> {
     pub(super) fn new(state: Entity<InputBaseState<M>>) -> Self {
         Self { state }
-    }
-}
-
-impl<M: InputModeKind> IntoElement for EditorScrollbar<M> {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -1810,12 +1844,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         )
     }
 
-    /// Layout the match range to a Path<Pixels>.
+    /// Layout the match range to a Path.
     pub(crate) fn layout_match_range(
         range: Range<usize>,
         last_layout: &LastLayout,
         bounds: &Bounds<Pixels>,
-    ) -> Option<Path<Pixels>> {
+    ) -> Option<Path> {
         let corners = Self::layout_range_corners(&range, last_layout)?;
         let points = frame_outline_points(&corners);
         let origin = bounds.origin + point(last_layout.text_origin_x, px(0.));
@@ -1836,7 +1870,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         last_layout: &LastLayout,
         bounds: &Bounds<Pixels>,
         viewport: &Range<Pixels>,
-    ) -> Option<Path<Pixels>> {
+    ) -> Option<Path> {
         let origin = bounds.origin + point(last_layout.text_origin_x, px(0.));
         let extents = (viewport.start - origin.x)..(viewport.end - origin.x);
         let corners =
@@ -1939,7 +1973,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         window: &Window,
         content_mask: Bounds<Pixels>,
         cx: &App,
-    ) -> (Vec<(Path<Pixels>, Hsla)>, Vec<(Path<Pixels>, Hsla)>) {
+    ) -> (Vec<(Path, Hsla)>, Vec<(Path, Hsla)>) {
         let state = self.state.read(cx);
         let mut fills = Vec::new();
         let mut frames = Vec::new();
@@ -2051,7 +2085,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         last_layout: &LastLayout,
         bounds: &Bounds<Pixels>,
         cx: &mut App,
-    ) -> Vec<(Path<Pixels>, bool)> {
+    ) -> Vec<(Path, bool)> {
         let state = self.state.read(cx);
         if !state.search_session.is_active() {
             return vec![];
@@ -2083,7 +2117,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         last_layout: &LastLayout,
         bounds: &Bounds<Pixels>,
         cx: &mut App,
-    ) -> Option<Path<Pixels>> {
+    ) -> Option<Path> {
         let state = self.state.read(cx);
         let Some(symbol_range) = state.extras.hover_symbol_range() else {
             return None;
@@ -2098,7 +2132,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         last_layout: &LastLayout,
         bounds: &Bounds<Pixels>,
         _cx: &mut App,
-    ) -> Vec<(Path<Pixels>, Hsla)> {
+    ) -> Vec<(Path, Hsla)> {
         let mut paths = vec![];
         for (range, color) in document_colors.iter() {
             if let Some(path) = Self::layout_match_range(range.clone(), last_layout, bounds) {
@@ -2116,7 +2150,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         viewport: &Range<Pixels>,
         window: &mut Window,
         cx: &mut App,
-    ) -> Vec<Path<Pixels>> {
+    ) -> Vec<Path> {
         let state = self.state.read(cx);
         if window.is_window_active() && !state.has_selection_focus(window, cx) {
             return vec![];
@@ -4310,7 +4344,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             _ => {
                 // The words misspelled, under every decoration the app set.
                 let style = diagnostic_highlight_style(
-                    crate::input::DiagnosticSeverity::Error,
+                    DiagnosticSeverity::Error,
+                    &[],
                     state.editor_style.diagnostics,
                 );
                 let misspelled: Vec<_> = (state.misspellings_shown(cx).into_iter())
@@ -4403,15 +4438,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             flush_range(start_line, line, false, &mut styles);
         }
 
-        let diagnostic_styles: Vec<_> = diagnostics
-            .range(visible_byte_range.clone())
-            .map(|entry| {
-                (
-                    entry.range.clone(),
-                    diagnostic_highlight_style(entry.severity, state.editor_style.diagnostics),
-                )
-            })
-            .collect();
+        let diagnostic_styles = diagnostic_highlights(
+            diagnostics.range(visible_byte_range.clone()),
+            state.editor_style.diagnostics,
+        );
 
         // Range semantic tokens, resolved from the LSP provider's cached
         // result through the active highlight theme so it shares the same
@@ -4471,14 +4501,14 @@ pub(super) struct PrepaintState {
     /// row index (zero based), no wrap, same line as the cursor.
     current_row: Option<usize>,
     active_row: Option<usize>,
-    selection_paths: Vec<Path<Pixels>>,
-    hover_highlight_path: Option<Path<Pixels>>,
-    search_match_paths: Vec<(Path<Pixels>, bool)>,
-    document_color_paths: Vec<(Path<Pixels>, Hsla)>,
-    range_decoration_fills: Vec<(Path<Pixels>, Hsla)>,
-    range_decoration_frames: Vec<(Path<Pixels>, Hsla)>,
+    selection_paths: Vec<Path>,
+    hover_highlight_path: Option<Path>,
+    search_match_paths: Vec<(Path, bool)>,
+    document_color_paths: Vec<(Path, Hsla)>,
+    range_decoration_fills: Vec<(Path, Hsla)>,
+    range_decoration_frames: Vec<(Path, Hsla)>,
     gutter_decorations: Vec<PaintQuad>,
-    indent_guides_path: Option<Path<Pixels>>,
+    indent_guides_path: Option<Path>,
     gutter_hitbox: Option<Hitbox>,
     gutter_hover: Option<AnyElement>,
     /// The whole input, for deciding whether a long press started in it.
@@ -4647,14 +4677,6 @@ fn clamp_frame_to_content_mask(
         .collect()
 }
 
-impl<M: InputModeKind, R: EditorLineNumberRenderer> IntoElement for TextElement<M, R> {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R> {
     type RequestLayoutState = ();
     type PrepaintState = PrepaintState;
@@ -4674,6 +4696,23 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        // A new font re-wraps the text at the same width: an auto-growing
+        // field takes the new row count now, before its height is laid out,
+        // rather than from a later frame (a notify raised during paint is
+        // dropped with the frame's dirty flags).
+        if self.state.read(cx).mode.is_auto_grow() {
+            let style = window.text_style();
+            let font = style.font();
+            let text_size = style.font_size.to_pixels(window.rem_size());
+            self.state.update(cx, |state, cx| {
+                let rows = state.display_map.wrap_row_count();
+                state.display_map.set_font(font, text_size, cx);
+                if state.display_map.wrap_row_count() != rows {
+                    state.mode.update_auto_grow(&state.display_map);
+                }
+            });
+        }
+
         let state = self.state.read(cx);
         let line_height = window.line_height();
 

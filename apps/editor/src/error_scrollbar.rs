@@ -74,14 +74,6 @@ struct ErrorScrollbarLayout {
     markers: Vec<(Bounds<Pixels>, AnyElement)>,
 }
 
-impl IntoElement for ErrorScrollbar {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for ErrorScrollbar {
     type RequestLayoutState = ();
     type PrepaintState = ErrorScrollbarLayout;

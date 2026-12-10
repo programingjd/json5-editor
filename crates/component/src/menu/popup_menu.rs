@@ -1,15 +1,16 @@
 use crate::ThemeStyled as _;
 use crate::actions::{Cancel, Confirm, SelectDown, SelectUp};
 use crate::actions::{SelectLeft, SelectRight};
+use crate::beyond_window::ExtendBeyondWindow as _;
 use crate::menu::menu_item::MenuItemElement;
 use crate::scroll::ScrollableElement;
 use crate::{ActiveTheme, ElementExt, Icon, IconName, Sizable as _, h_flex, v_flex};
 use crate::{Side, Size, kbd::Kbd};
 use gpui::{
-    Action, Anchor, AnyElement, App, AppContext, Bounds, Context, DismissEvent, Edges, Entity,
-    EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
-    ParentElement, Pixels, Rems, Render, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, Window, anchored, deferred, div,
+    Action, Anchor, AnyElement, App, AppContext, AvailableSpace, Bounds, Context, DismissEvent,
+    Edges, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyBinding, ParentElement, Pixels, Rems, Render, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, WeakEntity, Window, anchored, canvas, deferred, div,
     prelude::FluentBuilder, px, rems,
 };
 use gpui::{ClickEvent, Half, MouseDownEvent, Point, Subscription};
@@ -325,8 +326,8 @@ pub struct PopupMenu {
     scroll_to_checked_frames: u8,
     external_link_icon: bool,
     scroll_handle: ScrollHandle,
-    // This will update on render
-    submenu_anchor: (Anchor, Pixels),
+    /// The side of its parent menu this submenu is on, as last drawn.
+    side: Side,
 
     priority: usize,
 
@@ -355,7 +356,7 @@ impl PopupMenu {
             scroll_handle: ScrollHandle::default(),
             external_link_icon: true,
             size: Size::default(),
-            submenu_anchor: (Anchor::TopLeft, Pixels::ZERO),
+            side: Side::Right,
             priority: gpui_base::POPUP_PRIORITY,
             _subscriptions: vec![],
         }
@@ -896,13 +897,13 @@ impl PopupMenu {
     }
 
     fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
-        let handled = if matches!(self.submenu_anchor.0, Anchor::TopLeft | Anchor::BottomLeft) {
+        let handled = if self.submenu_side(cx).is_right() {
             self._unselect_submenu(window, cx)
         } else {
             self._select_submenu(window, cx)
         };
 
-        if self.parent_side(cx).is_left() {
+        if self.parent_side().is_left() {
             self._focus_parent_menu(window, cx);
         }
 
@@ -917,13 +918,13 @@ impl PopupMenu {
     }
 
     fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
-        let handled = if matches!(self.submenu_anchor.0, Anchor::TopLeft | Anchor::BottomLeft) {
+        let handled = if self.submenu_side(cx).is_right() {
             self._select_submenu(window, cx)
         } else {
             self._unselect_submenu(window, cx)
         };
 
-        if self.parent_side(cx).is_right() {
+        if self.parent_side().is_right() {
             self._focus_parent_menu(window, cx);
         }
 
@@ -978,23 +979,24 @@ impl PopupMenu {
         });
     }
 
-    fn parent_side(&self, cx: &App) -> Side {
-        let Some(parent) = self.parent_menu.as_ref() else {
-            return Side::Left;
-        };
-
-        let Some(parent) = parent.upgrade() else {
-            return Side::Left;
-        };
-
-        match parent.read(cx).submenu_anchor.0 {
-            Anchor::TopLeft | Anchor::BottomLeft => Side::Left,
-            Anchor::TopRight | Anchor::BottomRight => Side::Right,
-            // Center anchors are not used for submenu positioning, but we must cover them.
-            _ => Side::Left,
+    /// The side of this submenu its parent menu is on.
+    fn parent_side(&self) -> Side {
+        if self.parent_menu.is_some() && self.side.is_left() {
+            Side::Right
+        } else {
+            Side::Left
         }
     }
 
+    /// The side of this menu its open submenu is on.
+    fn submenu_side(&self, cx: &App) -> Side {
+        self.active_submenu()
+            .map_or(Side::Right, |menu| menu.read(cx).side)
+    }
+
+    /// Dismiss the menu and the entire parent chain.
+    ///
+    /// The submenu is closed together with its parent, same as macOS menus.
     fn dismiss(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_index = None;
         cx.emit(DismissEvent);
@@ -1120,43 +1122,6 @@ impl PopupMenu {
     fn max_width(&self, rem_size: Pixels) -> Pixels {
         self.max_width
             .unwrap_or_else(|| rems(31.25).to_pixels(rem_size))
-    }
-
-    fn update_submenu_menu_anchor(&mut self, window: &Window, cx: &App) {
-        let bounds = self.bounds;
-        // The submenu's width is the one it was last drawn at, or this
-        // menu's own until it has been drawn.
-        let submenu_width = self
-            .selected_index
-            .and_then(|ix| match self.menu_items.get(ix) {
-                Some(PopupMenuItem::Submenu { menu, .. }) => Some(menu.read(cx).bounds.size.width),
-                _ => None,
-            })
-            .filter(|width| *width > Pixels::ZERO)
-            .unwrap_or(bounds.size.width);
-        let rem_size = window.rem_size();
-        // A submenu opens on the end side: right in LTR, left in RTL, and
-        // flips only when it would run past the window on that side.
-        let open_left = if LayoutDirection::global(cx).is_rtl() {
-            bounds.left() - submenu_width >= Pixels::ZERO
-        } else {
-            bounds.right() + submenu_width > window.viewport_size().width
-        };
-        let (anchor, left) = if open_left {
-            (Anchor::TopRight, -rems(1.).to_pixels(rem_size))
-        } else {
-            (
-                Anchor::TopLeft,
-                bounds.size.width - rems(0.5).to_pixels(rem_size),
-            )
-        };
-
-        let is_bottom_pos = bounds.origin.y + bounds.size.height > window.bounds().size.height;
-        self.submenu_anchor = if is_bottom_pos {
-            (anchor.other_side_along(gpui::Axis::Vertical), left)
-        } else {
-            (anchor, left)
-        };
     }
 
     fn render_item(
@@ -1387,10 +1352,22 @@ impl PopupMenu {
                             h_flex()
                                 .flex_row_dir(cx)
                                 .flex_1()
+                                .min_w(px(0.))
                                 .gap_2()
                                 .items_center()
                                 .justify_between()
-                                .child(label.clone())
+                                .when(cfg!(test), |this| {
+                                    this.debug_selector(|| "submenu-label".into())
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(label.clone()),
+                                )
                                 .child(
                                     Icon::new(if LayoutDirection::global(cx).is_rtl() {
                                         IconName::ChevronLeft
@@ -1398,32 +1375,52 @@ impl PopupMenu {
                                         IconName::ChevronRight
                                     })
                                     .xsmall()
+                                    .flex_shrink_0()
                                     .text_color(cx.theme().muted_foreground),
                                 ),
                         ),
                 )
                 .when(selected, |this| {
-                    this.child({
-                        let (anchor, left) = self.submenu_anchor;
-                        let is_bottom_pos =
-                            matches!(anchor, Anchor::BottomLeft | Anchor::BottomRight);
-                        deferred(
-                            anchored()
-                                .anchor(anchor)
-                                .child(
-                                    div()
-                                        .id("submenu")
-                                        .test_support()
-                                        .occlude()
-                                        .when(is_bottom_pos, |this| this.bottom_0())
-                                        .when(!is_bottom_pos, |this| this.top_neg_1())
-                                        .left(left)
-                                        .child(menu.clone()),
+                    let menu = menu.clone();
+                    let priority = self.priority + 1;
+                    let (corner, anchor) = submenu_attachment(LayoutDirection::global(cx).is_rtl());
+                    // Built once the item is placed and attached to it, with no
+                    // offset: a platform that places popups itself flips it
+                    // around the item, onto the menu's other side.
+                    this.child(
+                        canvas(
+                            move |item, window, cx| {
+                                let mut submenu = deferred(
+                                    anchored()
+                                        .attach(submenu_target(item, window.rem_size()), corner)
+                                        .anchor(anchor)
+                                        .snap_to_window_with_margin(Edges::all(EDGE_PADDING))
+                                        .child(
+                                            div()
+                                                .id("submenu")
+                                                .test_support()
+                                                .occlude()
+                                                .child(menu),
+                                        ),
                                 )
-                                .snap_to_window_with_margin(Edges::all(EDGE_PADDING)),
+                                .with_priority(priority)
+                                .extend_beyond_window()
+                                .into_any_element();
+                                submenu.prepaint_as_root(
+                                    item.origin,
+                                    AvailableSpace::min_size(),
+                                    window,
+                                    cx,
+                                );
+                                submenu
+                            },
+                            |_, mut submenu, window, cx| submenu.paint(window, cx),
                         )
-                        .with_priority(self.priority + 1)
-                    })
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    )
                 }),
         }
     }
@@ -1456,8 +1453,6 @@ fn danger_text_color(danger: bool, disabled: bool, theme: &crate::Theme) -> Opti
 
 impl Render for PopupMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.update_submenu_menu_anchor(window, cx);
-
         // Submenus attached via the public `item()` + `PopupMenuItem::submenu()`
         // path (from contexts that only have the menu value, e.g. a table
         // delegate's `context_menu`) have no parent wired at construction time.
@@ -1568,22 +1563,48 @@ impl Render for PopupMenu {
             // on top, leave a menu that fits scrollable by that padding.
             .on_prepaint(move |bounds, _, cx| {
                 view.update(cx, |menu, cx| {
-                    let width_changed = menu.bounds.size.width != bounds.size.width;
                     menu.bounds = bounds;
-                    if width_changed {
-                        if let Some(parent) = menu
-                            .parent_menu
-                            .as_ref()
-                            .and_then(|parent| parent.upgrade())
-                        {
-                            parent.update(cx, |_, cx| cx.notify());
-                        }
+                    if let Some(parent) = menu.parent_menu.as_ref().and_then(|p| p.upgrade()) {
+                        menu.side = side_of(bounds, parent.read(cx).bounds);
                     }
                 });
             })
             .when(self.scrollable, |this| {
                 this.vertical_scrollbar(&self.scroll_handle)
             })
+    }
+}
+
+/// The corner of its item a submenu is attached at and its own corner put
+/// there: on the item's end side, which `anchored` flips where it does not fit.
+fn submenu_attachment(rtl: bool) -> (Anchor, Anchor) {
+    if rtl {
+        (Anchor::TopLeft, Anchor::TopRight)
+    } else {
+        (Anchor::TopRight, Anchor::TopLeft)
+    }
+}
+
+/// What a submenu is attached to: its item, grown by the menu's padding and
+/// the gap to the submenu across, and by the submenu's padding up, so that its
+/// first item lines up with this one on either side.
+fn submenu_target(item: Bounds<Pixels>, rem_size: Pixels) -> Bounds<Pixels> {
+    let across = rems(0.5).to_pixels(rem_size);
+    let up = rems(0.25).to_pixels(rem_size);
+    item.extend(Edges {
+        top: up,
+        right: across,
+        bottom: up,
+        left: across,
+    })
+}
+
+/// The side of `parent` a submenu drawn at `bounds` is on.
+fn side_of(bounds: Bounds<Pixels>, parent: Bounds<Pixels>) -> Side {
+    if bounds.center().x < parent.center().x {
+        Side::Left
+    } else {
+        Side::Right
     }
 }
 

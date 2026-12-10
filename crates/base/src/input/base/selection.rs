@@ -54,7 +54,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager.break_transaction_coalescing();
         self.selections.remove_all_but_active();
         self.set_selection(range.start, range.end);
-        self.selected_word_range = None;
+        // Keep the line sticky so dragging up still covers it, like a word.
+        self.selected_word_range = Some(*self.active_selection());
         cx.notify()
     }
 }
@@ -86,10 +87,18 @@ impl TextSelector {
     }
 
     pub(crate) fn word_range(text: &Rope, offset: usize) -> Option<Range<usize>> {
-        let offset = text.clip_offset(offset, Bias::Left);
-        let Some(char) = text.char_at(offset) else {
-            return None;
-        };
+        let mut offset = text.clip_offset(offset, Bias::Left);
+        if offset == text.len() {
+            // A click past the last character, as on a Latin word or number that
+            // ends a right-to-left paragraph, selects the word ending there.
+            let last = text
+                .chars_at(offset)
+                .reversed()
+                .next()
+                .filter(|c| !matches!(c, '\n' | '\r'))?;
+            offset -= last.len_utf8();
+        }
+        let char = text.char_at(offset)?;
 
         let end = offset + char.len_utf8();
         let prev_chars = text.chars_at(offset).reversed().take(128);

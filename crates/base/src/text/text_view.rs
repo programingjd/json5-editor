@@ -561,6 +561,10 @@ impl TextView {
     ///
     /// The handler receives the resolved URL and the original GPUI click event.
     /// Without a handler, links open through App::open_url.
+    ///
+    /// A primary click on a Markdown footnote reference, or on a `↩` link
+    /// back to one, scrolls the view to its target instead, and reaches
+    /// neither.
     pub fn on_link_click<F>(mut self, handler: F) -> Self
     where
         F: Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync + 'static,
@@ -810,14 +814,6 @@ fn line_safe_clip_bottom(
     }
 
     (clip < box_bottom - CLIP_EPSILON).then_some(clip)
-}
-
-impl IntoElement for TextView {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for TextView {

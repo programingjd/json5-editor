@@ -209,7 +209,7 @@ fn render_tooltip(
             current,
         } => {
             let same_row = (current.origin.y - previous.origin.y).abs() < px(10.);
-            if !same_row {
+            if !same_row || !TooltipDefaults::global(cx).move_transition() {
                 return div()
                     .child(content_view)
                     .on_prepaint(record_size)

@@ -19,7 +19,7 @@ pub(super) fn root(id: &'static str, cx: &App) -> Stateful<Div> {
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
         .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_move(|_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(|_, window, cx| {
+        .on_scroll(|_, window, cx| {
             window.prevent_default();
             cx.stop_propagation();
         })

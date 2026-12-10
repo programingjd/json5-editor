@@ -6,7 +6,7 @@ use instant::Instant;
 use gpui::{
     App, Axis, BorderStyle, Bounds, ContentMask, Edges, Element, ElementId, GlobalElementId,
     Hitbox, Hsla, InteractiveElement as _, IntoElement, IsZero as _, LayoutId, OngoingScroll,
-    PaintQuad, ParentElement as _, Point, Position, ScrollDelta, ScrollHandle, ScrollWheelEvent,
+    PaintQuad, ParentElement as _, Point, Position, ScrollDelta, ScrollHandle, ScrollEvent,
     StatefulInteractiveElement as _, Style, StyleRefinement, Styled as _, Window, div, px,
     relative,
 };
@@ -169,14 +169,6 @@ impl RoundedFrameCover {
     }
 }
 
-impl IntoElement for RoundedFrameCover {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for RoundedFrameCover {
     type RequestLayoutState = ();
     type PrepaintState = Bounds<Pixels>;
@@ -297,7 +289,7 @@ fn corner_notch_path(
     x_dir: f32,
     y_dir: f32,
     radius: Pixels,
-) -> Option<gpui::Path<Pixels>> {
+) -> Option<gpui::Path> {
     let mut builder = gpui::PathBuilder::fill();
     builder.move_to(corner);
     builder.line_to(Point {
@@ -404,14 +396,6 @@ impl<H: ScrollbarHandle + Clone> ScrollableMask<H> {
     }
 }
 
-impl<H: ScrollbarHandle + Clone> IntoElement for ScrollableMask<H> {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl<H: ScrollbarHandle + Clone> Element for ScrollableMask<H> {
     type RequestLayoutState = ();
     type PrepaintState = Hitbox;
@@ -506,7 +490,7 @@ impl<H: ScrollbarHandle + Clone> Element for ScrollableMask<H> {
                 let hitbox_id = hitbox.id;
                 let ongoing_scroll = ongoing_scroll.clone();
 
-                move |event: &ScrollWheelEvent, phase, window, cx| {
+                move |event: &ScrollEvent, phase, window, cx| {
                     // Handle in the capture phase: ancestor scrollers such as
                     // `gpui::list` register their wheel listeners after their
                     // children paint, so in the bubble phase (reverse

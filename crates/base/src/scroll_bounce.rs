@@ -4,7 +4,7 @@ use crate::ScrollbarHandle;
 use gpui::{
     AnyElement, App, Bounds, ContentMask, DispatchPhase, Element, ElementId, GlobalElementId,
     Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, Pixels, ScrollDelta,
-    ScrollWheelEvent, TouchPhase, Window, point, px,
+    ScrollEvent, TouchPhase, Window, point, px,
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};
 use web_time::Instant;
@@ -133,13 +133,6 @@ pub struct ScrollBouncePrepaintState {
     hitbox: Hitbox,
 }
 
-impl IntoElement for ScrollBounce {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for ScrollBounce {
     type RequestLayoutState = ();
     type PrepaintState = ScrollBouncePrepaintState;
@@ -220,7 +213,7 @@ impl Element for ScrollBounce {
             let on_scroll = self.on_scroll.clone();
             let mut before = 0.;
             let mut allow_end_bounce = false;
-            window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 let ScrollDelta::Pixels(delta) = event.delta else {
                     return;
                 };

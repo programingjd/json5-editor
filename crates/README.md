@@ -4,17 +4,31 @@ These private, unpublished crates belong to the JSON5 Editor. Build them through
 the workspace in `../Cargo.toml`; no GPUI Kit checkout or Git dependency is required.
 They are a subset for the web editor, not a general replacement for GPUI Kit.
 
-The local crates use version `0.12.0` for the editor-specific subset.
+The local crates use version `0.13.0` for the editor-specific subset.
 The source originated from GPUI Kit 0.7.1,
-with upstream changes merged through 0.12.0 for search anchoring, diagnostic hover,
+with upstream changes merged through 0.13.0 for search anchoring, diagnostic hover,
 caret visibility and blinking, tooltips, button states, scrollbar hit testing,
 focus traps, element bounds, layout direction, fast soft wrap, accessibility,
 spacer rows, line decorations and gutter icons, configurable gutter side and order,
 editor hit testing, single-line decorations with font-span wrapping, spelling hooks,
 `ShowHover`, popover boundaries, radio group roving focus, opt-in `web-threads`
 (enabling stable Rust WASM builds), and menu danger, truncation, and accessibility improvements.
+The 0.13.0 merge adds opt-in undo grouping, Tab-inserts-tab mode, number mask
+and RTL word fixes, keyboard-only focus rings, Markdown/HTML text fixes (footnotes, sup/sub, aligned
+blocks, broken images, wrap panics), anchored submenus, context menu `occlude`,
+the tooltip move-transition option and default-font probing by resolution.
+Upstream features that need code this subset removed are skipped: TextView
+source hit testing, LSP inlay hints, go-to-definition modifiers, the input
+list popup's shortening, dialog IDs, wheel-claiming lists and table
+multi-sort, frozen rows and per-column header backgrounds. Undo/redo with
+nothing to replay stays consumed by the input instead of propagating: no view
+here handles it further up, and on the web it would fall through to the
+browser's native undo on GPUI's hidden text field.
 Measured wrapping reuse is integrated into the editor's cancellable layout jobs.
-The GPUI engine remains at 0.3.8; these updates do not constitute a framework upgrade.
+The GPUI engine is gpui-pre 0.3.16, the version upstream 0.13.0 pins. Windows
+open asynchronously: `kit::open_window` returns a task that resolves once the
+window exists. `beyond_window.rs` in `base` and `component` is a no-op stand-in
+for upstream's GPUI Fast-only popup layers, so their call sites stay unchanged.
 
 - `kit`: application imports, pinned GPUI and web backend re-exports, initialization and window creation.
 - `base`: text editing, source/display positions, folding, selection, undo, search,

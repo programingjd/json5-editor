@@ -53,9 +53,22 @@ fn accelerator(cx: &mut App, key: &str, action: impl Action + Clone, context: &s
     } else {
         ["cmd", "ctrl"]
     };
-    cx.bind_keys(modifiers.map(|modifier| {
-        KeyBinding::new(&format!("{modifier}-{key}"), action.clone(), Some(context))
-    }));
+    let bindings = modifiers.map(|modifier| {
+        KeyBinding::load(
+            &format!("{modifier}-{key}"),
+            Box::new(action.clone()),
+            Some(
+                gpui_kit::KeyBindingContextPredicate::parse(context)
+                    .expect("valid key context")
+                    .into(),
+            ),
+            false,
+            None,
+            cx,
+        )
+        .expect("valid accelerator")
+    });
+    cx.bind_keys(bindings);
 }
 
 pub(super) fn init(cx: &mut App) {

@@ -1006,17 +1006,16 @@ pub fn run(
             .expect("Failed to register downloaded fonts");
         cx.set_global(ColorScheme { dark, overridden });
         set_theme(dark, cx);
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            Json5EditorApp::new(
-                window,
-                sbom_url.clone().into(),
-                notice_url.clone().into(),
-                cx,
-            )
-        })
-        .expect("Failed to open JSON5 editor window");
+        let window = gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+            Json5EditorApp::new(window, sbom_url.into(), notice_url.into(), cx)
+        });
         cx.activate(true);
-        request_open_document("example.json5", EXAMPLE_JSON5);
+        // The window opens asynchronously; the example document needs it.
+        cx.spawn(async move |_| {
+            window.await.expect("Failed to open JSON5 editor window");
+            request_open_document("example.json5", EXAMPLE_JSON5);
+        })
+        .detach();
     };
 
     APPLICATION.with(|application| {

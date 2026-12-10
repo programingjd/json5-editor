@@ -104,14 +104,6 @@ impl Popover {
     }
 }
 
-impl IntoElement for Popover {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 /// Requests an out-of-flow placeholder layout so floating popovers do not
 /// participate in parent flex sizing or gaps.
 fn placeholder_layout(window: &mut Window, cx: &mut App) -> gpui::LayoutId {
@@ -239,7 +231,7 @@ impl Element for Popover {
                 .max_w(max_width)
                 .max_h(max_height)
                 .refine_style(&self.style)
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .max_h(inner_max_height)

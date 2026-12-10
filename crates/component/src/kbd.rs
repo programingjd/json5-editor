@@ -279,12 +279,13 @@ impl RenderOnce for Kbd {
         };
         let debug_label = self.label;
         let debug_stroke = self.stroke;
+        let os = cx.platform_info().os;
         div()
             // Lets a test ask whether a given shortcut hint was painted this
             // frame; a no-op outside test-support builds.
             .debug_selector(move || match &debug_label {
                 Some(label) => format!("kbd:{label}"),
-                None => format!("kbd:{}", debug_stroke.unparse()),
+                None => format!("kbd:{}", debug_stroke.unparse(os)),
             })
             .text_color(cx.theme().muted_foreground)
             .when(self.outline, |this| this.bg(cx.theme().tokens.background))

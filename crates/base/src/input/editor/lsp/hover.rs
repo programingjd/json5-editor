@@ -168,7 +168,7 @@ impl InputBaseState<EditorMode> {
             self.clear_hover_state(cx);
             return;
         }
-        if !event.modifiers.secondary() {
+        if !event.modifiers.secondary(cx) {
             self.handle_hover_popover(offset, window, cx);
         }
     }

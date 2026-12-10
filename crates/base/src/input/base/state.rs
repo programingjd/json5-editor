@@ -7,11 +7,12 @@ use gpui::{
     Action, App, AppContext, Bounds, ClipboardItem, Context, Edges, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
-    Render, ScrollHandle, ScrollWheelEvent, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Render, ScrollHandle, ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, UTF16Selection, WeakFocusHandle, Window, actions, div, point,
     prelude::FluentBuilder as _, px,
 };
 use gpui::{Autocapitalize, TextInputAction, TextInputConfiguration};
+use instant::Duration;
 use ropey::{Rope, RopeSlice};
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -211,14 +212,17 @@ pub(crate) fn init(cx: &mut App) {
             Some(CONTEXT),
         ),
         KeyBinding::new(
-            "ctrl-enter",
+            if cx.platform_info().is_mac() {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            },
             Enter {
                 secondary: true,
                 shift: false,
             },
             Some(CONTEXT),
         ),
-        KeyBinding::new("secondary-enter", Enter { secondary: true, shift: false }, Some(CONTEXT)),
         KeyBinding::new("escape", Escape, Some(CONTEXT)),
         KeyBinding::new("up", MoveUp, Some(CONTEXT)),
         KeyBinding::new("down", MoveDown, Some(CONTEXT)),
@@ -413,6 +417,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) pending_rewrap: Option<(Option<Pixels>, WrappingIndent)>,
     pub(super) rewrap_epoch: u64,
     pub(super) rewrap_task: Option<gpui::Task<()>>,
+    /// When false, Tab inserts a literal tab instead of indenting.
+    pub(super) indent_with_tab: bool,
     pub(super) scroll_beyond_last_line: Option<usize>,
     pub(super) cursor_surrounding_lines: Option<usize>,
     pub(super) blink_cursor: Entity<BlinkCursor>,
@@ -751,6 +757,17 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.last_bounds
     }
 
+    /// The width the gutter reserved for line numbers in the last layout.
+    ///
+    /// Zero when line numbers are off or before the first frame is laid out.
+    /// Overlays that align to the text (page guides, column rulers) can add it
+    /// to `text_bounds().origin.x` instead of guessing the gutter.
+    pub fn line_number_width(&self) -> Pixels {
+        self.last_layout
+            .as_ref()
+            .map_or(px(0.), |layout| layout.line_number_width)
+    }
+
     /// The cached display map for querying wrapped rows and display positions.
     ///
     /// Reading this does not prepare text or force layout. Before the first
@@ -1007,6 +1024,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             pending_rewrap: None,
             rewrap_epoch: 0,
             rewrap_task: None,
+            indent_with_tab: true,
             scroll_beyond_last_line: None,
             cursor_surrounding_lines: None,
             blink_cursor,
@@ -1129,6 +1147,15 @@ impl<M: InputModeKind> InputBaseState<M> {
     #[doc(hidden)]
     pub fn replaceable(mut self, allow: bool) -> Self {
         self.replaceable = allow;
+        self
+    }
+
+    /// Set the maximum pause between compatible edits that can share an undo step.
+    ///
+    /// By default, compatible edits coalesce regardless of elapsed time. Explicit
+    /// boundaries and atomic edits still start separate undo steps.
+    pub fn undo_group_interval(mut self, interval: Duration) -> Self {
+        self.undo_manager.set_group_interval(interval);
         self
     }
 
@@ -3169,7 +3196,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     pub(super) fn on_scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3841,6 +3868,57 @@ impl<M: InputModeKind> InputBaseState<M> {
         !selection.is_empty() && selection.reversed
     }
 
+    /// Returns every selection as a UTF-8 byte range and whether it is reversed,
+    /// with the active selection first and the others in text order.
+    ///
+    /// Pass the result to [`Self::set_selections`] to restore them. As with
+    /// [`Self::is_selection_reversed`], collapsed selections are not reversed.
+    pub fn selections(&self) -> Vec<(Range<usize>, bool)> {
+        let mut selections: Vec<_> = self
+            .selections
+            .iter()
+            .map(|selection| {
+                let reversed = !selection.is_empty() && selection.reversed;
+                (selection.start..selection.end, reversed)
+            })
+            .collect();
+        selections[1..].sort_by_key(|(range, _)| range.start);
+        selections
+    }
+
+    /// Replace every selection, taking the shape [`Self::selections`] returns:
+    /// UTF-8 byte ranges with their direction, the active selection first.
+    ///
+    /// The first selection is set as [`Self::set_selected_range_with_direction`]
+    /// sets it, and the others are clipped as [`Self::add_selection`] clips
+    /// them. Overlapping selections are merged, keeping the active one. On a
+    /// single-line input only the first selection is used, and an empty list
+    /// changes nothing.
+    pub fn set_selections(
+        &mut self,
+        selections: Vec<(Range<usize>, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut selections = selections.into_iter();
+        let Some((range, reversed)) = selections.next() else {
+            return;
+        };
+        self.set_selected_range_with_direction(range, reversed, cx);
+        if !self.is_multi_line() {
+            return;
+        }
+
+        for (range, reversed) in selections {
+            let range = self.clip_selection_range(range);
+            let id = self.selections.generate_id();
+            let mut selection = CursorSelection::new(id, range.start, range.end);
+            selection.reversed = reversed && !selection.is_empty();
+            selection.column_anchor = self.preferred_column_for(selection.cursor_offset());
+            self.selections.add(selection);
+        }
+        self.selections.merge_overlapping();
+    }
+
     pub fn select_all(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.undo_manager.break_transaction_coalescing();
         self.selections.remove_all_but_active();
@@ -3900,16 +3978,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
 
-        let range = self.normalize_token_range(range);
-        let end_bias = if range.start == range.end {
-            Bias::Left
-        } else {
-            Bias::Right
-        };
-        let start = self.cursor_boundary(range.start, Bias::Left);
-        // Match set_selected_range: expand UTF-8 boundaries first, then place
-        // the selection endpoint without splitting a CRLF newline.
-        let end = self.cursor_boundary(self.text.clip_offset(range.end, end_bias), Bias::Left);
+        let Range { start, end } = self.clip_selection_range(range);
 
         for sel in self.selections.iter() {
             if sel.start <= start && end <= sel.end {
@@ -3931,6 +4000,21 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
+    /// Clip a range for an additional selection, matching `set_selected_range`:
+    /// expand UTF-8 boundaries first, then place each endpoint without
+    /// splitting a CRLF newline.
+    fn clip_selection_range(&self, range: Range<usize>) -> Range<usize> {
+        let range = self.normalize_token_range(range);
+        let end_bias = if range.start == range.end {
+            Bias::Left
+        } else {
+            Bias::Right
+        };
+        let start = self.cursor_boundary(range.start, Bias::Left);
+        let end = self.cursor_boundary(self.text.clip_offset(range.end, end_bias), Bias::Left);
+        start..end
+    }
+
     /// Resolve a mouse position to a byte offset in the text.
     ///
     /// Also reports the caret's line-end affinity for that offset: `true` when the position
@@ -3938,7 +4022,13 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// end of that row rather than at the start of the next one. Callers that place or extend a
     /// selection must pass it on, or clicking past the last glyph of a wrapped row leaves a
     /// caret one row below the pointer.
-    pub(crate) fn index_for_mouse_position(&self, position: Point<Pixels>) -> (usize, bool) {
+    /// Map a window-space point to a byte offset and whether it fell inside the
+    /// text (rather than past the last glyph of the row).
+    ///
+    /// Applications use this to resolve their own pointer gestures — opening a
+    /// detected link, hit-testing an overlay — without reimplementing the
+    /// editor's text metrics.
+    pub fn index_for_mouse_position(&self, position: Point<Pixels>) -> (usize, bool) {
         let (offset, line_end_affinity, _) = self.resolve_mouse_position(position);
         (offset, line_end_affinity)
     }
@@ -5313,12 +5403,12 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             }
 
             if !self.replaying_history && !self.mask_pattern.is_none() {
-                let mask_text = self.mask_pattern.mask(&pending_text);
+                let (mask_text, masked_offset) = self
+                    .mask_pattern
+                    .mask_with_cursor(&pending_text, new_offset);
                 mask_changed = mask_text.as_str() != pending_text;
                 self.text = Rope::from(mask_text.as_str());
-                let new_text_len =
-                    (new_text.len() + mask_text.len()).saturating_sub(pending_text.len());
-                new_offset = (range.start + new_text_len).min(mask_text.len());
+                new_offset = masked_offset;
             }
         }
 
@@ -5867,7 +5957,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                 window.listener_for(&entity, InputBaseState::on_mouse_up),
             )
             .on_mouse_move(window.listener_for(&entity, InputBaseState::on_mouse_move))
-            .on_scroll_wheel(window.listener_for(&entity, InputBaseState::on_scroll_wheel))
+            .on_scroll(window.listener_for(&entity, InputBaseState::on_scroll_wheel))
             .when(self.is_multi_line() && !self.disabled, |this| {
                 this.on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
             })
@@ -6033,13 +6123,17 @@ impl InputBaseState<crate::input::InputMode> {
     }
 
     /// Update the minimum value after construction. See [`Self::min`].
-    pub fn set_min(&mut self, min: Option<f64>, _: &mut Window, _: &mut Context<Self>) {
+    pub fn set_min(&mut self, min: Option<f64>, _: &mut Window, cx: &mut Context<Self>) {
         self.number_min = min;
+        // The step buttons are disabled at the bound, so re-render them.
+        cx.notify();
     }
 
     /// Update the maximum value after construction. See [`Self::max`].
-    pub fn set_max(&mut self, max: Option<f64>, _: &mut Window, _: &mut Context<Self>) {
+    pub fn set_max(&mut self, max: Option<f64>, _: &mut Window, cx: &mut Context<Self>) {
         self.number_max = max;
+        // The step buttons are disabled at the bound, so re-render them.
+        cx.notify();
     }
 
     /// Set true to show spinner at the input right.
@@ -6159,6 +6253,23 @@ impl<M: crate::input::MultiLineMode> InputBaseState<M> {
             self.display_map.on_layout_changed(None, cx);
         }
         cx.notify();
+    }
+
+    /// Whether the Tab key inserts a literal tab instead of indenting.
+    ///
+    /// CotEditor exposes this as *Indent with Tab key*; when off, Tab is a plain
+    /// character and Shift-Tab still outdents. Defaults to `true`.
+    pub fn indent_with_tab(mut self, indent_with_tab: bool) -> Self {
+        self.indent_with_tab = indent_with_tab;
+        self
+    }
+
+    /// See [`Self::indent_with_tab`].
+    pub fn set_indent_with_tab(&mut self, indent_with_tab: bool, cx: &mut Context<Self>) {
+        if self.indent_with_tab != indent_with_tab {
+            self.indent_with_tab = indent_with_tab;
+            cx.notify();
+        }
     }
 
     /// Set how soft-wrapped continuation lines are indented, default is [`WrappingIndent::Same`]

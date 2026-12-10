@@ -6,7 +6,10 @@ use gpui::{
     StyleRefinement, Styled, Window, canvas, deferred, div, point, px,
 };
 
-use crate::{LayoutDirection, Positioner, ResolvedPosition, StyledExt as _};
+use crate::{
+    LayoutDirection, Positioner, ResolvedPosition, StyledExt as _,
+    beyond_window::ExtendBeyondWindow as _,
+};
 
 /// Distance kept between a popup and the window edge.
 const WINDOW_MARGIN: Pixels = px(8.);
@@ -231,7 +234,8 @@ impl RenderOnce for Popup {
                     .occlude()
                     .child(content),
             )
-            .with_priority(POPUP_PRIORITY),
+            .with_priority(POPUP_PRIORITY)
+            .extend_beyond_window(),
         )
     }
 }

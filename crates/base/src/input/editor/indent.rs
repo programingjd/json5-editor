@@ -112,7 +112,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         last_layout: &LastLayout,
         text_style: &TextStyle,
         window: &mut Window,
-    ) -> Option<Path<Pixels>> {
+    ) -> Option<Path> {
         if !state.is_multi_line() || !state.mode.has_indent_guides() {
             return None;
         }
@@ -218,6 +218,10 @@ impl<M: InputModeKind> InputBaseState<M> {
     ) {
         // First, try to accept inline completion if present
         if M::accept_inline_completion(self, window, cx) {
+            return;
+        }
+        if !self.indent_with_tab {
+            self.insert("\t", window, cx);
             return;
         }
         self.indent(false, window, cx);

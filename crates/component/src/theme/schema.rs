@@ -1040,7 +1040,7 @@ impl ThemeColor {
 
         // TODO: Apply default fallback colors to highlight.
 
-        // Ensure opacity for list_active, table_active, selection.
+        // Ensure opacity for list_active, table_active, and a derived selection.
         let clamp_alpha = |raw: Option<&str>, color: Hsla, background: Background, max: f32| {
             let base = color.a;
             let target = base.min(max);
@@ -1066,12 +1066,17 @@ impl ThemeColor {
             tokens.table_active.background,
             0.2,
         );
-        (self.selection, tokens.selection) = clamp_alpha(
-            colors.selection.as_deref(),
-            self.selection,
-            tokens.selection.background,
-            0.3,
-        );
+        // Selection is painted under the text, so a theme's own
+        // `selection.background` is used as given. Only the fallback, derived
+        // from `primary`, is kept translucent.
+        let has_selection = colors
+            .selection
+            .as_deref()
+            .is_some_and(|value| try_parse_theme_token(value).is_ok());
+        if !has_selection {
+            (self.selection, tokens.selection) =
+                clamp_alpha(None, self.selection, tokens.selection.background, 0.3);
+        }
 
         tokens
     }

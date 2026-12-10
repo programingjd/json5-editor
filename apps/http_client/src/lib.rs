@@ -116,7 +116,7 @@ pub fn run(
         apply_theme(dark, cx);
         let defaults = RequestDefaults::from_storage(&request_defaults);
         let history = serde_json::to_string(&defaults.history).expect("Serialize history settings");
-        let (_, view) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let window = gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
             let callbacks = ClientCallbacks {
                 send,
                 queue_edit,
@@ -151,11 +151,16 @@ pub fn run(
                     notice_url.into(),
                 )
             })
-        })
-        .expect("Open HTTP client window");
-        cx.set_global(ClientView(view));
+        });
         cx.activate(true);
-        let _ = ready.call1(&JsValue::UNDEFINED, &JsValue::from_str(&history));
+        // The window opens asynchronously; JS waits for `ready` before it
+        // calls back into the workspace.
+        cx.spawn(async move |cx| {
+            let (_, view) = window.await.expect("Open HTTP client window");
+            cx.update(|cx| cx.set_global(ClientView(view)));
+            let _ = ready.call1(&JsValue::UNDEFINED, &JsValue::from_str(&history));
+        })
+        .detach();
     });
     APPLICATION.with(|application| *application.borrow_mut() = Some(app));
     Ok(())

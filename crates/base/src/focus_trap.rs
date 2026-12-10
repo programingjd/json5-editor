@@ -135,16 +135,6 @@ impl<E: InteractiveElement + ParentElement + Styled + Element> FocusTrapContaine
     }
 }
 
-impl<E: InteractiveElement + ParentElement + Styled + Element> gpui::IntoElement
-    for FocusTrapContainer<E>
-{
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl<E: InteractiveElement + ParentElement + Styled + Element> ParentElement
     for FocusTrapContainer<E>
 {

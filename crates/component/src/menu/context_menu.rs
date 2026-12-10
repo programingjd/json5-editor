@@ -8,7 +8,8 @@ use gpui::{
     FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
     InteractiveElement, IntoElement, KeyBinding, LayoutId, LongPressEvent, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, Position, Style, StyleRefinement, Styled,
-    Subscription, TouchPhase, Window, actions, anchored, deferred, div, point, px,
+    Subscription, TouchPhase, Window, actions, anchored, deferred, div, point,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::{input::AnyInputState, menu::PopupMenu, root::WindowState};
@@ -89,6 +90,7 @@ pub struct ContextMenu<E: ParentElement + Styled + Sized> {
     // This is not in use, just for style refinement forwarding.
     _ignore_style: StyleRefinement,
     anchor: Anchor,
+    occlude: bool,
     keyboard: KeyboardTrigger,
 }
 
@@ -99,11 +101,21 @@ impl<E: ParentElement + Styled> ContextMenu<E> {
             element: Some(element),
             menu: None,
             anchor: Anchor::TopLeft,
+            occlude: false,
             _ignore_style: StyleRefinement::default(),
             keyboard: KeyboardTrigger::default(),
         }
     }
 
+    /// Whether the click outside the open menu only closes it, without reaching the
+    /// UI below. Off by default.
+    #[must_use]
+    pub fn occlude(mut self, occlude: bool) -> Self {
+        self.occlude = occlude;
+        self
+    }
+
+    /// Build the context menu using the given builder function.
     #[must_use]
     fn menu<F>(mut self, builder: F) -> Self
     where
@@ -149,14 +161,6 @@ impl<E: ParentElement + Styled> Styled for ContextMenu<E> {
     }
 }
 
-impl<E: ParentElement + Styled + IntoElement + 'static> IntoElement for ContextMenu<E> {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 struct ContextMenuSharedState {
     menu_view: Option<Entity<PopupMenu>>,
 
@@ -197,38 +201,35 @@ struct DeferredMenu {
     menu_view: Entity<PopupMenu>,
     position: Point<Pixels>,
     anchor: Anchor,
+    occlude: bool,
     menu: Option<AnyElement>,
 }
 
 impl DeferredMenu {
     fn build_menu(&self, window: &mut Window) -> AnyElement {
-        deferred(
-            anchored().child(
-                div()
-                    .w(window.bounds().size.width)
-                    .h(window.bounds().size.height)
-                    .on_scroll_wheel(|_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        anchored()
-                            .position(self.position)
-                            .snap_to_window_with_margin(px(8.))
-                            .anchor(self.anchor)
-                            .child(self.menu_view.clone()),
-                    ),
-            ),
-        )
-        .with_priority(gpui_base::POPUP_PRIORITY)
-        .into_any()
+        deferred(anchored().child(self.scroll_blocker(window).child(self.menu())))
+            .with_priority(gpui_base::POPUP_PRIORITY)
+            .into_any()
     }
-}
 
-impl IntoElement for DeferredMenu {
-    type Element = Self;
+    fn menu(&self) -> impl IntoElement + use<> {
+        anchored()
+            .position(self.position)
+            .snap_to_window_with_margin(px(8.))
+            .anchor(self.anchor)
+            .child(self.menu_view.clone())
+    }
 
-    fn into_element(self) -> Self::Element {
-        self
+    /// Covers the window, so that what is behind the open menu does not
+    /// scroll, nor take the closing click when `occlude` is set.
+    fn scroll_blocker(&self, window: &Window) -> gpui::Div {
+        div()
+            .w(window.bounds().size.width)
+            .h(window.bounds().size.height)
+            .when(self.occlude, |this| this.occlude())
+            .on_scroll(|_, _, cx| {
+                cx.stop_propagation();
+            })
     }
 }
 
@@ -337,6 +338,7 @@ impl<E: ParentElement + Styled + IntoElement + 'static> Element for ContextMenu<
                         menu_view,
                         position,
                         anchor,
+                        occlude: this.occlude,
                         menu: None,
                     });
 
@@ -473,6 +475,12 @@ thread_local! {
 /// menu of its own does). The press then falls through to the enclosing
 /// triggers under the pointer, innermost first.
 fn open_menu(trigger: &Rc<Trigger>, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    // A managed tooltip on the trigger (a Kit `Button`'s, say) only hides on a
+    // left press; the menu opening over it must not leave it up.
+    if let Some(overlay) = WindowState::tooltip_overlay(window, cx) {
+        overlay.update(cx, |overlay, cx| overlay.hide(cx));
+    }
+
     let mut candidates = vec![trigger.clone()];
     let mut parent = trigger.parent.clone();
     while let Some(trigger) = parent {

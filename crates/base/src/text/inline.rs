@@ -48,6 +48,8 @@ pub(super) struct InlineHighlight {
     pub(super) font_size_scale: Option<f32>,
     /// Typography and box refinements for an inline code span.
     pub(super) code_style: Option<StyleRefinement>,
+    /// Vertical offset in multiples of the fragment font size. Positive shifts up.
+    pub(super) baseline_shift_em: Option<f32>,
 }
 
 impl InlineHighlight {
@@ -62,7 +64,7 @@ impl InlineHighlight {
 
     /// Insets used by shaping, wrapping, painting, and table measurement alike.
     pub(super) fn code_insets(&self, font_size: Pixels, rem_size: Pixels) -> Edges<Pixels> {
-        if self.font_size_scale.is_none() {
+        if self.code_style.is_none() {
             return Edges::default();
         }
         let mut insets = Edges {
@@ -115,6 +117,9 @@ impl InlineHighlight {
         if other.code_style.is_some() {
             self.code_style = other.code_style.clone();
         }
+        if other.baseline_shift_em.is_some() {
+            self.baseline_shift_em = other.baseline_shift_em;
+        }
         self
     }
 }
@@ -126,6 +131,7 @@ impl From<HighlightStyle> for InlineHighlight {
             font_family: None,
             font_size_scale: None,
             code_style: None,
+            baseline_shift_em: None,
         }
     }
 }
@@ -334,7 +340,7 @@ pub(super) fn code_insets(
 ) -> Edges<Pixels> {
     highlights
         .iter()
-        .find(|(_, highlight)| highlight.font_size_scale.is_some())
+        .find(|(_, highlight)| highlight.code_style.is_some())
         .map(|(_, highlight)| highlight.code_insets(font_size, rem_size))
         .unwrap_or_default()
 }
@@ -347,35 +353,37 @@ pub(super) fn text_size_ranges(
     font_size: Pixels,
     rem_size: Pixels,
 ) -> Vec<(Range<usize>, f32)> {
-    let mut ranges: Vec<(Range<usize>, f32, bool)> = Vec::new();
-    let mut push = |range: Range<usize>, scale: f32, code: bool| {
+    let mut ranges: Vec<(Range<usize>, f32, bool, Option<f32>)> = Vec::new();
+    let mut push = |range: Range<usize>, scale: f32, code: bool, shift_em: Option<f32>| {
         if range.is_empty() {
             return;
         }
-        if let Some((last, last_scale, last_code)) = ranges.last_mut()
+        if let Some((last, last_scale, last_code, last_shift)) = ranges.last_mut()
             && *last_scale == scale
             && *last_code == code
+            && *last_shift == shift_em
             && last.end == range.start
         {
             last.end = range.end;
         } else {
-            ranges.push((range, scale, code));
+            ranges.push((range, scale, code, shift_em));
         }
     };
     let mut cursor = 0;
     for (range, highlight) in highlights {
-        push(cursor..range.start, 1., false);
+        push(cursor..range.start, 1., false, None);
         push(
             range.clone(),
             highlight.font_size(font_size, rem_size) / font_size,
-            highlight.font_size_scale.is_some(),
+            highlight.code_style.is_some(),
+            highlight.baseline_shift_em,
         );
         cursor = range.end;
     }
-    push(cursor..text_len, 1., false);
+    push(cursor..text_len, 1., false, None);
     ranges
         .into_iter()
-        .map(|(range, scale, _)| (range, scale))
+        .map(|(range, scale, _, _)| (range, scale))
         .collect()
 }
 
@@ -403,7 +411,7 @@ pub(super) struct Inline {
     link_tooltip: bool,
     /// What this frame's layout was shaped with, to hand the shaped text to
     /// the next frame (see [`RetainedLayout`]).
-    retained_key: Option<(Vec<TextRun>, TextStyle)>,
+    retained_key: Option<(Vec<TextRun>, TextStyle, f32)>,
     /// The shaped text is in the table, not in `styled_text`, until paint
     /// takes it back.
     handed_over: bool,
@@ -457,7 +465,28 @@ struct RetainedLayout {
     text: SharedString,
     runs: Vec<TextRun>,
     text_style: TextStyle,
+    /// Line heights snap to device pixels, so text shaped at another scale
+    /// factor (the window moved to another display) is not reused.
+    scale_factor: f32,
 }
+
+/// Whether `Inline` hands its shaped text to the next frame at all.
+///
+/// Zed's GPUI (`gpui-pre`) carries a text element's measurement to the next
+/// frame by itself: a layout node measured from the same text, runs and style
+/// takes over the lines its previous frame's element measured, and Taffy keeps
+/// the node's cached sizes. That hand-over keeps the previous frame's
+/// `TextLayout` in the node, so a `StyledText` handed over by `Inline` as well
+/// is shared with it. Laid out in another node — `uniform_list` lays its first
+/// item out a second time to measure it — the other node's measurement (or a
+/// sizing probe's) is written into that shared layout, and the node that
+/// paints takes it over with sizes Taffy no longer measures again: the text
+/// is painted wrapped for another width (#4368). GPUI Fast carries a
+/// measurement over only to a node keyed by the element tree, never to one
+/// laid out during prepaint, where `uniform_list` lays out the items it
+/// paints; it still relies on this hand-over across frames. This fork only
+/// builds on gpui-pre, so the hand-over is always off.
+const HAND_OVER_SHAPED_TEXT: bool = false;
 
 thread_local! {
     static RETAINED_LAYOUTS: RefCell<HashMap<usize, RetainedLayout>> = RefCell::new(HashMap::new());
@@ -700,10 +729,14 @@ impl Inline {
     /// table holds one layout per state, and an element must never be left
     /// to paint without its shaped text.
     fn retain_styled_text(&mut self, cx: &App) {
-        if self.handed_over || self.retained_key.is_none() || has_retained_layout(&self.state) {
+        if !HAND_OVER_SHAPED_TEXT
+            || self.handed_over
+            || self.retained_key.is_none()
+            || has_retained_layout(&self.state)
+        {
             return;
         }
-        let Some((runs, text_style)) = self.retained_key.take() else {
+        let Some((runs, text_style, scale_factor)) = self.retained_key.take() else {
             return;
         };
         retain_layout(
@@ -714,6 +747,7 @@ impl Inline {
                 text: self.text.clone(),
                 runs,
                 text_style,
+                scale_factor,
             },
             cx.try_global::<RetainedLayoutCleanup>()
                 .map(|cleanup| &cleanup.sender),
@@ -731,7 +765,7 @@ impl Inline {
             return false;
         };
         self.styled_text = retained.styled_text;
-        self.retained_key = Some((retained.runs, retained.text_style));
+        self.retained_key = Some((retained.runs, retained.text_style, retained.scale_factor));
         self.handed_over = false;
         true
     }
@@ -1145,14 +1179,6 @@ impl Inline {
     }
 }
 
-impl gpui::IntoElement for Inline {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for Inline {
     type RequestLayoutState = ();
     type PrepaintState = Hitbox;
@@ -1190,17 +1216,28 @@ impl Element for Inline {
             None => text_runs(self.text.len(), &text_style, &self.highlights),
         };
 
+        if !HAND_OVER_SHAPED_TEXT {
+            self.styled_text = StyledText::new(self.text.clone()).with_runs(runs);
+            let (layout_id, _) =
+                self.styled_text
+                    .request_layout(global_element_id, inspector_id, window, cx);
+            return (layout_id, ());
+        }
         // Reuse the previous frame's shaped text when it was shaped from the
-        // same text, runs and style; `StyledText` consumes its runs on every
-        // layout, so they are handed over again either way.
+        // same text, runs, style and scale factor; `StyledText` consumes its
+        // runs on every layout, so they are handed over again either way.
+        let scale_factor = window.scale_factor();
         let retained = take_retained_layout(&self.state).filter(|retained| {
-            retained.text == self.text && retained.runs == runs && retained.text_style == text_style
+            retained.text == self.text
+                && retained.runs == runs
+                && retained.text_style == text_style
+                && retained.scale_factor == scale_factor
         });
         self.styled_text = match retained {
             Some(retained) => retained.styled_text.with_runs(runs.clone()),
             None => StyledText::new(self.text.clone()).with_runs(runs.clone()),
         };
-        self.retained_key = Some((runs, text_style));
+        self.retained_key = Some((runs, text_style, scale_factor));
         let (layout_id, _) =
             self.styled_text
                 .request_layout(global_element_id, inspector_id, window, cx);
@@ -1564,6 +1601,13 @@ impl Element for Inline {
                     {
                         TextSelection::end(window, cx);
                         cx.stop_propagation();
+                        // A footnote link goes to its target in the view.
+                        if event.button == MouseButton::Left
+                            && let Some(state) = &text_view_state
+                            && state.update(cx, |state, cx| state.reveal_link_target(&link.url, cx))
+                        {
+                            return;
+                        }
                         let click = ClickEvent::Mouse(MouseClickEvent {
                             down: MouseDownEvent {
                                 button: event.button,
@@ -1677,7 +1721,7 @@ fn glyph_boxes(text_layout: &TextLayout, align: TextAlign, align_width: Pixels) 
     boxes
 }
 
-fn aligned_row_left(align: TextAlign, align_width: Pixels, width: Pixels) -> Pixels {
+pub(super) fn aligned_row_left(align: TextAlign, align_width: Pixels, width: Pixels) -> Pixels {
     match align {
         TextAlign::Left => Pixels::ZERO,
         TextAlign::Center => (align_width - width) / 2.,

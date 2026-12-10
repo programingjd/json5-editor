@@ -12,6 +12,7 @@ use lsp_types::CompletionItem;
 const MAX_MENU_HEIGHT: Pixels = px(240.);
 const POPOVER_GAP: Pixels = px(4.);
 
+use crate::beyond_window::beyond_window_area;
 use crate::{
     ActiveTheme, IndexPath, Selectable, actions, h_flex,
     input::{
@@ -361,10 +362,11 @@ impl Render for CompletionMenu {
             self.editor.clone(),
             move |anchor, window, cx| {
                 // `anchor` is in window coordinates, from the current frame.
-                let max_width = configured_max.min(window.bounds().size.width - anchor.x);
+                let right = beyond_window_area(window)
+                    .map_or(window.bounds().size.width, |area| area.right());
+                let max_width = configured_max.min(right - anchor.x);
                 let vertical_layout =
-                    anchor.x + configured_max + POPOVER_GAP + configured_max + POPOVER_GAP
-                        > window.bounds().size.width;
+                    anchor.x + configured_max + POPOVER_GAP + configured_max + POPOVER_GAP > right;
 
                 let selected_documentation = list
                     .read(cx)

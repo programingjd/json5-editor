@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{DefiniteLength, Hsla, SharedString, px, relative};
+use gpui::{DefiniteLength, Hsla, SharedString, TextAlign, px, relative};
 use html5ever::tendril::TendrilSink;
 use html5ever::{LocalName, ParseOpts, local_name, parse_document};
 use markup5ever_rcdom::{Node, NodeData, RcDom};
@@ -15,7 +15,7 @@ use crate::text::node::{
     Table, TableRow, TextMark,
 };
 
-const BLOCK_ELEMENTS: [&str; 34] = [
+const BLOCK_ELEMENTS: [&str; 36] = [
     "html",
     "body",
     "head",
@@ -28,6 +28,8 @@ const BLOCK_ELEMENTS: [&str; 34] = [
     "dialog",
     "div",
     "dl",
+    "dt",
+    "dd",
     "fieldset",
     "figcaption",
     "figure",
@@ -114,6 +116,7 @@ pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument
 
     Ok(ParsedDocument {
         source: source.to_string().into(),
+        footnotes: None,
         blocks: Arc::new(vec![node]),
     })
 }
@@ -138,6 +141,31 @@ fn attr_value(attrs: &RefCell<Vec<html5ever::Attribute>>, name: LocalName) -> Op
             None
         }
     })
+}
+
+/// The `align` attribute of a block element (`<p align="center">`), which
+/// browsers still map to `text-align`.
+fn block_align(attrs: &RefCell<Vec<html5ever::Attribute>>) -> Option<TextAlign> {
+    let value = attr_value(attrs, local_name!("align"))?;
+    match value.trim().to_ascii_lowercase().as_str() {
+        "left" => Some(TextAlign::Left),
+        "center" => Some(TextAlign::Center),
+        "right" => Some(TextAlign::Right),
+        _ => None,
+    }
+}
+
+/// Wraps `node` in a root that lines its text up by `align`, if any.
+fn aligned(node: BlockNode, align: Option<TextAlign>) -> BlockNode {
+    match align {
+        Some(align) => BlockNode::Root {
+            children: vec![node],
+            align: Some(align),
+            indent: false,
+            span: None,
+        },
+        None => node,
+    }
 }
 
 /// Default `<mark>` background when the tag has no usable color.
@@ -403,6 +431,12 @@ fn parse_paragraph(paragraph: &mut HtmlParagraph, node: &Rc<Node>) {
             local_name!("u") => {
                 merge_children_with_mark(node, paragraph, Some(TextMark::default().underline()));
             }
+            local_name!("sup") => {
+                merge_children_with_mark(node, paragraph, Some(TextMark::default().superscript()));
+            }
+            local_name!("sub") => {
+                merge_children_with_mark(node, paragraph, Some(TextMark::default().subscript()));
+            }
             local_name!("code") => {
                 merge_children_with_mark(node, paragraph, Some(TextMark::default().code()));
             }
@@ -511,16 +545,21 @@ fn parse_node(
                     parse_paragraph(&mut paragraph, child);
                 }
 
-                let heading = BlockNode::Heading {
-                    level,
-                    children: paragraph.take(),
-                    span: None,
-                };
+                let heading = aligned(
+                    BlockNode::Heading {
+                        level,
+                        children: paragraph.take(),
+                        span: None,
+                    },
+                    block_align(attrs),
+                );
                 if children.len() > 0 {
                     children.push(heading);
 
                     Some(BlockNode::Root {
                         children,
+                        align: None,
+                        indent: false,
                         span: None,
                     })
                 } else {
@@ -556,6 +595,8 @@ fn parse_node(
                     children.push(BlockNode::Paragraph(paragraph.take()));
                     Some(BlockNode::Root {
                         children,
+                        align: None,
+                        indent: false,
                         span: None,
                     })
                 } else {
@@ -637,6 +678,8 @@ fn parse_node(
                     children.push(table);
                     Some(BlockNode::Root {
                         children,
+                        align: None,
+                        indent: false,
                         span: None,
                     })
                 } else {
@@ -676,6 +719,8 @@ fn parse_node(
                     children.push(code_block);
                     Some(BlockNode::Root {
                         children,
+                        align: None,
+                        indent: false,
                         span: None,
                     })
                 }
@@ -693,18 +738,34 @@ fn parse_node(
                     consume_paragraph(&mut children, paragraph);
 
                     // Inner of the block element -- The "Inner text of block element"
+                    let mut inner: Vec<BlockNode> = vec![];
                     for child in node.children.borrow().iter() {
                         if let Some(child_node) = parse_node(child, paragraph, cx) {
-                            children.push(child_node);
+                            inner.push(child_node);
                         }
                     }
-                    consume_paragraph(&mut children, paragraph);
+                    consume_paragraph(&mut inner, paragraph);
+
+                    let align = block_align(attrs);
+                    let indent = name.local == local_name!("dd");
+                    if !inner.is_empty() && (align.is_some() || indent) {
+                        children.push(BlockNode::Root {
+                            children: inner,
+                            align,
+                            indent,
+                            span: None,
+                        });
+                    } else {
+                        children.extend(inner);
+                    }
 
                     if children.is_empty() {
                         None
                     } else {
                         Some(BlockNode::Root {
                             children,
+                            align: None,
+                            indent: false,
                             span: None,
                         })
                     }
@@ -724,6 +785,8 @@ fn parse_node(
             let children = consume_children_nodes(node, paragraph, cx);
             Some(BlockNode::Root {
                 children,
+                align: None,
+                indent: false,
                 span: None,
             })
         }

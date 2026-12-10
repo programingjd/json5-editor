@@ -622,7 +622,9 @@ impl TextViewState {
         match parsed_update.result {
             Ok(content) => {
                 let append = parsed_update.selection_compatible && !parsed_update.full_parse;
-                if append && self.full_update_revision <= self.committed_revision {
+                if (append || parsed_update.whole_append)
+                    && self.full_update_revision <= self.committed_revision
+                {
                     self.splice_appended_blocks(&content.document);
                 }
                 self.reconcile_range_highlights(&content.document, parsed_update.revision, append);
@@ -768,6 +770,20 @@ impl TextViewState {
         Ok(())
     }
 
+    /// Scrolls to the target of a footnote link of this view, as a browser
+    /// follows a link to a fragment of its page: the footnote a reference
+    /// links to, or the reference a `↩` links back to. Returns whether `url`
+    /// is such a link, which then opens nothing else.
+    pub(crate) fn reveal_link_target(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
+        let Some(source) = self.parsed_content.document.footnote_target(url) else {
+            return false;
+        };
+        let Some(range) = self.rendered_text().range_for_source(source) else {
+            return false;
+        };
+        self.reveal_range(range.start..range.start, cx).is_ok()
+    }
+
     /// Remove all range highlights.
     pub fn clear_range_highlights(&mut self, cx: &mut Context<Self>) {
         if self.range_highlights.take().is_some() {
@@ -807,21 +823,28 @@ impl TextViewState {
     /// blocks before it keep their spans and their measured heights. Without
     /// this, `render_root` resets the list whenever the block count changes,
     /// which scrolled a streaming view back to the top and measured every
-    /// block again on each new block. Only a grown block count is handled
-    /// here; anything else is left to that reset.
+    /// block again on each new block. The count changes at the end: it
+    /// grows by the blocks the new text adds, or shrinks when the last block
+    /// goes, as a paragraph that becomes a footnote definition moves into
+    /// the footnotes at the end. An unchanged count needs no splice.
     fn splice_appended_blocks(&self, new: &ParsedDocument) {
         let old = &self.parsed_content.document.blocks;
         let (old_count, new_count) = (old.len(), new.blocks.len());
-        if old_count == 0 || new_count <= old_count || self.list_state.item_count() != old_count {
+        if old_count == 0
+            || new_count == 0
+            || new_count == old_count
+            || self.list_state.item_count() != old_count
+        {
             return;
         }
 
-        // The last block is always measured again: it was parsed again, and
-        // it is no longer the last one.
+        // The last block kept is always measured again: it was parsed again,
+        // and it may no longer be the last one.
+        let kept = old_count.min(new_count);
         let unchanged = old
             .iter()
             .zip(new.blocks.iter())
-            .take(old_count - 1)
+            .take(kept - 1)
             .take_while(|(old_block, new_block)| {
                 old_block
                     .span()
@@ -831,9 +854,8 @@ impl TextViewState {
         // Keeps the replaced blocks' heights as hints and the scroll offset
         // inside them, and has the next layout measure only the blocks that
         // are not measured.
-        self.list_state.remeasure_items(unchanged..old_count);
-        self.list_state
-            .splice(old_count..old_count, new_count - old_count);
+        self.list_state.remeasure_items(unchanged..kept);
+        self.list_state.splice(kept..old_count, new_count - kept);
     }
 
     /// Save bounds and unselect if bounds changed.
@@ -1201,6 +1223,7 @@ impl Render for TextViewState {
         let node_cx = NodeContext {
             offset: self.parsed_content.node_cx.offset,
             link_refs: self.parsed_content.node_cx.link_refs.clone(),
+            footnotes: Default::default(),
             style: self.text_view_style.clone(),
             code_block_actions: self.code_block_actions.clone(),
             code_block_highlighter: self.code_block_highlighter.clone(),
@@ -1338,13 +1361,7 @@ impl Future for UpdateFuture {
                     if let Ok(content) = &res {
                         self.content = content.clone();
                     }
-                    _ = self.tx_result.try_send(ParsedUpdate {
-                        revision: options.revision,
-                        full_parse: !options.append,
-                        selection_compatible: options.mode == ParseMode::Compatible,
-                        baseline_ack: options.mode == ParseMode::BaselineAck,
-                        result: res,
-                    });
+                    _ = self.tx_result.try_send(ParsedUpdate::new(&options, res));
                     if hit_coalesce_budget {
                         cx.waker().wake_by_ref();
                         return Poll::Pending;
@@ -1384,9 +1401,31 @@ impl UpdateOptions {
 struct ParsedUpdate {
     revision: usize,
     full_parse: bool,
+    /// Whether the text was only appended to, but parsed whole: see
+    /// [`ParsedDocument::parses_whole`]. Such an update is a full parse whose
+    /// blocks before the appended text are where they were.
+    whole_append: bool,
     selection_compatible: bool,
     baseline_ack: bool,
     result: Result<ParsedContent, SharedString>,
+}
+
+impl ParsedUpdate {
+    /// The update `result` makes, the parse of `options`.
+    fn new(options: &UpdateOptions, result: Result<ParsedContent, SharedString>) -> Self {
+        let whole_append = options.append
+            && result
+                .as_ref()
+                .is_ok_and(|content| content.document.parses_whole());
+        Self {
+            revision: options.revision,
+            full_parse: !options.append || whole_append,
+            whole_append,
+            selection_compatible: options.mode == ParseMode::Compatible,
+            baseline_ack: options.mode == ParseMode::BaselineAck,
+            result,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1422,6 +1461,10 @@ fn parse_content(
         ..NodeContext::default()
     };
 
+    if options.append && content.document.parses_whole() {
+        return parse_whole_append(content, options);
+    }
+
     // Re-parse the last block together with the appended text, so a block the
     // new text continues (an unclosed list, a fenced code block) is not split
     // in two. A block without a span cannot be located in `source` — the HTML
@@ -1440,7 +1483,6 @@ fn parse_content(
 
     let mut source = String::new();
     if let Some(span) = last_span {
-        Arc::make_mut(&mut content.document.blocks).pop();
         node_cx.offset = span.start;
         source.push_str(&content.document.source[span.start..]);
         source.push_str(&options.pending_text);
@@ -1457,13 +1499,50 @@ fn parse_content(
     }?;
 
     if options.append {
+        // The appended text defines a footnote, whose references may come
+        // before it.
+        if new_document.parses_whole() {
+            return parse_whole_append(content, options);
+        }
+        let blocks = Arc::make_mut(&mut content.document.blocks);
+        if last_span.is_some() {
+            blocks.pop();
+        }
+        blocks.extend(Arc::unwrap_or_clone(new_document.blocks));
         content.document.source =
             format!("{}{}", content.document.source, options.pending_text).into();
-        Arc::make_mut(&mut content.document.blocks)
-            .extend(Arc::unwrap_or_clone(new_document.blocks));
     } else {
         content.document = new_document;
     }
 
+    Ok(content)
+}
+
+/// Parses the Markdown of `content` together with the text `options` appends,
+/// for a source that has to be parsed whole (see
+/// [`ParsedDocument::parses_whole`]).
+///
+/// Each block that comes out as it was is kept, with its selection and the
+/// layout drawn for it, as an append keeps the blocks it does not parse
+/// again.
+fn parse_whole_append(
+    mut content: ParsedContent,
+    options: &UpdateOptions,
+) -> Result<ParsedContent, SharedString> {
+    let mut node_cx = NodeContext {
+        markdown_extensions: options.markdown_extensions.clone(),
+        ..NodeContext::default()
+    };
+    let source = format!("{}{}", content.document.source, options.pending_text);
+    let mut document = format::markdown::parse(&source, &mut node_cx)?;
+    for (block, old) in Arc::make_mut(&mut document.blocks)
+        .iter_mut()
+        .zip(content.document.blocks.iter())
+    {
+        if block == old {
+            *block = old.clone();
+        }
+    }
+    content.document = document;
     Ok(content)
 }

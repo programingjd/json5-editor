@@ -25,11 +25,14 @@ const DROPDOWN_ENTER_DURATION: Duration = Duration::from_millis(150);
 /// Where a dropdown starts out, relative to where it comes to rest.
 const DROPDOWN_ENTER_OFFSET: Pixels = px(-8.);
 
+/// The gap between a dropdown and its trigger.
+pub(crate) const DROPDOWN_OFFSET: Pixels = px(6.);
+
 fn dropdown_positioner(bounds: Bounds<Pixels>) -> gpui_base::Positioner {
     gpui_base::Positioner::side(bounds)
         .placement(gpui_base::Placement::Bottom)
         .align(gpui_base::Align::Start)
-        .offset(px(6.))
+        .offset(DROPDOWN_OFFSET)
         .margin(px(8.))
 }
 

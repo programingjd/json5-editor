@@ -1,12 +1,12 @@
 use std::{rc::Rc, time::Duration};
 
 use crate::{
-    ActiveTheme, Disableable, RoleOverride, Selectable, Sizable, Size, text::Text,
-    tooltip::ComponentTooltip, v_flex,
+    ActiveTheme, Disableable, RoleOverride, Selectable, Sizable, Size, Theme,
+    styled::is_focus_visible, text::Text, tooltip::ComponentTooltip, v_flex,
 };
 use crate::{StyleSized as _, StyledExt as _, ThemeStyled as _};
 use gpui::{
-    AnyElement, App, ElementId, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    AnyElement, App, ElementId, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
     RenderOnce, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window, div,
     prelude::FluentBuilder as _, px, relative, rems, svg,
 };
@@ -235,6 +235,10 @@ pub(crate) fn checkbox_check_icon(
         })
 }
 
+pub(crate) fn unchecked_border_color(theme: &Theme) -> Hsla {
+    theme.muted_foreground
+}
+
 impl RenderOnce for Checkbox {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = if self.indeterminate {
@@ -263,10 +267,11 @@ impl RenderOnce for Checkbox {
             .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
             .read(cx)
             .clone();
-        let is_focused = focus_handle.is_focused(window);
+        let focus_visible = is_focus_visible(&focus_handle, window);
 
         let indicator_color = self.indicator_color;
-        let unchecked_border = indicator_color.unwrap_or(cx.theme().input);
+        let unchecked_border =
+            indicator_color.unwrap_or_else(|| unchecked_border_color(cx.theme()));
         let checked_color = indicator_color.unwrap_or(cx.theme().primary);
         let checked_background = if indicator_color.is_some() {
             cx.theme().muted
@@ -316,7 +321,7 @@ impl RenderOnce for Checkbox {
                 size => this.input_text_size(size),
             })
             .rounded(cx.theme().radius * 0.5)
-            .when(is_focused && self.focus_ring_enabled, |this| {
+            .when(focus_visible && self.focus_ring_enabled, |this| {
                 this.focus_ring_style(window, cx)
             })
             .refine_style(&self.style)

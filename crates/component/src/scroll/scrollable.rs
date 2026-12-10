@@ -154,7 +154,12 @@ where
             .map(|this| match self.axis {
                 ScrollbarAxis::Vertical => this.flex_col().overflow_y_scroll(),
                 ScrollbarAxis::Horizontal => this.flex_row().overflow_x_scroll(),
-                ScrollbarAxis::Both => this.overflow_scroll(),
+                // A row stretches its items' height to its own, which would
+                // hold the content to the area's height: nothing would
+                // overflow vertically and the area would only scroll
+                // horizontally. Start-aligned, the content keeps its height
+                // and `min_size_full` still fills the area.
+                ScrollbarAxis::Both => this.flex_row().items_start().overflow_scroll(),
             })
             // On a single-axis area gpui otherwise remaps the other axis' delta
             // onto ours, so a purely horizontal swipe scrolls this vertically.

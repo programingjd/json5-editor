@@ -12,7 +12,7 @@
 //! `add_fonts`, and Windows lists families under their localized names, so an
 //! English name for a CJK font would look missing when it is not.
 
-use gpui::{App, SharedString};
+use gpui::{App, SharedString, font};
 use gpui_base::TypographyTokens;
 use std::sync::OnceLock;
 
@@ -43,7 +43,13 @@ fn installed_default_mono_font_family(cx: &App) -> SharedString {
     RESOLVED
         .get_or_init(|| {
             let default = default_mono_font_family();
-            let family = first_installed(&default, MONO_FONT_ALTERNATES, installed_font_names(cx));
+            let family = if no_fonts_installed(cx) {
+                SYSTEM_UI_FONT.into()
+            } else {
+                first_installed(&default, MONO_FONT_ALTERNATES, |family| {
+                    family_is_installed(cx, family)
+                })
+            };
             if family != default {
                 tracing::warn!(
                     "Monospace font {default:?} is not installed, using {family:?} instead."
@@ -54,6 +60,51 @@ fn installed_default_mono_font_family(cx: &App) -> SharedString {
         .clone()
 }
 
+/// Whether `family` is installed, answered by resolving it — one lookup —
+/// rather than by enumerating every font on the machine, which costs a
+/// third of a second or more on a desktop with many system fonts and is
+/// paid on the start-up path.
+///
+/// The answer compares resolutions rather than resolved names: `family`
+/// is installed exactly when it and a family that cannot exist resolve to
+/// different fonts, because a family that is not installed resolves to
+/// the same fallback font the missing one does. Comparing names instead
+/// would ask the stub text system of the headless tests for the family of
+/// whatever font registered first, which is whichever family some earlier
+/// code happened to resolve. The comparison is wrong for exactly one
+/// family — the first of GPUI's fallback stack that resolves (Helvetica on
+/// macOS, for instance), which is the missing family's resolution too —
+/// and the probes only ask about the platform's monospace defaults, none
+/// of which is a fallback-stack family.
+///
+/// Resolving panics where no font at all is installed (the web, before the
+/// application adds its own), so the caller guards for that first.
+pub(super) fn family_is_installed(cx: &App, family: &str) -> bool {
+    let text_system = cx.text_system();
+    let installed = text_system.resolve_font(&font(family));
+    let missing = text_system.resolve_font(&font(MISSING_FONT_FAMILY));
+    installed != missing
+}
+
+/// A family nothing installs, so what it resolves to is the text system's
+/// fallback for a missing family.
+const MISSING_FONT_FAMILY: &str = "gpui-kit-font-that-is-not-installed";
+
+/// Whether the text system has no fonts at all: the web, before the
+/// application adds its own, where resolving would panic and there is
+/// nothing to pick anyway. Enumerating the families is cheap there (they
+/// are the application's own embedded fonts); on the desktop it would be
+/// the full system scan the probes exist to avoid, so it is never asked.
+pub(super) fn no_fonts_installed(cx: &App) -> bool {
+    cfg!(target_family = "wasm") && installed_font_names(cx).is_empty()
+}
+
+/// The families installed on the machine, listed once per process.
+///
+/// Enumerating fonts costs around a hundred milliseconds on macOS, so the
+/// desktop probes resolve single families instead
+/// ([`family_is_installed`]); this list is only read where the web
+/// start-up needs to know whether any font exists at all.
 pub(super) fn installed_font_names(cx: &App) -> &'static [String] {
     static NAMES: OnceLock<Vec<String>> = OnceLock::new();
     if let Some(names) = NAMES.get() {
@@ -67,10 +118,16 @@ pub(super) fn installed_font_names(cx: &App) -> &'static [String] {
     NAMES.get_or_init(|| names)
 }
 
-fn first_installed(default: &str, alternates: &[&str], installed: &[String]) -> SharedString {
+/// `default` when it is installed, else the first installed alternate, else
+/// `.SystemUIFont`.
+fn first_installed(
+    default: &str,
+    alternates: &[&str],
+    is_installed: impl Fn(&str) -> bool,
+) -> SharedString {
     std::iter::once(default)
         .chain(alternates.iter().copied())
-        .find(|candidate| installed.iter().any(|name| name == candidate))
+        .find(|candidate| is_installed(candidate))
         .unwrap_or(SYSTEM_UI_FONT)
         .to_string()
         .into()

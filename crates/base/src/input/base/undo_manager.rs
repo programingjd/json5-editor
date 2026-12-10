@@ -2,6 +2,8 @@ use std::ops::Range;
 
 use gpui::SharedString;
 
+use instant::{Duration, Instant};
+
 use super::auto_close::AutoClosedPairs;
 use crate::input::change::Change;
 
@@ -66,6 +68,8 @@ pub(crate) struct UndoManager {
     pending_intent: Option<EditIntent>,
     coalescing_boundary: bool,
     generation: u64,
+    last_changed_at: Option<Instant>,
+    group_interval: Option<Duration>,
 }
 
 impl UndoManager {
@@ -79,9 +83,17 @@ impl UndoManager {
             pending_intent: None,
             coalescing_boundary: false,
             generation: 0,
+            last_changed_at: None,
+            group_interval: None,
         }
     }
 
+    pub(super) fn set_group_interval(&mut self, interval: Duration) {
+        self.group_interval = Some(interval);
+    }
+
+    /// The intent requested for the next recorded change, taken by the edit
+    /// that records it.
     pub(super) fn take_pending_intent(&mut self) -> Option<EditIntent> {
         self.pending_intent.take()
     }
@@ -171,7 +183,12 @@ impl UndoManager {
 
         self.generation = self.generation.wrapping_add(1);
         self.redo_transactions.clear();
+        let group_interval_elapsed = self.group_interval.is_some_and(|interval| {
+            self.last_changed_at
+                .is_some_and(|last_changed_at| last_changed_at.elapsed() > interval)
+        });
         let can_coalesce = !self.coalescing_boundary
+            && !group_interval_elapsed
             && intent != EditIntent::Atomic
             && self.undo_transactions.last().is_some_and(|previous| {
                 previous.intent == intent
@@ -179,6 +196,7 @@ impl UndoManager {
                     && previous.recorded_changes + changes.len() <= MAX_CHANGES_PER_TRANSACTION
                     && is_adjacent_batch(intent, previous.trailing_batch(), &changes)
             });
+        self.last_changed_at = Some(Instant::now());
 
         if can_coalesce {
             let previous = self
@@ -314,6 +332,7 @@ impl UndoManager {
         self.pending = None;
         self.pending_intent = None;
         self.coalescing_boundary = false;
+        self.last_changed_at = None;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -349,6 +368,7 @@ impl UndoManager {
         };
         self.redo_transactions.push(transaction);
         self.coalescing_boundary = true;
+        self.last_changed_at = None;
         Some(replay)
     }
 
@@ -371,6 +391,7 @@ impl UndoManager {
         };
         self.undo_transactions.push(transaction);
         self.coalescing_boundary = true;
+        self.last_changed_at = None;
         Some(replay)
     }
 

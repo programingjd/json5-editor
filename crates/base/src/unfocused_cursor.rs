@@ -9,7 +9,7 @@ use std::cell::Cell;
 
 use gpui::{
     AnyElement, App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, Global,
-    GlobalElementId, Hitbox, InspectorElementId, InteractiveElement, Interactivity, IntoElement,
+    GlobalElementId, Hitbox, InspectorElementId, InteractiveElement, Interactivity,
     LayoutId, MouseExitEvent, MouseMoveEvent, ParentElement, Pixels, Position,
     StatefulInteractiveElement, Style, StyleRefinement, Styled, Window, accesskit,
 };
@@ -82,14 +82,6 @@ fn empty_overlay_layout(window: &mut Window, cx: &mut App) -> LayoutId {
         [],
         cx,
     )
-}
-
-impl IntoElement for UnfocusedCursorLayer {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for UnfocusedCursorLayer {
@@ -168,14 +160,6 @@ impl Element for UnfocusedCursorLayer {
                 set_unfocused_body_cursor("default");
             }
         });
-    }
-}
-
-impl IntoElement for UnfocusedCursorCommitLayer {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -271,16 +255,6 @@ pub trait UnfocusedCursorExt: Element<PrepaintState = Option<Hitbox>> + Styled +
 }
 
 impl<E: Element<PrepaintState = Option<Hitbox>> + Styled> UnfocusedCursorExt for E {}
-
-impl<E: Element<PrepaintState = Option<Hitbox>> + Styled> IntoElement
-    for UnfocusedCursorElement<E>
-{
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
 
 impl<E: Styled> Styled for UnfocusedCursorElement<E> {
     fn style(&mut self) -> &mut StyleRefinement {

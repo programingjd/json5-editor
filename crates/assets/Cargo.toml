@@ -1,6 +1,6 @@
 [package]
 name = "gpui-kit-assets"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
@@ -17,7 +17,7 @@ test-support = ["gpui/test-support"]
 
 [dependencies]
 anyhow = { version = "1.0" }
-gpui = { package = "gpui-pre", version = "=0.3.8" }
+gpui = { package = "gpui-pre", version = "=0.3.16" }
 log = { version = "0.4" }
-reqwest = { package = "gpui-pre-reqwest", version = "0.12", default-features = false }
+reqwest = { package = "gpui-pre-reqwest", version = "=0.12.15", default-features = false }
 wasm-bindgen-futures = "0.4"

@@ -106,14 +106,6 @@ struct RadioGroupScope {
     inner: AnyElement,
 }
 
-impl gpui::IntoElement for RadioGroupScope {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for RadioGroupScope {
     type RequestLayoutState = ();
     type PrepaintState = ();

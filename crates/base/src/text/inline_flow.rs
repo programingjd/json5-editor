@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ops::Range,
     rc::Rc,
     sync::{Arc, Mutex},
@@ -9,16 +9,20 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use gpui::{
     AbsoluteLength, AnyElement, App, AvailableSpace, Bounds, DefiniteLength, Element, ElementId,
     GlobalElementId, Hsla, ImageSource, InspectorElementId, InteractiveElement as _, IntoElement,
-    LayoutId, LineFragment as WrapLineFragment, ObjectFit, Pixels, Refineable as _, ShapedLine,
-    SharedString, Size, StyleRefinement, Styled, StyledImage as _, TextRun, TextStyle, WhiteSpace,
-    Window, img, point, prelude::FluentBuilder as _, px, relative, size,
+    LayoutId, LineFragment as WrapLineFragment, ObjectFit, ParentElement as _, PathBuilder, Pixels,
+    Refineable as _, RenderOnce, ShapedLine, SharedString, Size, StyleRefinement, Styled,
+    StyledImage as _, TextAlign, TextRun, TextStyle, WhiteSpace, Window, canvas, div, img, point,
+    prelude::FluentBuilder as _, px, relative, size,
 };
 
 use super::state::ParagraphRows;
 use crate::text::text_view::{LinkClickHandlerFn, linked_image};
 
 use super::{
-    inline::{Inline, InlineHighlight, InlineState, code_insets, text_runs, text_size_ranges},
+    inline::{
+        Inline, InlineHighlight, InlineState, aligned_row_left, code_insets, text_runs,
+        text_size_ranges,
+    },
     inline_object::{InlineObject, MeasuredInlineObject},
     node::LinkMark,
     range_highlight::RevealAt,
@@ -67,6 +71,8 @@ pub(super) enum InlineFlowItem {
         source: ImageSource,
         link: Option<LinkMark>,
         title: String,
+        /// Shown, after a broken image icon, when the image cannot be loaded.
+        alt: SharedString,
         width: Option<DefiniteLength>,
         height: Option<DefiniteLength>,
     },
@@ -180,11 +186,17 @@ struct InlineFlowTypography {
     text_style: TextStyle,
     rem_size: Pixels,
     line_height: Pixels,
+    /// Line heights and glyph metrics snap to device pixels, so a layout made
+    /// at another scale factor (the window moved to another display) is stale.
+    scale_factor: f32,
 }
 
 #[derive(Default)]
 struct InlineFlowLayout {
     fragments: Vec<PositionedFragment>,
+    /// Each line's number of fragments and the width of its text, laid out
+    /// from the left for `text_align` to move within the flow's bounds.
+    lines: Vec<(usize, Pixels)>,
     empty_lines: Vec<(usize, Bounds<Pixels>)>,
     size: Size<Pixels>,
     wrap_width: Option<Pixels>,
@@ -266,6 +278,7 @@ enum MeasureItem {
     },
     Image {
         source: ImageSource,
+        alt: SharedString,
         width: Option<DefiniteLength>,
         height: Option<DefiniteLength>,
     },
@@ -333,27 +346,25 @@ impl InlineFlow {
         source: &ImageSource,
         link: &Option<LinkMark>,
         _title: &str,
+        alt: &SharedString,
+        text_style: &TextStyle,
+        rem_size: Pixels,
         size: Size<Pixels>,
         link_click_handler: Option<Arc<LinkClickHandlerFn>>,
     ) -> AnyElement {
+        let alt = alt.clone();
+        let text_style = text_style.clone();
         img(source.clone())
             .id(ix)
             .object_fit(ObjectFit::Contain)
             .max_w(relative(1.))
             .w(size.width)
             .h(size.height)
+            .with_fallback(move || broken_image(alt.clone(), &text_style, rem_size))
             .when_some(link.clone(), |this, link| {
                 linked_image(this, link.url, link_click_handler)
             })
             .into_any_element()
-    }
-}
-
-impl IntoElement for InlineFlow {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -388,6 +399,7 @@ impl Element for InlineFlow {
             text_style: window.text_style(),
             rem_size: window.rem_size(),
             line_height: window.line_height(),
+            scale_factor: window.scale_factor(),
         };
         let image_sizes = measure_items
             .iter()
@@ -395,13 +407,16 @@ impl Element for InlineFlow {
             .map(|(ix, item)| match item {
                 MeasureItem::Image {
                     source,
+                    alt,
                     width,
                     height,
                 } => Some(measure_image_size(
                     ix,
                     source,
+                    alt,
                     *width,
                     *height,
+                    &typography.text_style,
                     typography.line_height,
                     typography.rem_size,
                     window,
@@ -484,6 +499,20 @@ impl Element for InlineFlow {
         let typography = request_layout.typography.clone();
         let text_style = &typography.text_style;
         let mut elements = Vec::with_capacity(layout.fragments.len());
+        // Lines are laid out from the left. Like GPUI's text, the flow lines
+        // them up within the width it is given, from its left edge when a
+        // line overflows.
+        let align = text_style.text_align;
+        let line_left =
+            |width: Pixels| aligned_row_left(align, bounds.size.width, width).max(Pixels::ZERO);
+        let fragment_lefts = match align {
+            TextAlign::Left => Vec::new(),
+            _ => layout
+                .lines
+                .iter()
+                .flat_map(|(count, width)| std::iter::repeat_n(line_left(*width), *count))
+                .collect(),
+        };
 
         // A reveal goes to the fragment it starts in. A line break lays out
         // no fragment, so a reveal starting on one, or on an empty line, goes
@@ -518,6 +547,11 @@ impl Element for InlineFlow {
         let paragraph_rows = paragraph_rows(&layout.fragments, bounds);
         let mut text_fragment_count = 0;
         for (fragment_ix, fragment) in layout.fragments.iter().enumerate() {
+            let flow_origin = bounds.origin
+                + point(
+                    fragment_lefts.get(fragment_ix).copied().unwrap_or_default(),
+                    px(0.),
+                );
             match fragment {
                 PositionedFragment::Object {
                     item_ix,
@@ -543,16 +577,13 @@ impl Element for InlineFlow {
                         accessibility_label.clone(),
                         (**object).clone(),
                         selected.clone(),
-                        Bounds::new(
-                            bounds.origin + selection_bounds.origin,
-                            selection_bounds.size,
-                        ),
+                        Bounds::new(flow_origin + selection_bounds.origin, selection_bounds.size),
                         paragraph_rows,
                     )
                     .link(link.clone(), self.link_click_handler.clone())
                     .into_any_element();
                     element.prepaint_as_root(
-                        bounds.origin + *origin,
+                        flow_origin + *origin,
                         size(
                             AvailableSpace::Definite(object_size.width),
                             AvailableSpace::Definite(object_size.height),
@@ -597,7 +628,7 @@ impl Element for InlineFlow {
                     let insets = code_insets(highlights, font_size, window.rem_size());
                     let background = code_background
                         .as_ref()
-                        .map(|code| code.clone().offset(bounds.origin));
+                        .map(|code| code.clone().offset(flow_origin));
                     // The fragment's typography: the flow's style at the
                     // fragment's size, on one line. Fragments are already
                     // wrapped, so this leaf must not wrap independently.
@@ -606,6 +637,7 @@ impl Element for InlineFlow {
                     fragment_style.line_height =
                         (fragment_size.height - insets.top - insets.bottom).into();
                     fragment_style.white_space = WhiteSpace::Nowrap;
+                    fragment_style.text_align = TextAlign::Left;
                     let element = Inline::new(
                         state,
                         links.clone(),
@@ -632,7 +664,7 @@ impl Element for InlineFlow {
                             size(bounds.size.width, selection_bounds.size.height),
                         ))
                         .paragraph_rows(paragraph_rows)
-                        .paint_origin(bounds.origin + origin + point(insets.left, insets.top))
+                        .paint_origin(flow_origin + origin + point(insets.left, insets.top))
                         .into_any_element();
                     // The `Inline` is its own layout root, with no box around
                     // it: its text measures with the window's text style, so
@@ -642,7 +674,7 @@ impl Element for InlineFlow {
                             Some(fragment_style.subtract(&Default::default())),
                             |window| {
                                 element.prepaint_as_root(
-                                    bounds.origin + origin + point(insets.left, insets.top),
+                                    flow_origin + origin + point(insets.left, insets.top),
                                     size(
                                         AvailableSpace::Definite(
                                             fragment_size.width - insets.left - insets.right,
@@ -672,6 +704,7 @@ impl Element for InlineFlow {
                         source,
                         link,
                         title,
+                        alt,
                         ..
                     } = &self.items[*item_ix]
                     else {
@@ -683,11 +716,14 @@ impl Element for InlineFlow {
                         source,
                         link,
                         title.as_str(),
+                        alt,
+                        text_style,
+                        window.rem_size(),
                         fragment_size,
                         self.link_click_handler.clone(),
                     );
                     element.prepaint_as_root(
-                        bounds.origin + origin,
+                        flow_origin + origin,
                         size(
                             AvailableSpace::Definite(fragment_size.width),
                             AvailableSpace::Definite(fragment_size.height),
@@ -787,11 +823,13 @@ impl From<&InlineFlowItem> for MeasureItem {
             },
             InlineFlowItem::Image {
                 source,
+                alt,
                 width,
                 height,
                 ..
             } => MeasureItem::Image {
                 source: source.clone(),
+                alt: alt.clone(),
                 width: *width,
                 height: *height,
             },
@@ -832,13 +870,16 @@ impl MeasureItem {
                     && (Arc::ptr_eq(highlights, other_highlights) || highlights == other_highlights)
             }
             (
-                MeasureItem::Image { width, height, .. },
                 MeasureItem::Image {
+                    alt, width, height, ..
+                },
+                MeasureItem::Image {
+                    alt: other_alt,
                     width: other_width,
                     height: other_height,
                     ..
                 },
-            ) => width == other_width && height == other_height,
+            ) => alt == other_alt && width == other_width && height == other_height,
             _ => false,
         }
     }
@@ -853,19 +894,23 @@ pub(super) fn intrinsic_width(
     let items = items.iter().map(MeasureItem::from).collect::<Vec<_>>();
     let line_height = window.line_height();
     let rem_size = window.rem_size();
+    let text_style = window.text_style();
     let images = items
         .iter()
         .enumerate()
         .map(|(ix, item)| match item {
             MeasureItem::Image {
                 source,
+                alt,
                 width,
                 height,
             } => Some(measure_image_size(
                 ix,
                 source,
+                alt,
                 *width,
                 *height,
+                &text_style,
                 line_height,
                 rem_size,
                 window,
@@ -874,7 +919,7 @@ pub(super) fn intrinsic_width(
             _ => None,
         })
         .collect::<Vec<_>>();
-    layout_flow(&items, &images, &window.text_style(), None, window, cx)
+    layout_flow(&items, &images, &text_style, None, window, cx)
         .size
         .width
 }
@@ -991,6 +1036,7 @@ fn layout_measured_flow(
         window,
     );
     let mut fragments = Vec::new();
+    let mut lines = Vec::with_capacity(line_ranges.len());
     let mut empty_lines = Vec::new();
     let mut max_width = Pixels::ZERO;
     let mut y = Pixels::ZERO;
@@ -1045,7 +1091,7 @@ fn layout_measured_flow(
                         let segment_font_size = font_size * *scale;
                         let shaped_line =
                             shape_line(subtext.clone(), segment_font_size, &runs, window);
-                        let is_code = highlights.iter().any(|(_, h)| h.font_size_scale.is_some());
+                        let is_code = highlights.iter().any(|(_, h)| h.code_style.is_some());
                         let insets = code_insets(&highlights, segment_font_size, window.rem_size());
                         let width = shaped_line.width() + insets.left + insets.right;
                         // Measure the run by its glyph box. The body strut already
@@ -1144,6 +1190,7 @@ fn layout_measured_flow(
                 ),
             ));
         }
+        lines.push((line_fragments.len(), line_width));
         let mut x = Pixels::ZERO;
         for mut fragment in line_fragments {
             // Give a text run's glyph box equal leading on both sides, as
@@ -1159,7 +1206,19 @@ fn layout_measured_flow(
             };
             fragment.size.height += leading * 2.;
             fragment.baseline += leading;
-            let origin = point(x, y + line_ascent - fragment.baseline);
+            let baseline_shift = match &fragment.kind {
+                LineFragmentKind::Text {
+                    font_size,
+                    highlights,
+                    ..
+                } => highlights
+                    .iter()
+                    .find_map(|(_, highlight)| highlight.baseline_shift_em)
+                    .map(|em| *font_size * em)
+                    .unwrap_or(Pixels::ZERO),
+                _ => Pixels::ZERO,
+            };
+            let origin = point(x, y + line_ascent - fragment.baseline - baseline_shift);
             let selection_bounds = Bounds::new(
                 point(x, y),
                 size(fragment.size.width, line_ascent + line_descent),
@@ -1206,6 +1265,7 @@ fn layout_measured_flow(
 
     InlineFlowLayout {
         fragments,
+        lines,
         empty_lines,
         size: size(max_width, y),
         wrap_width,
@@ -1556,7 +1616,7 @@ fn line_ranges(
                 }
             }
             if end > start && end < hard_line.end {
-                end += hanging_len(flow, end, hard_line.end);
+                end += hanging_len(flow, &fragments, hard_line.start, end, hard_line.end);
             }
             ranges.push(start..end);
             start = end;
@@ -1570,14 +1630,28 @@ fn line_ranges(
     ranges
 }
 
-fn hanging_len(flow: &FlowItems, ix: usize, end: usize) -> usize {
-    let Some((_, MeasureItem::Text { text, .. }, item)) = flow.over(&(ix..end)).next() else {
+fn hanging_len(
+    flow: &FlowItems,
+    fragments: &WrapFragments<'_>,
+    hard_line_start: usize,
+    ix: usize,
+    end: usize,
+) -> usize {
+    let Some((_, MeasureItem::Text { .. }, item)) = flow.over(&(ix..end)).next() else {
         return 0;
     };
     if ix == item.start {
         return 0;
     }
-    let rest = &text[ix - item.start..end.min(item.end) - item.start];
+    // The wrapper may report a boundary inside a multi-byte character
+    // (#4306); nothing can hang there, so keep the break as it is.
+    let Some(rest) = fragments.text_at(ix - hard_line_start) else {
+        return 0;
+    };
+    let rest_len = end.min(item.end).saturating_sub(ix);
+    let Some(rest) = rest.get(..rest.len().min(rest_len)) else {
+        return 0;
+    };
     let marks: usize = rest
         .chars()
         .take(2)
@@ -1658,6 +1732,26 @@ impl<'a> WrapFragments<'a> {
             input: Vec::new(),
             untrimmed: None,
         }
+    }
+
+    /// Returns the remaining text slice starting at `offset` (an offset in the
+    /// hard line at or after the current line start) if `offset` lies inside a
+    /// text wrap fragment. Returns `None` when `offset` falls on or inside an
+    /// atomic element fragment (such as an inline-code span or image), so
+    /// `hanging_len` never splits an element or desynchronizes `ix_start`.
+    fn text_at(&self, offset: usize) -> Option<&'a str> {
+        let mut frag_start = self.ix_start;
+        for fragment in &self.fragments[self.ix..] {
+            let len = fragment_len(fragment);
+            if frag_start + len > offset {
+                return match *fragment {
+                    WrapLineFragment::Text { text } => text.get(offset.checked_sub(frag_start)?..),
+                    WrapLineFragment::Element { .. } => None,
+                };
+            }
+            frag_start += len;
+        }
+        None
     }
 
     /// Starts the next line at `start`, an offset in the hard line. Lines
@@ -2060,19 +2154,41 @@ fn push_text_wrap_fragments<'a>(
 fn measure_image_size(
     ix: usize,
     source: &ImageSource,
+    alt: &str,
     width: Option<DefiniteLength>,
     height: Option<DefiniteLength>,
+    text_style: &TextStyle,
     line_height: Pixels,
     rem_size: Pixels,
     window: &mut Window,
     cx: &mut App,
 ) -> Size<Pixels> {
-    let intrinsic_size = if width.is_some() && height.is_some() {
-        None
+    let intrinsic = if width.is_some() && height.is_some() {
+        IntrinsicImage::Pending
     } else {
         intrinsic_image_size(ix, source, width, height, window, cx)
     };
-    image_size(width, height, intrinsic_size, line_height, rem_size)
+    match intrinsic {
+        // Like a browser, an image that cannot be had and has no size of its
+        // own takes the room of its broken image icon and alt text.
+        IntrinsicImage::Failed if width.is_none() && height.is_none() => {
+            broken_image_size(alt, text_style, line_height, rem_size, window)
+        }
+        IntrinsicImage::Loaded(size) => {
+            image_size(width, height, Some(size), line_height, rem_size)
+        }
+        IntrinsicImage::Pending | IntrinsicImage::Failed => {
+            image_size(width, height, None, line_height, rem_size)
+        }
+    }
+}
+
+/// What an image's loader has for it so far.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum IntrinsicImage {
+    Loaded(Size<Pixels>),
+    Pending,
+    Failed,
 }
 
 fn intrinsic_image_size(
@@ -2082,20 +2198,141 @@ fn intrinsic_image_size(
     height: Option<DefiniteLength>,
     window: &mut Window,
     cx: &mut App,
-) -> Option<Size<Pixels>> {
+) -> IntrinsicImage {
+    // GPUI only tells an element its image failed by laying out its
+    // fallback, so the fallback records it.
+    let failed = Rc::new(Cell::new(false));
     let mut element = img(source.clone())
         .id(ix)
         .object_fit(ObjectFit::Contain)
         .max_w(relative(1.))
         .when_some(width, |this, width| this.w(width))
         .when_some(height, |this, height| this.h(height))
+        .with_fallback({
+            let failed = failed.clone();
+            move || {
+                failed.set(true);
+                gpui::Empty.into_any_element()
+            }
+        })
         .into_any_element();
     let measured_size = element.layout_as_root(AvailableSpace::min_size(), window, cx);
 
-    if measured_size.width <= Pixels::ZERO || measured_size.height <= Pixels::ZERO {
-        None
+    if failed.get() {
+        IntrinsicImage::Failed
+    } else if measured_size.width <= Pixels::ZERO || measured_size.height <= Pixels::ZERO {
+        IntrinsicImage::Pending
     } else {
-        Some(measured_size)
+        IntrinsicImage::Loaded(measured_size)
+    }
+}
+
+/// The side of the broken image icon and the gap after it, at `font_size`.
+fn broken_image_metrics(font_size: Pixels) -> (Pixels, Pixels) {
+    (font_size.max(px(1.)), font_size * 0.25)
+}
+
+/// The room a broken image takes in a line: its icon, then its alt text in
+/// the flow's typography, one line high.
+pub(super) fn broken_image_size(
+    alt: &str,
+    text_style: &TextStyle,
+    line_height: Pixels,
+    rem_size: Pixels,
+    window: &mut Window,
+) -> Size<Pixels> {
+    let font_size = text_style.font_size.to_pixels(rem_size);
+    let (icon, gap) = broken_image_metrics(font_size);
+    let mut width = icon;
+    if !alt.is_empty() {
+        let alt = SharedString::from(alt.to_string());
+        let run = text_style.to_run(alt.len());
+        width += gap + shape_line(alt, font_size, &[run], window).width;
+    }
+    size(width.ceil(), line_height.max(icon))
+}
+
+/// A broken image for a block of its own, outside a flow: the icon and alt
+/// text of [`broken_image`], in the typography it is laid out in.
+///
+/// An `Img` fallback is built without a window, so the text style is read
+/// when the placeholder is laid out, where the block's style is in effect.
+#[derive(IntoElement)]
+pub(super) struct BrokenImage {
+    alt: SharedString,
+}
+
+impl BrokenImage {
+    pub(super) fn new(alt: SharedString) -> Self {
+        Self { alt }
+    }
+}
+
+impl RenderOnce for BrokenImage {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let text_style = window.text_style();
+        let rem_size = window.rem_size();
+        let line_height = window.line_height();
+        let size = broken_image_size(&self.alt, &text_style, line_height, rem_size, window);
+        div()
+            .w(size.width)
+            .max_w_full()
+            .h(size.height)
+            .child(broken_image(self.alt, &text_style, rem_size))
+    }
+}
+
+/// What an image that cannot be loaded shows in its place: a broken image
+/// icon and its alt text, like a browser.
+fn broken_image(alt: SharedString, text_style: &TextStyle, rem_size: Pixels) -> AnyElement {
+    let color = text_style.color;
+    let mut style = text_style.clone();
+    style.white_space = WhiteSpace::Nowrap;
+    let (icon, gap) = broken_image_metrics(style.font_size.to_pixels(rem_size));
+    let mut element = div()
+        .size_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gap)
+        .overflow_hidden()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| paint_broken_image_icon(bounds, color, window),
+            )
+            .flex_none()
+            .size(icon),
+        )
+        .when(!alt.is_empty(), |this| {
+            this.child(div().flex_none().child(alt))
+        });
+    element.style().text = style.subtract(&Default::default());
+    element.into_any_element()
+}
+
+/// A picture frame crossed out, in `color`, filling the square `bounds`.
+fn paint_broken_image_icon(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+    let side = bounds.size.width.min(bounds.size.height);
+    let stroke = (side / 12.).max(px(1.));
+    let inset = side * 0.125;
+    let at = |x: f32, y: f32| {
+        point(
+            bounds.origin.x + inset + (side - inset * 2.) * x,
+            bounds.origin.y + inset + (side - inset * 2.) * y,
+        )
+    };
+    let mut builder = PathBuilder::stroke(stroke);
+    builder.add_polygon(&[at(0., 0.), at(1., 0.), at(1., 1.), at(0., 1.)], true);
+    // The landscape inside the frame.
+    builder.add_polygon(
+        &[at(0., 0.8), at(0.35, 0.45), at(0.6, 0.7), at(1., 0.4)],
+        false,
+    );
+    builder.move_to(at(-0.1, -0.1));
+    builder.line_to(at(1.1, 1.1));
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color.opacity(0.75));
     }
 }
 

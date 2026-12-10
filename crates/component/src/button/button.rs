@@ -9,7 +9,7 @@ use crate::{
     button::Caret,
     h_flex,
     spinner::Spinner,
-    styled::{FocusLine, focus_style},
+    styled::{FocusLine, focus_style, is_focus_visible},
     tooltip::{ManagedTooltipExt as _, Tooltip},
 };
 use gpui::{
@@ -564,7 +564,7 @@ impl RenderOnce for Button {
             .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
             .read(cx)
             .clone();
-        let is_focused = focus_handle.is_focused(window);
+        let focus_visible = is_focus_visible(&focus_handle, window);
 
         let rounding = match self.rounded {
             ButtonRounded::Small => cx.theme().radius * 0.5,
@@ -829,7 +829,7 @@ impl RenderOnce for Button {
                 this
             }
         })
-        .when(is_focused && self.focus_ring_enabled, |this| {
+        .when(focus_visible && self.focus_ring_enabled, |this| {
             focus_style(this, focus_line, window, cx)
         })
     }
