@@ -8,6 +8,8 @@ Fixed the cursor position reset after Reformat or Convert to JSON
 
 Fixed the cursors when the tab is not focused
 
+Merged upstream GPUI Kit fixes and improvements from 0.12.0 to 0.13.0
+
 ## Version 0.1.4
 
 ### Fixes
