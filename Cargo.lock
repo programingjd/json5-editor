@@ -1545,6 +1545,8 @@ dependencies = [
 name = "gpui-json5-processor"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
+ "regex",
  "serde",
  "serde_json",
  "tree-sitter",

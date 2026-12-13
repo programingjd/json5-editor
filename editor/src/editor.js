@@ -64,10 +64,26 @@ export async function startEditor({ initialDocument = null } = {}) {
   ]);
   const assetsReady = performance.now();
   let startupDocument = hostedDocument;
-  const indicators = createProcessingIndicators(() => documents.abortOpen({ download: true }));
+  const indicators = createProcessingIndicators(
+    () => documents.abortOpen({ download: true }),
+    () => documents.cancelAction(),
+  );
   const documents = new DocumentClient(wasm, download, reportEditorError, {
     onLoading: indicators.loading,
     onParsing: indicators.parsing,
+    onAction: indicators.action,
+    onActionDone: (result) => {
+      wasm.finish_document_action(
+        result.revision ?? 0,
+        !!result.changed,
+        !!result.cancelled,
+        result.preparedId ?? 0,
+        !!result.hasSelection,
+        result.selectionStart ?? 0,
+        result.selectionEnd ?? 0,
+        result.error ?? '',
+      );
+    },
     onSaved: (name) => wasm.finish_save(name, ''),
     onSaveError: (error) => wasm.finish_save('', String(error)),
     onConverted: (revision, content, error = '') => {
@@ -115,6 +131,9 @@ export async function startEditor({ initialDocument = null } = {}) {
   window.addEventListener('gpui-json5-convert', () => {
     indicators.converting(true);
     documents.convertToJson();
+  });
+  window.addEventListener('gpui-json5-action', ({ detail }) => {
+    documents.runAction(detail);
   });
 
   let canvasHovered = false;

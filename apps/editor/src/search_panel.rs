@@ -14,13 +14,24 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, relative,
 };
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
+
+pub(super) struct ReplaceAllRequest {
+    pub(super) query: String,
+    pub(super) replacement: String,
+    pub(super) case_insensitive: bool,
+    pub(super) regex_mode: bool,
+    pub(super) preserve_case: bool,
+}
+
+type ReplaceAllHandler = Rc<dyn Fn(ReplaceAllRequest, &mut Window, &mut App)>;
 
 pub(super) struct EditorSearchPanel {
     editor: Entity<EditorState>,
     focus_handle: FocusHandle,
     input: Entity<TextareaState>,
     replacement: Entity<TextareaState>,
+    on_replace_all: Option<ReplaceAllHandler>,
     visible: bool,
     allow_replace: bool,
     replace_expanded: bool,
@@ -65,6 +76,7 @@ impl EditorSearchPanel {
             focus_handle,
             input: input.clone(),
             replacement: replacement.clone(),
+            on_replace_all: None,
             visible: false,
             allow_replace,
             replace_expanded: false,
@@ -237,10 +249,56 @@ impl EditorSearchPanel {
         });
     }
 
+    pub(super) fn set_replace_all_handler(
+        &mut self,
+        handler: impl Fn(ReplaceAllRequest, &mut Window, &mut App) + 'static,
+    ) {
+        self.on_replace_all = Some(Rc::new(handler));
+    }
+
+    pub(super) fn focus_replacement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.visible && self.replace_expanded {
+            self.replacement
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.editor
+                .update(cx, |editor, cx| editor.focus(window, cx));
+        }
+    }
+
+    pub(super) fn reveal_current_match(&mut self, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| Self::reveal_current(editor, cx));
+    }
+
     fn replace(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.remember_history(false, cx);
         self.remember_history(true, cx);
         let replacement = field_value(self.replacement.read(cx));
+        if all
+            && let Some(handler) = self.on_replace_all.clone()
+        {
+            let query = field_value(self.input.read(cx));
+            if query.is_empty()
+                || self.regex_error.is_some()
+                || self.total_matches == 0
+                || !self.editor.read(cx).is_replaceable()
+            {
+                return;
+            }
+            handler(
+                ReplaceAllRequest {
+                    query: query.to_string(),
+                    replacement: replacement.to_string(),
+                    case_insensitive: !self.case_sensitive,
+                    regex_mode: self.regex_mode,
+                    preserve_case: self.preserve_case,
+                },
+                window,
+                cx,
+            );
+            return;
+        }
         self.editor.update(cx, |editor, cx| {
             if all {
                 editor.replace_all_search_matches(replacement.as_ref(), window, cx);

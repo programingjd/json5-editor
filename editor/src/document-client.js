@@ -10,11 +10,14 @@ export class DocumentClient {
     this.onSaved = options.onSaved ?? (() => {});
     this.onSaveError = options.onSaveError ?? this.reportError;
     this.onConverted = options.onConverted ?? (() => {});
+    this.onAction = options.onAction ?? (() => {});
+    this.onActionDone = options.onActionDone ?? (() => {});
     this.yieldToBrowser = options.yieldToBrowser ?? yieldToBrowser;
     this.newWorker = options.createWorker ?? (() =>
       new Worker(new URL('./document-worker.js', import.meta.url), { type: 'module' }));
     this.worker = null;
     this.pendingLoad = null;
+    this.pendingAction = null;
     this.originalDocument = null;
     this.active = 0;
     this.nextId = 0;
@@ -50,6 +53,7 @@ export class DocumentClient {
 
   openStream(stream) {
     if (this.active) throw new Error('A response stream can only be the startup document');
+    this.cancelAction();
     this.abortOpen();
     if (!this.wasm.begin_streaming_document(stream.name)) throw new Error('The editor is not ready for the response');
     const id = ++this.nextId;
@@ -122,6 +126,7 @@ export class DocumentClient {
   }
 
   open(document) {
+    this.cancelAction();
     this.abortOpen();
     const id = ++this.nextId;
     const worker = this.createWorker();
@@ -216,6 +221,146 @@ export class DocumentClient {
     if (!this.conversionPending) return;
     this.conversionPending = false;
     this.onConverted(revision, content, error);
+  }
+
+  runAction(request) {
+    if (this.pendingAction || this.pendingLoad) {
+      queueMicrotask(() => this.onActionDone({
+        kind: request.kind,
+        revision: request.revision ?? this.revision,
+        changed: false,
+        cancelled: false,
+        error: 'Another operation is already in progress',
+      }));
+      return;
+    }
+    const id = ++this.nextId;
+    const worker = this.newWorker();
+    const action = {
+      id,
+      kind: request.kind,
+      revision: request.revision ?? this.revision,
+      worker,
+      preparing: false,
+    };
+    this.pendingAction = action;
+    this.onAction({ kind: action.kind, stage: 'processing', abortable: true });
+    worker.onmessage = ({ data }) => this.receiveAction(data, action);
+    worker.onerror = (event) => {
+      if (this.pendingAction !== action) return;
+      this.finishAction(action, { error: `Document worker failed: ${event.message}` });
+    };
+    try {
+      const raw = request.bytes instanceof Uint8Array
+        ? request.bytes
+        : new TextEncoder().encode(request.text ?? '');
+      const bytes = raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength
+        ? raw
+        : new Uint8Array(raw);
+      worker.postMessage(
+        { type: 'action', id, ...request, bytes },
+        [bytes.buffer],
+      );
+    } catch (error) {
+      this.finishAction(action, { error: error?.message ?? String(error) });
+    }
+  }
+
+  cancelAction() {
+    const action = this.pendingAction;
+    if (!action) return false;
+    this.pendingAction = null;
+    action.worker.terminate();
+    if (action.preparing) {
+      this.wasm.cancel_json5_file_preparation(action.id);
+    }
+    this.onAction(null);
+    this.onActionDone({
+      kind: action.kind,
+      revision: action.revision,
+      changed: false,
+      cancelled: true,
+      error: '',
+    });
+    return true;
+  }
+
+  finishAction(action, {
+    changed = false,
+    cancelled = false,
+    error = '',
+    preparedId = 0,
+    hasSelection = false,
+    selectionStart = 0,
+    selectionEnd = 0,
+  } = {}) {
+    if (this.pendingAction !== action) return;
+    this.pendingAction = null;
+    action.worker.terminate();
+    if (action.preparing && !preparedId) {
+      this.wasm.cancel_json5_file_preparation(action.id);
+    }
+    this.onAction(null);
+    this.onActionDone({
+      kind: action.kind,
+      revision: action.revision,
+      changed,
+      cancelled,
+      error,
+      preparedId,
+      hasSelection,
+      selectionStart,
+      selectionEnd,
+    });
+  }
+
+  receiveAction(data, action) {
+    if (this.pendingAction !== action || data.id !== action.id) return;
+    action.worker.terminate();
+    if (data.type === 'error') {
+      this.finishAction(action, { error: data.message });
+      return;
+    }
+    if (data.type !== 'action-result') return;
+    if (!data.changed) {
+      this.finishAction(action, { changed: false });
+      return;
+    }
+    void this.installActionResult(action, data).catch(error => {
+      if (this.pendingAction !== action) return;
+      this.finishAction(action, { error: error?.message ?? String(error) });
+    });
+  }
+
+  async installActionResult(action, data) {
+    await this.yieldToBrowser();
+    if (this.pendingAction !== action) return;
+    const prepared = this.wasm.prepare_json5_file_bytes
+      ? this.wasm.prepare_json5_file_bytes(action.id, data.contentBytes)
+      : this.wasm.prepare_json5_file(action.id, new TextDecoder().decode(data.contentBytes));
+    if (!prepared) {
+      throw new Error('The editor could not prepare the document update');
+    }
+    action.preparing = true;
+    while (this.pendingAction === action) {
+      const progress = this.wasm.advance_json5_file_preparation(action.id);
+      if (progress < 0) throw new Error('Document preparation is unavailable');
+      if (progress === 1) {
+        await this.yieldToBrowser();
+        if (this.pendingAction !== action) return;
+        if (this.wasm.advance_json5_file_preparation(action.id) === 1) break;
+      }
+      await this.yieldToBrowser();
+    }
+    if (this.pendingAction !== action) return;
+    this.onAction({ kind: action.kind, stage: 'installing', abortable: false });
+    this.finishAction(action, {
+      changed: true,
+      preparedId: action.id,
+      hasSelection: data.hasSelection,
+      selectionStart: data.selectionStart,
+      selectionEnd: data.selectionEnd,
+    });
   }
 
   flush() {

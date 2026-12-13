@@ -1,4 +1,7 @@
-import init, { DocumentProcessor } from './worker-wasm/gpui_json5_processor.js';
+import init, {
+  DocumentProcessor, transform_convert_to_json, transform_indent, transform_repair,
+  transform_replace_all,
+} from './worker-wasm/gpui_json5_processor.js';
 import { receiveResponse } from './response-stream.js';
 import { StreamPreviewBudget } from './stream-preview-budget.js';
 
@@ -97,6 +100,59 @@ async function process(message) {
     sendSyntax('opened', id, 0, result, { name: message.name, viewBytes,
       original,
       elapsed: performance.now() - start }, [viewBytes.buffer]);
+    return;
+  }
+  if (type === 'action') {
+    let result;
+    if (message.kind === 'repair') {
+      result = transform_repair(message.bytes);
+    } else if (message.kind === 'indent') {
+      result = transform_indent(
+        message.bytes,
+        message.width ?? 2,
+        message.selectionStart ?? 0,
+        message.selectionEnd ?? 0,
+      );
+    } else if (message.kind === 'convert') {
+      result = transform_convert_to_json(
+        message.bytes,
+        message.selectionStart ?? 0,
+        message.selectionEnd ?? 0,
+      );
+    } else if (message.kind === 'replace-all') {
+      result = transform_replace_all(
+        message.bytes,
+        message.query ?? '',
+        message.replacement ?? '',
+        !!message.caseInsensitive,
+        !!message.regexMode,
+        !!message.preserveCase,
+      );
+    } else {
+      throw new Error(`Unknown document action: ${message.kind}`);
+    }
+    const changed = result.changed();
+    const contentBytes = changed ? result.content_bytes() : new Uint8Array(0);
+    const hasSelection = result.has_selection();
+    const selectionStart = result.selection_start();
+    const selectionEnd = result.selection_end();
+    const matchCount = result.match_count();
+    result.free();
+    self.postMessage(
+      {
+        type: 'action-result',
+        id,
+        kind: message.kind,
+        revision: message.revision,
+        changed,
+        contentBytes,
+        hasSelection,
+        selectionStart,
+        selectionEnd,
+        matchCount,
+      },
+      [contentBytes.buffer],
+    );
     return;
   }
   if (type === 'release') { release(id); return; }

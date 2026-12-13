@@ -1872,7 +1872,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.emit(InputEvent::Change);
     }
 
-    fn full_input_edit(old_text: &Rope, new_text: &Rope) -> InputEdit {
+    pub(super) fn full_input_edit(old_text: &Rope, new_text: &Rope) -> InputEdit {
         InputEdit {
             start_byte: 0,
             old_end_byte: old_text.len(),
@@ -3643,7 +3643,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             && !new_text.contains(['\n', '\r'])
     }
 
-    fn push_history(
+    pub(super) fn push_history(
         &mut self,
         text: &Rope,
         range: &Range<usize>,

@@ -4,6 +4,8 @@ use wasm_bindgen::prelude::*;
 
 #[path = "../../apps/editor/src/json5_format.rs"]
 mod json5_format;
+#[path = "../../apps/editor/src/json5_repair.rs"]
+mod json5_repair;
 mod json_conversion;
 mod parser;
 mod stream_preview;
@@ -159,6 +161,269 @@ impl SyntaxResult {
     pub fn diagnostics(&mut self) -> String {
         std::mem::take(&mut self.diagnostics)
     }
+}
+
+#[wasm_bindgen]
+pub struct TransformResult {
+    changed: bool,
+    content_bytes: Vec<u8>,
+    has_selection: bool,
+    selection_start: usize,
+    selection_end: usize,
+    match_count: usize,
+}
+
+#[wasm_bindgen]
+impl TransformResult {
+    pub fn changed(&self) -> bool {
+        self.changed
+    }
+
+    pub fn content_bytes(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.content_bytes)
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.has_selection
+    }
+
+    pub fn selection_start(&self) -> usize {
+        self.selection_start
+    }
+
+    pub fn selection_end(&self) -> usize {
+        self.selection_end
+    }
+
+    pub fn match_count(&self) -> usize {
+        self.match_count
+    }
+}
+
+fn decode_utf8(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
+}
+
+#[wasm_bindgen]
+pub fn transform_repair(bytes: Vec<u8>) -> TransformResult {
+    let source = decode_utf8(bytes);
+    let repaired = json5_repair::repair(&source);
+    if repaired == source {
+        TransformResult {
+            changed: false,
+            content_bytes: Vec::new(),
+            has_selection: false,
+            selection_start: 0,
+            selection_end: 0,
+            match_count: 0,
+        }
+    } else {
+        TransformResult {
+            changed: true,
+            content_bytes: repaired.into_bytes(),
+            has_selection: false,
+            selection_start: 0,
+            selection_end: 0,
+            match_count: 0,
+        }
+    }
+}
+
+#[wasm_bindgen]
+pub fn transform_indent(
+    bytes: Vec<u8>,
+    width: usize,
+    selection_start: usize,
+    selection_end: usize,
+) -> TransformResult {
+    let source = decode_utf8(bytes);
+    let start = selection_start.min(source.len());
+    let end = selection_end.min(source.len()).max(start);
+    let (formatted, mapped) =
+        json5_format::auto_indent_with_selection(&source, width, start..end);
+    if formatted == source {
+        TransformResult {
+            changed: false,
+            content_bytes: Vec::new(),
+            has_selection: false,
+            selection_start: mapped.start,
+            selection_end: mapped.end,
+            match_count: 0,
+        }
+    } else {
+        TransformResult {
+            changed: true,
+            content_bytes: formatted.into_bytes(),
+            has_selection: true,
+            selection_start: mapped.start,
+            selection_end: mapped.end,
+            match_count: 0,
+        }
+    }
+}
+
+#[wasm_bindgen]
+pub fn transform_convert_to_json(
+    bytes: Vec<u8>,
+    selection_start: usize,
+    selection_end: usize,
+) -> Result<TransformResult, JsValue> {
+    let source = decode_utf8(bytes);
+    let mut parser =
+        parser::DocumentParser::new().map_err(|error| JsValue::from_str(&error))?;
+    let content = parser
+        .convert_to_json(&source, &source, false)
+        .map_err(|error| JsValue::from_str(&error))?;
+    if content == source {
+        return Ok(TransformResult {
+            changed: false,
+            content_bytes: Vec::new(),
+            has_selection: false,
+            selection_start,
+            selection_end,
+            match_count: 0,
+        });
+    }
+    let start = selection_start.min(source.len());
+    let end = selection_end.min(source.len()).max(start);
+    let mapped = json5_format::map_json5_to_json_selection(&source, &content, start..end);
+    Ok(TransformResult {
+        changed: true,
+        content_bytes: content.into_bytes(),
+        has_selection: true,
+        selection_start: mapped.start,
+        selection_end: mapped.end,
+        match_count: 0,
+    })
+}
+
+fn preserve_match_case(matched: &str, replacement: String) -> String {
+    let mut letters = matched
+        .chars()
+        .filter(|c| c.is_uppercase() || c.is_lowercase());
+    let Some(first) = letters.next() else {
+        return replacement;
+    };
+    if first.is_lowercase() && letters.clone().all(char::is_lowercase) {
+        replacement.to_lowercase()
+    } else if first.is_uppercase() && letters.clone().all(char::is_uppercase) {
+        replacement.to_uppercase()
+    } else if first.is_uppercase() && letters.all(char::is_lowercase) {
+        let lower = replacement.to_lowercase();
+        let Some((offset, letter)) = lower.char_indices().find(|(_, c)| c.is_lowercase()) else {
+            return lower;
+        };
+        format!(
+            "{}{}{}",
+            &lower[..offset],
+            letter.to_uppercase(),
+            &lower[offset + letter.len_utf8()..]
+        )
+    } else {
+        replacement
+    }
+}
+
+#[wasm_bindgen]
+pub fn transform_replace_all(
+    bytes: Vec<u8>,
+    query: &str,
+    replacement: &str,
+    case_insensitive: bool,
+    regex_mode: bool,
+    preserve_case: bool,
+) -> Result<TransformResult, JsValue> {
+    if query.is_empty() {
+        return Ok(TransformResult {
+            changed: false,
+            content_bytes: Vec::new(),
+            has_selection: false,
+            selection_start: 0,
+            selection_end: 0,
+            match_count: 0,
+        });
+    }
+    let source = decode_utf8(bytes);
+    let mut output = String::with_capacity(source.len());
+    let mut last = 0usize;
+    let mut match_count = 0usize;
+
+    if regex_mode {
+        let re = regex::RegexBuilder::new(query)
+            .case_insensitive(case_insensitive)
+            .multi_line(true)
+            .build()
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let mut expanded = String::new();
+        for captures in re.captures_iter(&source) {
+            let Some(matched) = captures.get(0) else {
+                continue;
+            };
+            output.push_str(&source[last..matched.start()]);
+            expanded.clear();
+            captures.expand(replacement, &mut expanded);
+            if preserve_case {
+                let cased = preserve_match_case(matched.as_str(), std::mem::take(&mut expanded));
+                output.push_str(&cased);
+            } else {
+                output.push_str(&expanded);
+            }
+            last = matched.end();
+            match_count += 1;
+        }
+    } else {
+        let matcher = aho_corasick::AhoCorasickBuilder::new()
+            .ascii_case_insensitive(case_insensitive)
+            .build([query])
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        for matched in matcher.find_iter(&source) {
+            output.push_str(&source[last..matched.start()]);
+            if preserve_case {
+                let cased = preserve_match_case(
+                    &source[matched.start()..matched.end()],
+                    replacement.to_owned(),
+                );
+                output.push_str(&cased);
+            } else {
+                output.push_str(replacement);
+            }
+            last = matched.end();
+            match_count += 1;
+        }
+    }
+
+    if match_count == 0 {
+        return Ok(TransformResult {
+            changed: false,
+            content_bytes: Vec::new(),
+            has_selection: false,
+            selection_start: 0,
+            selection_end: 0,
+            match_count: 0,
+        });
+    }
+    output.push_str(&source[last..]);
+    if output == source {
+        return Ok(TransformResult {
+            changed: false,
+            content_bytes: Vec::new(),
+            has_selection: false,
+            selection_start: 0,
+            selection_end: 0,
+            match_count,
+        });
+    }
+    Ok(TransformResult {
+        changed: true,
+        content_bytes: output.into_bytes(),
+        has_selection: false,
+        selection_start: 0,
+        selection_end: 0,
+        match_count,
+    })
 }
 
 #[cfg(test)]

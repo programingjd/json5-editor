@@ -441,7 +441,7 @@ impl SearchMatcher {
         }
     }
 
-    fn begin_replacement(&mut self) {
+    pub(crate) fn begin_replacement(&mut self) {
         self.replacing = true;
     }
 

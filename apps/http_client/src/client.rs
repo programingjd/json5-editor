@@ -66,7 +66,7 @@ use crate::{
     },
     response_cookies::ResponseCookies,
     response_headers::ResponseHeaders,
-    search_panel::EditorSearchPanel,
+    search_panel::{EditorSearchPanel, ReplaceAllRequest},
     tags_view::{OpenTabRecord, TagGroup, TagsView, build_tag_groups},
     timeline_foregrounds,
     transfer_dialogs::{
@@ -984,17 +984,73 @@ fn detects_html_and_xhtml_response_headers() {
     assert!(!is_html_content_type(&[]));
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyRunningAction {
+    Indent,
+    Convert,
+    Repair,
+    ReplaceAll,
+}
+
+impl BodyRunningAction {
+    fn wire_name(self) -> &'static str {
+        match self {
+            Self::Indent => "indent",
+            Self::Convert => "convert",
+            Self::Repair => "repair",
+            Self::ReplaceAll => "replace-all",
+        }
+    }
+
+    fn status_label(self) -> &'static str {
+        match self {
+            Self::Indent => "Indenting body…",
+            Self::Convert => "Converting to JSON…",
+            Self::Repair => "Repairing JSON…",
+            Self::ReplaceAll => "Replacing all matches…",
+        }
+    }
+
+    fn stale_error(self) -> &'static str {
+        match self {
+            Self::Indent => "Body changed during indentation. Try again.",
+            Self::Convert => "Body changed during conversion. Try again.",
+            Self::Repair => "Body changed during repair. Try again.",
+            Self::ReplaceAll => "Body changed during replace all. Try again.",
+        }
+    }
+}
+
+struct PendingBodyAction {
+    kind: BodyRunningAction,
+    revision: u32,
+    bytes: Vec<u8>,
+    selection_start: usize,
+    selection_end: usize,
+    query: String,
+    replacement: String,
+    case_insensitive: bool,
+    regex_mode: bool,
+    preserve_case: bool,
+}
+
 struct JsonBody {
     focus: FocusHandle,
     editor: Entity<EditorState>,
     search: Entity<EditorSearchPanel>,
     syntax: Rc<RefCell<ParseSnapshot>>,
     preparation: Option<(u32, InputPreparation)>,
-    converting: bool,
+    active_action: Option<BodyRunningAction>,
+    pending_action: Option<PendingBodyAction>,
+    selection_reversed: bool,
     error: Option<SharedString>,
 }
 
 impl JsonBody {
+    fn is_busy(&self) -> bool {
+        self.active_action.is_some()
+    }
+
     fn new(on_edit: Option<SyntaxEditHandler>, window: &mut Window, cx: &mut App) -> Self {
         let editable = on_edit.is_some();
         let focus = cx.focus_handle();
@@ -1036,7 +1092,9 @@ impl JsonBody {
             search,
             syntax,
             preparation: None,
-            converting: false,
+            active_action: None,
+            pending_action: None,
+            selection_reversed: false,
             error: None,
         }
     }
@@ -1063,7 +1121,7 @@ impl JsonBody {
 
     fn render(&self, response: bool, loading: bool, cx: &App) -> Editor {
         Editor::new(&self.editor)
-            .readonly(response || loading || self.converting)
+            .readonly(response || loading || self.is_busy())
             .aria_label(if response {
                 "Response body"
             } else {
@@ -1444,6 +1502,14 @@ impl HttpClient {
                         .is_ok()
             });
             editor.set_clipboard_paste_transformer(crate::paste_format::json5_paste_transformer);
+        });
+        let owner_for_replace = cx.weak_entity();
+        request.search.update(cx, |search, _| {
+            search.set_replace_all_handler(move |req, window, cx| {
+                let _ = owner_for_replace.update(cx, |this, cx| {
+                    this.start_request_action(BodyRunningAction::ReplaceAll, Some(req), window, cx);
+                });
+            });
         });
         let mut was_busy = None;
         let request_paste_subscription = cx.observe(&request.editor, move |_, editor, cx| {
@@ -1935,11 +2001,11 @@ impl HttpClient {
         self.pending
             || self.archiving
             || (self.body_format == BodyFormat::Json
-                && (self.request_loading || self.request.converting))
+                && (self.request_loading || self.request.is_busy()))
     }
 
     fn curl_disabled(&self) -> bool {
-        self.body_format == BodyFormat::Json && (self.request_loading || self.request.converting)
+        self.body_format == BodyFormat::Json && (self.request_loading || self.request.is_busy())
     }
 
     fn copy_as_curl(&self, shell: CurlShell, cx: &mut Context<Self>) {
@@ -2220,7 +2286,7 @@ impl HttpClient {
                     .focus_handle(cx)
                     .is_focused(window)
             {
-                if !repeat && !self.request_loading && !self.request.converting {
+                if !repeat && !self.request_loading && !self.request.is_busy() {
                     self.request.editor.update(cx, |editor, cx| {
                         if editor.is_editable() {
                             editor.duplicate_selection(window, cx);
@@ -2318,6 +2384,8 @@ impl HttpClient {
             None
         };
         let body = self.body_mut(response);
+        body.active_action = None;
+        body.pending_action = None;
         let Some((_, preparation)) = body.preparation.take() else {
             return false;
         };
@@ -2428,7 +2496,7 @@ impl HttpClient {
         let tab = self.tab_id;
         let callback = self.body_action.clone();
         let body = self.body_mut(response);
-        if loading || body.converting || (response && action.requires_editing()) {
+        if loading || body.is_busy() || (response && action.requires_editing()) {
             return;
         }
         match action {
@@ -2454,48 +2522,22 @@ impl HttpClient {
                 search.open(matches!(action, Replace), window, cx);
             }),
             Repair => {
-                body.error = None;
-                body.editor.update(cx, |editor, cx| {
-                    if !editor.is_editable() {
-                        return;
-                    }
-                    let current = editor.text().to_string();
-                    let repaired = crate::json5_repair::repair(&current);
-                    if repaired != current {
-                        editor.replace_all(repaired, window, cx);
-                    }
-                    editor.focus(window, cx);
-                });
-                cx.notify();
+                self.start_request_action(BodyRunningAction::Repair, None, window, cx);
             }
             Indent => {
-                body.error = None;
-                body.editor.update(cx, |editor, cx| {
-                    if !editor.is_editable() {
-                        return;
-                    }
-                    crate::cursor_preservation::indent_document(editor, 2, window, cx);
-                    editor.focus(window, cx);
-                });
-                cx.notify();
+                self.start_request_action(BodyRunningAction::Indent, None, window, cx);
             }
-            Open | Revert | Convert | Download => {
-                if matches!(action, Convert) && !body.editor.read(cx).is_editable() {
-                    return;
-                }
+            Convert => {
+                self.start_request_action(BodyRunningAction::Convert, None, window, cx);
+            }
+            Open | Revert | Download => {
                 let name = match action {
                     Open => "open",
                     Revert => "revert",
-                    Convert => "convert",
                     Download => "download",
                     _ => unreachable!(),
                 };
                 body.error = None;
-                if matches!(action, Convert) {
-                    body.converting = true;
-                    body.editor
-                        .update(cx, |editor, cx| editor.set_readonly(true, cx));
-                }
                 if callback
                     .call3(
                         &JsValue::UNDEFINED,
@@ -2520,6 +2562,206 @@ impl HttpClient {
         }
     }
 
+    fn start_request_action(
+        &mut self,
+        kind: BodyRunningAction,
+        replace: Option<ReplaceAllRequest>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.request_loading || self.request.is_busy() {
+            return;
+        }
+        if !self.request.editor.read(cx).is_editable() {
+            return;
+        }
+        let (bytes, selection, reversed) = {
+            let state = self.request.editor.read(cx);
+            (
+                state.text().to_string().into_bytes(),
+                state.selected_range(),
+                state.is_selection_reversed(),
+            )
+        };
+        let revision = self.request.syntax.borrow().revision;
+        let (query, replacement, case_insensitive, regex_mode, preserve_case) = match replace {
+            Some(req) => (
+                req.query,
+                req.replacement,
+                req.case_insensitive,
+                req.regex_mode,
+                req.preserve_case,
+            ),
+            None => (String::new(), String::new(), false, false, false),
+        };
+        self.request.error = None;
+        self.request.active_action = Some(kind);
+        self.request.selection_reversed = reversed;
+        self.request.pending_action = Some(PendingBodyAction {
+            kind,
+            revision,
+            bytes,
+            selection_start: selection.start,
+            selection_end: selection.end,
+            query,
+            replacement,
+            case_insensitive,
+            regex_mode,
+            preserve_case,
+        });
+        self.request
+            .editor
+            .update(cx, |editor, cx| editor.set_readonly(true, cx));
+        if self
+            .body_action
+            .call3(
+                &JsValue::UNDEFINED,
+                &JsValue::from(self.tab_id),
+                &JsValue::from(false),
+                &JsValue::from_str("run_action"),
+            )
+            .is_err()
+        {
+            self.finish_prepared_body_action(
+                revision,
+                false,
+                false,
+                0,
+                false,
+                0,
+                0,
+                "Could not start the body action.".into(),
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub(super) fn take_pending_body_action(&mut self) -> JsValue {
+        let Some(pending) = self.request.pending_action.take() else {
+            return JsValue::NULL;
+        };
+        let object = js_sys::Object::new();
+        let bytes = js_sys::Uint8Array::from(pending.bytes.as_slice());
+        let _ = js_sys::Reflect::set(&object, &"kind".into(), &pending.kind.wire_name().into());
+        let _ = js_sys::Reflect::set(&object, &"revision".into(), &pending.revision.into());
+        let _ = js_sys::Reflect::set(&object, &"bytes".into(), &bytes.into());
+        let _ = js_sys::Reflect::set(&object, &"width".into(), &2u32.into());
+        let _ = js_sys::Reflect::set(
+            &object,
+            &"selectionStart".into(),
+            &(pending.selection_start as u32).into(),
+        );
+        let _ = js_sys::Reflect::set(
+            &object,
+            &"selectionEnd".into(),
+            &(pending.selection_end as u32).into(),
+        );
+        let _ = js_sys::Reflect::set(&object, &"query".into(), &pending.query.into());
+        let _ = js_sys::Reflect::set(&object, &"replacement".into(), &pending.replacement.into());
+        let _ = js_sys::Reflect::set(
+            &object,
+            &"caseInsensitive".into(),
+            &pending.case_insensitive.into(),
+        );
+        let _ = js_sys::Reflect::set(&object, &"regexMode".into(), &pending.regex_mode.into());
+        let _ = js_sys::Reflect::set(
+            &object,
+            &"preserveCase".into(),
+            &pending.preserve_case.into(),
+        );
+        object.into()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_prepared_body_action(
+        &mut self,
+        revision: u32,
+        changed: bool,
+        cancelled: bool,
+        prepared_id: u32,
+        has_selection: bool,
+        selection_start: usize,
+        selection_end: usize,
+        error: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(action) = self.request.active_action.take() else {
+            if prepared_id != 0 {
+                self.cancel_body_preparation(false, prepared_id);
+            }
+            return;
+        };
+        self.request.pending_action = None;
+        let next_error = if cancelled {
+            if prepared_id != 0 {
+                self.cancel_body_preparation(false, prepared_id);
+            }
+            None
+        } else if !error.is_empty() {
+            if prepared_id != 0 {
+                self.cancel_body_preparation(false, prepared_id);
+            }
+            Some(error)
+        } else if self.request.syntax.borrow().revision != revision {
+            if prepared_id != 0 {
+                self.cancel_body_preparation(false, prepared_id);
+            }
+            Some(action.stale_error().to_owned())
+        } else if changed {
+            let prepared = self
+                .request
+                .preparation
+                .take()
+                .filter(|(id, _)| *id == prepared_id)
+                .map(|(_, prep)| prep);
+            match prepared {
+                Some(preparation) => {
+                    let selection = has_selection.then_some((
+                        selection_start..selection_end,
+                        self.request.selection_reversed,
+                    ));
+                    let applied = self.request.editor.update(cx, |editor, cx| {
+                        crate::cursor_preservation::apply_prepared_replacement(
+                            editor,
+                            preparation,
+                            selection,
+                            window,
+                            cx,
+                        )
+                    });
+                    if applied {
+                        None
+                    } else {
+                        Some("Could not apply the body update.".to_owned())
+                    }
+                }
+                None => Some("Could not apply the body update.".to_owned()),
+            }
+        } else {
+            None
+        };
+        self.request
+            .editor
+            .update(cx, |editor, cx| editor.set_readonly(self.request_loading, cx));
+        if action == BodyRunningAction::ReplaceAll {
+            self.request.search.update(cx, |search, cx| {
+                if next_error.is_none() && !cancelled && changed {
+                    search.reveal_current_match(cx);
+                }
+                search.focus_replacement(window, cx);
+            });
+        } else {
+            self.request
+                .editor
+                .update(cx, |editor, cx| editor.focus(window, cx));
+        }
+        self.request.error = next_error.map(Into::into);
+        cx.notify();
+    }
+
     pub(super) fn finish_body_action(
         &mut self,
         response: bool,
@@ -2531,8 +2773,9 @@ impl HttpClient {
         cx: &mut Context<Self>,
     ) {
         let body = self.body_mut(response);
-        if !response && action == "convert" && body.converting {
-            body.converting = false;
+        if !response && action == "convert" && body.active_action == Some(BodyRunningAction::Convert)
+        {
+            body.active_action = None;
             body.editor
                 .update(cx, |editor, cx| editor.set_readonly(false, cx));
             if error.is_empty() {
@@ -3520,7 +3763,7 @@ impl HttpClient {
         } else {
             self.request_loading
         };
-        let disabled = loading || body.converting;
+        let disabled = loading || body.is_busy();
         let palette = palette::get(cx);
         let owner = cx.weak_entity();
         let button = |action: BodyAction| {
@@ -3758,12 +4001,37 @@ impl HttpClient {
                         .child(error),
                 )
             })
-            .when(body.converting || loading, |pane| {
-                pane.child(div().px_2().py_1().text_xs().child(if body.converting {
-                    "Converting to JSON…"
-                } else {
-                    "Loading body…"
-                }))
+            .when(body.is_busy() || loading, |pane| {
+                let active_action = body.active_action;
+                let cancel_callback = self.body_action.clone();
+                let cancel_tab = self.tab_id;
+                pane.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .child(if let Some(action) = active_action {
+                            action.status_label()
+                        } else {
+                            "Loading body…"
+                        })
+                        .when(active_action.is_some(), |row| {
+                            row.child(
+                                crate::bordered_action_button("cancel-body-action", "Cancel", cx)
+                                    .on_click(move |_, _, _| {
+                                        let _ = cancel_callback.call3(
+                                            &JsValue::UNDEFINED,
+                                            &JsValue::from(cancel_tab),
+                                            &JsValue::from(false),
+                                            &JsValue::from_str("cancel_action"),
+                                        );
+                                    }),
+                            )
+                        }),
+                )
             })
             .child({
                 let busy_label = if !response {

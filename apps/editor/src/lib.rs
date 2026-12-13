@@ -21,7 +21,6 @@ mod error_scrollbar;
 mod filename;
 mod info_dialogs;
 mod json5_format;
-mod json5_repair;
 mod overlay_frame;
 mod palette;
 mod paste_format;
@@ -73,6 +72,7 @@ thread_local! {
 struct Json5EditorGlobal {
     app: Entity<Json5EditorApp>,
     editor: Entity<EditorState>,
+    search_panel: Entity<search_panel::EditorSearchPanel>,
     filename: Entity<SharedString>,
     syntax: Rc<RefCell<tree_sitter_highlighter::ParseSnapshot>>,
     save_overlay: Entity<save_overlay::SaveOverlay>,
@@ -225,9 +225,18 @@ impl Json5EditorApp {
         });
 
         let search_panel = search_panel::EditorSearchPanel::new(&editor, true, window, cx);
+        let convert_action_for_replace = convert_action.clone();
+        search_panel.update(cx, |search, _| {
+            search.set_replace_all_handler(move |request, _, cx| {
+                convert_action_for_replace.update(cx, |action, cx| {
+                    action.replace_all(request, cx);
+                });
+            });
+        });
         let status_bar = status_bar::EditorStatusBar::new(&editor, cx);
         let filename_field = filename::Filename::new(filename.clone(), editor.clone(), cx);
         let editor_for_global = editor.clone();
+        let search_panel_for_global = search_panel.clone();
         let filename_for_global = filename.clone();
         let save_overlay_for_global = save_overlay.clone();
         let convert_action_for_global = convert_action.clone();
@@ -278,6 +287,7 @@ impl Json5EditorApp {
         cx.set_global(Json5EditorGlobal {
             app: app.clone(),
             editor: editor_for_global,
+            search_panel: search_panel_for_global,
             filename: filename_for_global,
             syntax,
             save_overlay: save_overlay_for_global,
@@ -307,34 +317,20 @@ impl Json5EditorApp {
         self.save_overlay.read(cx).is_open() || self.info_dialogs.read(cx).is_open()
     }
 
-    fn repair(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal_open(cx) || self.convert_action.read(cx).is_busy() {
+    fn repair(&self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open(cx) {
             return;
         }
-        self.editor.update(cx, |editor, cx| {
-            if !editor.is_editable() {
-                return;
-            }
-            let current = editor.text().to_string();
-            let repaired = json5_repair::repair(&current);
-            if repaired != current {
-                editor.replace_all(repaired, window, cx);
-            }
-            editor.focus(window, cx);
-        });
+        self.convert_action
+            .update(cx, |action, cx| action.repair(cx));
     }
 
-    fn indent(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal_open(cx) || self.convert_action.read(cx).is_busy() {
+    fn indent(&self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open(cx) {
             return;
         }
-        self.editor.update(cx, |editor, cx| {
-            if !editor.is_editable() {
-                return;
-            }
-            cursor_preservation::indent_document(editor, 2, window, cx);
-            editor.focus(window, cx);
-        });
+        self.convert_action
+            .update(cx, |action, cx| action.indent(cx));
     }
 
     fn change_scopes(&self, command: ScopeCommand, cx: &mut Context<Self>) {
@@ -1225,6 +1221,53 @@ pub fn set_color_scheme(dark: bool, overridden: bool) {
 }
 
 #[wasm_bindgen]
+pub fn finish_document_action(
+    revision: u32,
+    changed: bool,
+    cancelled: bool,
+    prepared_id: u32,
+    has_selection: bool,
+    selection_start: usize,
+    selection_end: usize,
+    error: String,
+) {
+    APPLICATION.with(|application| {
+        let application = application.borrow();
+        let Some(handle) = application.as_ref() else {
+            return;
+        };
+        handle.update(|cx| {
+            let Some(window) = cx.windows().into_iter().next() else {
+                return;
+            };
+            let _ = cx.update_window(window, |_, window, cx| {
+                let Some((action, search_panel)) = cx
+                    .try_global::<Json5EditorGlobal>()
+                    .map(|global| (global.convert_action.clone(), global.search_panel.clone()))
+                else {
+                    return;
+                };
+                action.update(cx, |action, cx| {
+                    action.finish_action(
+                        revision,
+                        changed,
+                        cancelled,
+                        prepared_id,
+                        has_selection,
+                        selection_start,
+                        selection_end,
+                        error,
+                        &search_panel,
+                        window,
+                        cx,
+                    )
+                });
+            });
+        });
+    });
+}
+
+#[wasm_bindgen]
 pub fn finish_json_conversion(revision: u32, content: String, error: String) {
     APPLICATION.with(|application| {
         let application = application.borrow();
@@ -1362,6 +1405,7 @@ fn install_prepared_document(
                 if installed {
                     streaming::finish();
                     convert_action.update(cx, |action, cx| {
+                        action.reset_busy(cx);
                         action.dismiss_error(cx);
                     });
                     save_overlay.update(cx, |save, cx| {
@@ -1497,7 +1541,21 @@ extern "C" {
     fn open_file_picker();
     fn request_open_document(name: &str, contents: &str);
     fn request_save_file(name: &str, formatting: &str, convert_to_json: bool);
+    #[allow(dead_code)]
     fn request_convert_to_json();
+    #[allow(clippy::too_many_arguments)]
+    fn request_document_action(
+        kind: &str,
+        revision: u32,
+        bytes: &[u8],
+        selection_start: usize,
+        selection_end: usize,
+        query: &str,
+        replacement: &str,
+        case_insensitive: bool,
+        regex_mode: bool,
+        preserve_case: bool,
+    );
     fn request_revert_document();
     fn update_overlay_colors(
         window_background: &str,

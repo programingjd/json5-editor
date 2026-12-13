@@ -5,7 +5,14 @@ function formatSize(bytes) {
   return `${(bytes / 1024 ** (unit + 1)).toFixed(1)} ${units[unit]}`;
 }
 
-export function createProcessingIndicators(abort) {
+const ACTION_TITLES = {
+  indent: 'Indenting document',
+  convert: 'Converting to JSON',
+  repair: 'Repairing JSON',
+  'replace-all': 'Replacing all matches',
+};
+
+export function createProcessingIndicators(abort, cancelAction = () => {}) {
   const overlay = document.getElementById('document-loading');
   const title = document.getElementById('loading-title');
   const progress = document.getElementById('loading-progress');
@@ -22,7 +29,7 @@ export function createProcessingIndicators(abort) {
   let indentingBusy = false;
   let replayActivity = '';
   let layoutBusy = false;
-  let conversionBusy = false;
+  let actionState = null;
   let loadingState = null;
   const updateParsing = () => {
     const busy = parsingBusy || indentingBusy || Boolean(replayActivity);
@@ -43,14 +50,19 @@ export function createProcessingIndicators(abort) {
   const focusOverlay = () => overlay.focus({ preventScroll: true });
   const focusControl = () => (abortButton.disabled ? overlay : abortButton).focus({ preventScroll: true });
 
-  abortButton.addEventListener('click', abort);
+  const triggerCancel = () => {
+    if (loadingState) abort();
+    else if (actionState) cancelAction();
+  };
+
+  abortButton.addEventListener('click', triggerCancel);
   window.addEventListener('keydown', (event) => {
     if (overlay.hidden) return;
     // Registered before GPUI starts: no key may reach the covered editor.
     event.stopImmediatePropagation();
     if (event.key === 'Escape') {
       event.preventDefault();
-      if (!abortButton.disabled) abort();
+      if (!abortButton.disabled) triggerCancel();
     } else if (event.target === abortButton && (event.key === 'Enter' || event.key === ' ')) {
       event.preventDefault();
       if (!abortButton.disabled && !event.repeat) abortButton.click();
@@ -88,7 +100,7 @@ export function createProcessingIndicators(abort) {
   // Blocking operations share one surface, focus trap and canvas lock.
   // Loading takes priority; focus returns after every blocking operation finishes.
   const updateOverlay = () => {
-    if (!loadingState && !layoutBusy && !conversionBusy) {
+    if (!loadingState && !layoutBusy && !actionState) {
       const restoreFocus = overlay.contains(document.activeElement);
       overlay.hidden = true;
       for (const [canvas, inert] of canvasStates) canvas.inert = inert;
@@ -102,11 +114,13 @@ export function createProcessingIndicators(abort) {
       updateParsing();
       return;
     }
-    overlay.dataset.mode = loadingState ? 'loading' : conversionBusy ? 'converting' : 'layout';
+    overlay.dataset.mode = loadingState ? 'loading' : actionState ? 'action' : 'layout';
     progress.hidden = !loadingState;
     spinner.hidden = !!loadingState;
-    actions.hidden = !loadingState;
-    abortButton.disabled = !loadingState?.abortable;
+    const cancellable = loadingState || actionState;
+    actions.hidden = !cancellable;
+    abortButton.textContent = loadingState ? 'Abort' : 'Cancel';
+    abortButton.disabled = !(loadingState?.abortable || actionState?.abortable);
     if (loadingState) {
       title.textContent = `Loading ${loadingState.name}`;
       const bytes = Math.max(0, loadingState.bytes ?? 0);
@@ -126,8 +140,10 @@ export function createProcessingIndicators(abort) {
         bar.removeAttribute('aria-valuenow');
         fill.style.removeProperty('width');
       }
+    } else if (actionState) {
+      title.textContent = ACTION_TITLES[actionState.kind] ?? 'Processing document';
     } else {
-      title.textContent = conversionBusy ? 'Converting to JSON' : 'Updating layout';
+      title.textContent = 'Updating layout';
     }
     if (overlay.hidden) {
       previousFocus = document.activeElement;
@@ -138,7 +154,7 @@ export function createProcessingIndicators(abort) {
       canvas.inert = true;
     }
     if (!overlay.contains(document.activeElement)
-      || (abortButton.disabled && document.activeElement === abortButton)) focusOverlay();
+      || (abortButton.disabled && document.activeElement === abortButton)) focusControl();
     updateParsing();
   };
 
@@ -151,8 +167,12 @@ export function createProcessingIndicators(abort) {
       layoutBusy = busy;
       updateOverlay();
     },
+    action(state) {
+      actionState = state;
+      updateOverlay();
+    },
     converting(busy) {
-      conversionBusy = busy;
+      actionState = busy ? { kind: 'convert', abortable: true } : null;
       updateOverlay();
     },
     parsing(busy) {

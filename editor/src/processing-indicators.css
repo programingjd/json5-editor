@@ -71,6 +71,10 @@
   margin-bottom: 8px;
 }
 
+#document-loading[data-mode="action"] .loading-heading {
+  margin-bottom: 16px;
+}
+
 .loading-heading h1 {
   margin: 0;
   font: inherit;

@@ -61,6 +61,38 @@ export function request_convert_to_json() {
   queueMicrotask(() => window.dispatchEvent(new Event('gpui-json5-convert')));
 }
 
+export function request_document_action(
+  kind,
+  revision,
+  bytes,
+  selection_start,
+  selection_end,
+  query,
+  replacement,
+  case_insensitive,
+  regex_mode,
+  preserve_case,
+) {
+  // Copy out of WASM linear memory synchronously before returning to Rust.
+  const ownedBytes = new Uint8Array(bytes);
+  // Return from the WASM action before moving DOM focus to the overlay.
+  queueMicrotask(() => window.dispatchEvent(new CustomEvent('gpui-json5-action', {
+    detail: {
+      kind,
+      revision,
+      bytes: ownedBytes,
+      width: 2,
+      selectionStart: selection_start,
+      selectionEnd: selection_end,
+      query,
+      replacement,
+      caseInsensitive: case_insensitive,
+      regexMode: regex_mode,
+      preserveCase: preserve_case,
+    },
+  })));
+}
+
 export function request_revert_document() {
   window.dispatchEvent(new Event('gpui-json5-revert'));
 }

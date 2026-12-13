@@ -19,8 +19,6 @@ mod header_picker;
 mod info_dialogs;
 #[path = "../../editor/src/json5_format.rs"]
 mod json5_format;
-#[path = "../../editor/src/json5_repair.rs"]
-mod json5_repair;
 #[path = "../../editor/src/palette.rs"]
 mod palette;
 #[path = "../../editor/src/paste_format.rs"]
@@ -581,6 +579,40 @@ pub fn apply_syntax(
 ) {
     update_view(tab_id, |view, cx| {
         view.apply_syntax(revision, highlights, &folds, brackets, &diagnostics, cx);
+    });
+}
+
+#[wasm_bindgen]
+pub fn take_pending_body_action(tab_id: u32) -> JsValue {
+    update_view(tab_id, |view, _| view.take_pending_body_action()).unwrap_or(JsValue::NULL)
+}
+
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn finish_prepared_body_action(
+    tab_id: u32,
+    revision: u32,
+    changed: bool,
+    cancelled: bool,
+    prepared_id: u32,
+    has_selection: bool,
+    selection_start: usize,
+    selection_end: usize,
+    error: String,
+) {
+    update_view_in_window(tab_id, |view, window, cx| {
+        view.finish_prepared_body_action(
+            revision,
+            changed,
+            cancelled,
+            prepared_id,
+            has_selection,
+            selection_start,
+            selection_end,
+            error,
+            window,
+            cx,
+        );
     });
 }
 

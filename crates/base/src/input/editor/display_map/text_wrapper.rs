@@ -2308,9 +2308,16 @@ impl TextWrapper {
         };
 
         let local_offset = offset.saturating_sub(start);
-        for (ix, range) in line.wrapped_lines.iter().enumerate() {
-            // With affinity the boundary offset closes the current row instead of opening the
-            // next one, so the range is matched inclusively.
+        // `wrapped_lines` is an ordered, contiguous partition of `0..line.len()`.
+        // Binary search keeps offset projection O(log W) on multi-megabyte wrapped lines.
+        let ix = if line_end_affinity {
+            line.wrapped_lines
+                .partition_point(|range| range.end < local_offset)
+        } else {
+            line.wrapped_lines
+                .partition_point(|range| range.end <= local_offset)
+        };
+        if let Some(range) = line.wrapped_lines.get(ix) {
             let matches =
                 range.contains(&local_offset) || (line_end_affinity && local_offset == range.end);
             if matches {

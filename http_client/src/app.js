@@ -44,12 +44,14 @@ import init, {
   advance_body_preparation, apply_syntax, begin_response, binary_drop_tab, binary_paste_tab,
   body_preparation_progress, cancel_body_preparation, consume_custom_context_menu, finish_archive,
   finish_saved_request_delete, finish_saved_request_restore, open_archived_request,
-  open_history_request, finish_body_action, finish_export, finish_import, finish_request_error,
+  open_history_request, finish_body_action, finish_export, finish_import, finish_prepared_body_action,
+  finish_request_error,
   finish_request_search, handle_editor_shortcut, import_curl, install_body,
   install_non_json_response, looks_like_curl, mark_request_run, open_import_dialog,
   paste_request_cookies, prepare_body, prepare_body_bytes, restore_open_tabs, run, save_open_tabs,
   selected_response_text, set_binary_drag_over, set_binary_file, set_clipboard_curl,
   set_color_scheme, set_request_loading, set_tab_uuid, set_transfer_busy, sync_shared_storage,
+  take_pending_body_action,
 } from './wasm/gpui_http_client_web.js';
 
 function downloadName({ headers, url }) {
@@ -187,6 +189,22 @@ function createTabDocuments(
   }, rejectRequestBody, {
     onLoading: load => set_request_loading(tab, !!load),
     onSaveError: error => pendingBodies.shift()?.reject(error),
+    onActionDone: result => {
+      if (!result.error && !result.cancelled && result.changed) {
+        clearRestoredJsonIncompleteBody(true);
+      }
+      finish_prepared_body_action(
+        tab,
+        result.revision ?? 0,
+        !!result.changed,
+        !!result.cancelled,
+        result.preparedId ?? 0,
+        !!result.hasSelection,
+        result.selectionStart ?? 0,
+        result.selectionEnd ?? 0,
+        result.error ?? '',
+      );
+    },
     onConverted: (revision, content, error = '') => {
       if (!error) clearRestoredJsonIncompleteBody(true);
       finish_body_action(tab, false, 'convert', revision, content, error);
@@ -287,6 +305,15 @@ function createTabDocuments(
           break;
         case 'convert':
           if (!response) requestDocuments.convertToJson();
+          break;
+        case 'run_action':
+          if (!response) {
+            const request = take_pending_body_action(tab);
+            if (request) requestDocuments.runAction(request);
+          }
+          break;
+        case 'cancel_action':
+          if (!response) requestDocuments.cancelAction();
           break;
         case 'download': {
           const name = documents.originalDocument?.name ?? (response ? 'response.json' : 'request.json5');
@@ -422,6 +449,7 @@ function createTabDocuments(
     pendingRestore?.reject(new Error('Request tab closed'));
     pendingRestore = undefined;
     for (const documents of [requestDocuments, responseDocuments]) {
+      documents.cancelAction();
       documents.abortOpen();
       documents.worker?.terminate();
     }

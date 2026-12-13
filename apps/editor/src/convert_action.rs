@@ -13,16 +13,38 @@ use gpui_kit::{
     rems,
 };
 
+use crate::prepared_document::{self, ReadyDocument};
+use crate::search_panel::{EditorSearchPanel, ReplaceAllRequest};
 use crate::tree_sitter_highlighter::ParseSnapshot;
 
 const TOAST_DURATION: Duration = Duration::from_secs(5);
 const TOAST_ENTRANCE_DURATION: Duration = Duration::from_millis(160);
 const TOAST_ENTRANCE_OFFSET: Pixels = px(8.);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DocumentActionKind {
+    Indent,
+    Convert,
+    Repair,
+    ReplaceAll,
+}
+
+impl DocumentActionKind {
+    fn wire_name(self) -> &'static str {
+        match self {
+            Self::Indent => "indent",
+            Self::Convert => "convert",
+            Self::Repair => "repair",
+            Self::ReplaceAll => "replace-all",
+        }
+    }
+}
+
 pub(super) struct ConvertAction {
     editor: Entity<EditorState>,
     syntax: Rc<RefCell<ParseSnapshot>>,
-    busy: bool,
+    active_action: Option<DocumentActionKind>,
+    selection_reversed: bool,
     error: Option<SharedString>,
     error_revision: u64,
     _dismiss_task: Option<Task<()>>,
@@ -37,7 +59,8 @@ impl ConvertAction {
         cx.new(|_| Self {
             editor: editor.clone(),
             syntax,
-            busy: false,
+            active_action: None,
+            selection_reversed: false,
             error: None,
             error_revision: 0,
             _dismiss_task: None,
@@ -45,7 +68,13 @@ impl ConvertAction {
     }
 
     pub(super) fn is_busy(&self) -> bool {
-        self.busy
+        self.active_action.is_some()
+    }
+
+    pub(super) fn reset_busy(&mut self, cx: &mut Context<Self>) {
+        if self.active_action.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub(super) fn dismiss_error(&mut self, cx: &mut Context<Self>) -> bool {
@@ -72,16 +101,161 @@ impl ConvertAction {
         }));
     }
 
-    pub(super) fn convert(&mut self, cx: &mut Context<Self>) {
-        if self.busy || !self.editor.read(cx).is_editable() {
+    fn begin_action(
+        &mut self,
+        kind: DocumentActionKind,
+        replace: Option<ReplaceAllRequest>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_busy() || !self.editor.read(cx).is_editable() {
             return;
         }
-        self.busy = true;
+        let (bytes, selection, reversed) = {
+            let state = self.editor.read(cx);
+            (
+                state.text().to_string().into_bytes(),
+                state.selected_range(),
+                state.is_selection_reversed(),
+            )
+        };
+        let revision = self.syntax.borrow().revision;
+        self.active_action = Some(kind);
+        self.selection_reversed = reversed;
         self.error = None;
         self._dismiss_task = None;
         self.editor
             .update(cx, |editor, cx| editor.set_readonly(true, cx));
-        crate::request_convert_to_json();
+        let (query, replacement, case_insensitive, regex_mode, preserve_case) = match replace {
+            Some(req) => (
+                req.query,
+                req.replacement,
+                req.case_insensitive,
+                req.regex_mode,
+                req.preserve_case,
+            ),
+            None => (String::new(), String::new(), false, false, false),
+        };
+        crate::request_document_action(
+            kind.wire_name(),
+            revision,
+            &bytes,
+            selection.start,
+            selection.end,
+            &query,
+            &replacement,
+            case_insensitive,
+            regex_mode,
+            preserve_case,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn convert(&mut self, cx: &mut Context<Self>) {
+        self.begin_action(DocumentActionKind::Convert, None, cx);
+    }
+
+    pub(super) fn indent(&mut self, cx: &mut Context<Self>) {
+        self.begin_action(DocumentActionKind::Indent, None, cx);
+    }
+
+    pub(super) fn repair(&mut self, cx: &mut Context<Self>) {
+        self.begin_action(DocumentActionKind::Repair, None, cx);
+    }
+
+    pub(super) fn replace_all(&mut self, request: ReplaceAllRequest, cx: &mut Context<Self>) {
+        self.begin_action(DocumentActionKind::ReplaceAll, Some(request), cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_action(
+        &mut self,
+        revision: u32,
+        changed: bool,
+        cancelled: bool,
+        prepared_id: u32,
+        has_selection: bool,
+        selection_start: usize,
+        selection_end: usize,
+        error: String,
+        search_panel: &Entity<EditorSearchPanel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(action) = self.active_action.take() else {
+            if prepared_id != 0 {
+                prepared_document::cancel_json5_file_preparation(prepared_id);
+            }
+            return;
+        };
+        let next_error = if cancelled {
+            if prepared_id != 0 {
+                prepared_document::cancel_json5_file_preparation(prepared_id);
+            }
+            None
+        } else if !error.is_empty() {
+            if prepared_id != 0 {
+                prepared_document::cancel_json5_file_preparation(prepared_id);
+            }
+            Some(error.into())
+        } else if self.syntax.borrow().revision != revision {
+            if prepared_id != 0 {
+                prepared_document::cancel_json5_file_preparation(prepared_id);
+            }
+            Some(
+                match action {
+                    DocumentActionKind::Convert => "Document changed during conversion. Try again.",
+                    DocumentActionKind::Indent => "Document changed during indentation. Try again.",
+                    DocumentActionKind::Repair => "Document changed during repair. Try again.",
+                    DocumentActionKind::ReplaceAll => {
+                        "Document changed during replace all. Try again."
+                    }
+                }
+                .into(),
+            )
+        } else if changed {
+            match prepared_document::take_ready_by_id(prepared_id) {
+                Ok(ReadyDocument::Prepared(preparation)) => {
+                    let selection = has_selection
+                        .then_some((selection_start..selection_end, self.selection_reversed));
+                    let applied = self.editor.update(cx, |editor, cx| {
+                        crate::cursor_preservation::apply_prepared_replacement(
+                            editor,
+                            preparation,
+                            selection,
+                            window,
+                            cx,
+                        )
+                    });
+                    if applied {
+                        None
+                    } else {
+                        Some("Could not apply document update.".into())
+                    }
+                }
+                _ => Some("Could not apply document update.".into()),
+            }
+        } else {
+            None
+        };
+        self.editor
+            .update(cx, |editor, cx| editor.set_readonly(false, cx));
+        if action == DocumentActionKind::ReplaceAll {
+            search_panel.update(cx, |search, cx| {
+                if next_error.is_none() && !cancelled && changed {
+                    search.reveal_current_match(cx);
+                }
+                search.focus_replacement(window, cx);
+            });
+        } else {
+            self.editor
+                .update(cx, |editor, cx| editor.focus(window, cx));
+        }
+        if let Some(message) = next_error {
+            self.show_error(message, cx);
+        } else {
+            self.error = None;
+            self._dismiss_task = None;
+        }
         cx.notify();
     }
 
@@ -93,7 +267,7 @@ impl ConvertAction {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.busy {
+        if self.active_action.take().is_none() {
             return;
         }
         let next_error = if !error.is_empty() {
@@ -109,7 +283,6 @@ impl ConvertAction {
         };
         self.editor
             .update(cx, |editor, cx| editor.set_readonly(false, cx));
-        self.busy = false;
         if let Some(message) = next_error {
             self.show_error(message, cx);
         } else {
@@ -224,7 +397,8 @@ fn toast_shadow(strength: f32) -> Vec<BoxShadow> {
 
 impl Render for ConvertAction {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.busy;
+        let busy = self.is_busy();
+        let converting = self.active_action == Some(DocumentActionKind::Convert);
         Button::new("convert-document-to-json")
             .cursor_pointer()
             .with_size(Size::Small)
@@ -240,7 +414,7 @@ impl Render for ConvertAction {
             .accessibility_label("Convert to JSON")
             .tooltip_with(move |window, cx| {
                 crate::shortcuts::tooltip(
-                    if busy {
+                    if converting {
                         "Converting to JSON…"
                     } else {
                         "Convert to JSON"
@@ -250,7 +424,7 @@ impl Render for ConvertAction {
                     cx,
                 )
             })
-            .disabled(self.busy)
+            .disabled(busy)
             .on_click(cx.listener(|this, _, _, cx| this.convert(cx)))
     }
 }
