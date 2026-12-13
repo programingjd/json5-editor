@@ -16,7 +16,7 @@
 /standalone.zip
 /sbom.json
 
-/test.json
+/test*.json
 
 # Local editor and operating-system files
 /.idea/
