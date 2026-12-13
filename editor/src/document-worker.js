@@ -5,14 +5,14 @@ import { StreamPreviewBudget } from './stream-preview-budget.js';
 const ready = init({ module_or_path: new URL('./worker-wasm/gpui_json5_processor_bg.wasm', import.meta.url) });
 const documents = new Map();
 
-function sendSyntax(type, id, revision, result, extra = {}) {
+function sendSyntax(type, id, revision, result, extra = {}, extraTransfer = []) {
   const highlights = result.highlights();
   const folds = result.folds();
   const brackets = result.brackets();
   const diagnostics = result.diagnostics();
   result.free();
   self.postMessage({ type, id, revision, highlights, folds, brackets, diagnostics, ...extra },
-    [highlights.buffer, folds.buffer, brackets.buffer]);
+    [highlights.buffer, folds.buffer, brackets.buffer, ...extraTransfer]);
 }
 
 function release(id) {
@@ -25,11 +25,10 @@ async function readDocument(message) {
   if (!file) {
     const bytes = new TextEncoder().encode(message.contents).byteLength;
     self.postMessage({ type: 'progress', id, stage: 'processing', bytes, totalBytes: bytes });
-    return message.contents;
+    return { text: message.contents };
   }
   const reader = file.stream().getReader();
-  const decoder = new TextDecoder();
-  const parts = [];
+  const chunks = [];
   let bytes = 0;
   let lastProgress = performance.now();
   self.postMessage({ type: 'progress', id, stage: 'reading', bytes, totalBytes: file.size });
@@ -37,19 +36,26 @@ async function readDocument(message) {
     while (true) {
       const next = await reader.read();
       if (next.done) break;
-      bytes += next.value.byteLength;
-      parts.push(decoder.decode(next.value, { stream: true }));
+      const chunk = next.value;
+      bytes += chunk.byteLength;
+      chunks.push(chunk);
       if (performance.now() - lastProgress >= 100) {
         self.postMessage({ type: 'progress', id, stage: 'reading', bytes, totalBytes: file.size });
         lastProgress = performance.now();
       }
     }
-    parts.push(decoder.decode());
   } finally {
     reader.releaseLock();
   }
   self.postMessage({ type: 'progress', id, stage: 'processing', bytes, totalBytes: file.size });
-  return parts.join('');
+  if (chunks.length === 1) return { rawBytes: chunks[0] };
+  const rawBytes = new Uint8Array(bytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    rawBytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { rawBytes };
 }
 
 async function process(message) {
@@ -82,13 +88,15 @@ async function process(message) {
   }
   if (type === 'open') {
     const start = performance.now();
-    const contents = await readDocument(message);
+    const loaded = await readDocument(message);
     const processor = new DocumentProcessor();
     documents.set(id, { processor, revision: 0 });
-    const result = processor.open(contents);
-    sendSyntax('opened', id, 0, result, { name: message.name, view: processor.view(),
-      original: new Blob([contents], { type: 'text/plain;charset=utf-8' }),
-      elapsed: performance.now() - start });
+    const result = loaded.rawBytes ? processor.open_bytes(loaded.rawBytes) : processor.open(loaded.text);
+    const original = new Blob([loaded.rawBytes ?? loaded.text], { type: 'text/plain;charset=utf-8' });
+    const viewBytes = processor.view_bytes();
+    sendSyntax('opened', id, 0, result, { name: message.name, viewBytes,
+      original,
+      elapsed: performance.now() - start }, [viewBytes.buffer]);
     return;
   }
   if (type === 'release') { release(id); return; }
@@ -152,10 +160,12 @@ function finishStream(id, document) {
   self.postMessage({ type: 'progress', id, stage: 'processing', bytes: document.bytes });
   const analysisStarted = performance.now();
   const result = document.processor.finish_stream();
-  sendSyntax('opened', id, 0, result, { name: document.name, view: document.processor.view(),
+  const viewBytes = document.processor.view_bytes();
+  sendSyntax('opened', id, 0, result, { name: document.name, viewBytes,
     original: new Blob([document.processor.save(false)], { type: 'text/plain;charset=utf-8' }),
     elapsed: performance.now() - document.started, receivedElapsed: analysisStarted - document.started,
-    analysisElapsed: performance.now() - analysisStarted, formattingElapsed: document.formattingElapsed });
+    analysisElapsed: performance.now() - analysisStarted, formattingElapsed: document.formattingElapsed },
+    [viewBytes.buffer]);
 }
 
 // Serialize asynchronous file reads and edit/save barriers. At most one parse

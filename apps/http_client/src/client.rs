@@ -159,6 +159,7 @@ pub(super) fn bind_keys(cx: &mut App) {
     accelerator(cx, "-", CollapseChildBodyScopes, "JsonBodyEditor");
     accelerator(cx, "+", ExpandChildBodyScopes, "JsonBodyEditor");
     accelerator(cx, "shift-_", CollapseAllBodyScopes, "JsonBodyEditor");
+    accelerator(cx, "_", CollapseAllBodyScopes, "JsonBodyEditor");
     accelerator(cx, "shift-=", ExpandAllBodyScopes, "JsonBodyEditor");
     accelerator(cx, "=", ExpandChildBodyScopes, "JsonBodyEditor");
     accelerator(cx, "d", DuplicateBodySelection, "JsonBodyDocument");
@@ -1043,9 +1044,9 @@ impl JsonBody {
     fn install_syntax(
         &self,
         editor: &mut EditorState,
-        highlights: &[u32],
+        highlights: Vec<u32>,
         folds: &[u32],
-        brackets: &[u32],
+        brackets: Vec<u32>,
         diagnostics: &str,
         cx: &mut Context<EditorState>,
     ) -> Result<(), String> {
@@ -2279,7 +2280,7 @@ impl HttpClient {
             .map(|(_, preparation)| {
                 vec![
                     preparation.processed_bytes() as u32,
-                    preparation.text().len() as u32,
+                    preparation.byte_len() as u32,
                 ]
             })
             .unwrap_or_default()
@@ -2301,9 +2302,9 @@ impl HttpClient {
         &mut self,
         response: bool,
         metadata: &str,
-        highlights: &[u32],
+        highlights: Vec<u32>,
         folds: &[u32],
-        brackets: &[u32],
+        brackets: Vec<u32>,
         diagnostics: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2384,9 +2385,9 @@ impl HttpClient {
     pub(super) fn apply_syntax(
         &self,
         revision: u32,
-        highlights: &[u32],
+        highlights: Vec<u32>,
         folds: &[u32],
-        brackets: &[u32],
+        brackets: Vec<u32>,
         diagnostics: &str,
         cx: &mut Context<Self>,
     ) {

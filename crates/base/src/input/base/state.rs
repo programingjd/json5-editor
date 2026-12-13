@@ -432,7 +432,7 @@ pub struct InputBaseState<M: InputModeKind> {
     /// The marked range is the temporary insert text on IME typing.
     pub(super) ime_marked_range: Option<CursorSelection>,
     /// Text before an unannounced IME composition, until the next change.
-    ime_original_text: Option<Rope>,
+    pub(super) ime_original_text: Option<Rope>,
     pub(super) last_layout: Option<LastLayout>,
     /// Fresh caret geometry stashed during prepaint for caret-anchored popups.
     ///
@@ -1185,7 +1185,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.refresh(cx);
     }
 
-    fn reset_highlighter(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reset_highlighter(&mut self, cx: &mut Context<Self>) {
         match &mut self.mode {
             LayoutMode::CodeEditor { highlighter, .. } => {
                 *highlighter.borrow_mut() = None;
@@ -1549,7 +1549,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         });
     }
 
-    fn reset_selection(&mut self) {
+    pub(super) fn reset_selection(&mut self) {
         self.selections.remove_all_but_active();
 
         // For single-line inputs the caret is placed at the end of the text
@@ -1563,14 +1563,14 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
     }
 
-    fn reset_lsp_state(&mut self) {
+    pub(super) fn reset_lsp_state(&mut self) {
         if self.is_code_editor() {
             self._pending_update = true;
             M::reset_language_features(self);
         }
     }
 
-    fn reset_scroll_to_start(&mut self) {
+    pub(super) fn reset_scroll_to_start(&mut self) {
         self.center_cursor_on_next_layout = false;
         // Move scroll to the start. For single-line the caret is at the end, so
         // override the cursor-follow scroll for the next painted frame to keep
@@ -2147,6 +2147,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
 
         let row = self.text.offset_to_point(offset).row;
+        if let Some(fold) = self.display_map.fold_covering_line(row)
+            && row > fold.start_line
+        {
+            return self.text.line_start_offset(fold.start_line);
+        }
         let logical_start = self.text.line_start_offset(row);
 
         if self.soft_wrap && self.is_code_editor() {
@@ -2176,10 +2181,14 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
 
         let row = self.text.offset_to_point(offset).row;
+        let folded_end = self
+            .display_map
+            .fold_covering_line(row)
+            .map(|fold| self.text.line_end_offset(fold.end_line));
         let logical_start = self.text.line_start_offset(row);
         let logical_end = self.text.line_end_offset(row);
 
-        if self.soft_wrap && self.is_code_editor() {
+        if self.soft_wrap && self.is_code_editor() && !self.display_map.is_buffer_line_hidden(row) {
             // Use the row the caret is drawn on: at a wrap boundary the raw offset would name
             // the next row, and a second End press would keep walking down instead of falling
             // through to the logical line end.
@@ -2190,13 +2199,13 @@ impl<M: InputModeKind> InputBaseState<M> {
                 && let Some(range) = line.wrapped_lines.get(wrap_point.local_row)
             {
                 let visual_end = logical_start + range.end;
-                if offset != visual_end {
+                if offset != visual_end && (folded_end.is_none() || visual_end < logical_end) {
                     return visual_end;
                 }
             }
         }
 
-        logical_end
+        folded_end.unwrap_or(logical_end)
     }
 
     /// Get indent string of next line.

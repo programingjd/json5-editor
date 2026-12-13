@@ -88,6 +88,7 @@ pub(super) fn init(cx: &mut App) {
     // The main keyboard reports '_' for Shift+Minus. '=' is the unshifted
     // counterpart of '+' on many keyboards; keypad '+' needs no alias.
     accelerator(cx, "shift-_", crate::CollapseAllScopes, "Json5Editor");
+    accelerator(cx, "_", crate::CollapseAllScopes, "Json5Editor");
     accelerator(cx, "shift-=", crate::ExpandAllScopes, "Json5Editor");
     accelerator(cx, "=", crate::ExpandChildScopes, "Json5Editor");
     accelerator(cx, "d", crate::DuplicateSelection, "Json5Document");
@@ -127,7 +128,11 @@ pub(super) fn init(cx: &mut App) {
     // Replace the framework's old indentation accelerators in this app.
     accelerator(cx, "[", NoAction, "Input");
     accelerator(cx, "]", NoAction, "Input");
-    cx.bind_keys([KeyBinding::new("escape", Escape, Some("Json5Editor"))]);
+    cx.bind_keys([
+        KeyBinding::new("alt-shift-up", AddCursorAbove, Some("Input")),
+        KeyBinding::new("alt-shift-down", AddCursorBelow, Some("Input")),
+        KeyBinding::new("escape", Escape, Some("Json5Editor")),
+    ]);
 
     // WASM has target_os="unknown". Install native Mac navigation according
     // to the browser platform rather than relying on Base's compile-time cfg.

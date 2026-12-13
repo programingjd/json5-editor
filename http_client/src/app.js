@@ -47,7 +47,7 @@ import init, {
   open_history_request, finish_body_action, finish_export, finish_import, finish_request_error,
   finish_request_search, handle_editor_shortcut, import_curl, install_body,
   install_non_json_response, looks_like_curl, mark_request_run, open_import_dialog,
-  paste_request_cookies, prepare_body, restore_open_tabs, run, save_open_tabs,
+  paste_request_cookies, prepare_body, prepare_body_bytes, restore_open_tabs, run, save_open_tabs,
   selected_response_text, set_binary_drag_over, set_binary_file, set_clipboard_curl,
   set_color_scheme, set_request_loading, set_tab_uuid, set_transfer_busy, sync_shared_storage,
 } from './wasm/gpui_http_client_web.js';
@@ -129,6 +129,7 @@ function createTabDocuments(
     finish_body_action(tab, response, action, 0, '', String(error));
   const bodyEditor = (response, metadata) => ({
     prepare_json5_file: (id, view) => prepare_body(tab, response, id, view),
+    prepare_json5_file_bytes: (id, viewBytes) => prepare_body_bytes(tab, response, id, viewBytes),
     advance_json5_file_preparation: id => advance_body_preparation(tab, response, id),
     json5_file_preparation_progress: id => body_preparation_progress(tab, response, id),
     cancel_json5_file_preparation: id => cancel_body_preparation(tab, response, id),

@@ -46,9 +46,22 @@ impl MonospaceWidths {
         }
         let this = Self { widths };
 
+        // Tolerate f32 advance-accumulation rounding (matching char_widths.rs).
+        let matches_width = |expected: Pixels, actual: Pixels| {
+            let e = f32::from(expected);
+            let a = f32::from(actual);
+            (e - a).abs() <= 0.01_f32.max(e.abs() * 5e-5)
+        };
+
         // Every character starts where the table says, so no character has its own advance.
         let printable: String = (b' '..=b'~').map(char::from).collect();
-        if glyph_starts(&printable) != this.widths[..=printable.len()] {
+        let printable_starts = glyph_starts(&printable);
+        if printable_starts.len() != printable.len() + 1
+            || !printable_starts
+                .iter()
+                .zip(this.widths.iter())
+                .all(|(&actual, &expected)| matches_width(expected, actual))
+        {
             return None;
         }
 
@@ -73,7 +86,10 @@ impl MonospaceWidths {
             .chain(singles)
             .chain(pairs)
             .chain(ligatures)
-            .all(|sample| this.width(sample.len()) == Some(measure(&sample)))
+            .all(|sample| {
+                this.width(sample.len())
+                    .is_some_and(|expected| matches_width(expected, measure(&sample)))
+            })
             .then_some(this)
     }
 
@@ -111,6 +127,8 @@ struct MonospaceCache(HashMap<(Font, u32), Option<Rc<MonospaceWidths>>>);
 impl Global for MonospaceCache {}
 
 /// Printable ASCII is one grapheme per byte and is the only text measured by lookup.
+#[inline]
 pub(super) fn is_printable_ascii(text: &str) -> bool {
-    text.bytes().all(|byte| matches!(byte, b' '..=b'~'))
+    text.bytes()
+        .all(|byte| byte.wrapping_sub(b' ') <= (b'~' - b' '))
 }

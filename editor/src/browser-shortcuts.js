@@ -24,7 +24,15 @@ export function installEditorShortcuts(handleShortcut) {
   const keydown = event => {
     if (event.isComposing || event.altKey) return;
     const primary = event.ctrlKey || event.metaKey;
-    const key = event.key.toLowerCase();
+    let key = event.key.toLowerCase();
+    if (event.code === 'NumpadAdd') {
+      key = '+';
+    } else if (event.code === 'NumpadSubtract') {
+      key = '-';
+    } else if (primary && event.shiftKey && event.code === 'Digit6' && key === '6') {
+      // On French AZERTY, the main-keyboard '-' key sits on Digit6 and reports '6' with Shift.
+      key = '-';
+    }
     const matches =
       (primary && !event.shiftKey
         && ['f', 'r', 'o', 's', 'b', 'i', 'j', 'd', '-', '+', '='].includes(key))

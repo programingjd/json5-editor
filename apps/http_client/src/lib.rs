@@ -513,6 +513,18 @@ pub fn prepare_body(tab_id: u32, response: bool, id: u32, contents: String) -> b
 }
 
 #[wasm_bindgen]
+pub fn prepare_body_bytes(tab_id: u32, response: bool, id: u32, contents: Vec<u8>) -> bool {
+    let contents = match String::from_utf8(contents) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    };
+    update_view(tab_id, |view, cx| {
+        view.prepare_body(response, id, contents, cx)
+    })
+    .is_some()
+}
+
+#[wasm_bindgen]
 pub fn advance_body_preparation(tab_id: u32, response: bool, id: u32) -> i32 {
     update_view(tab_id, |view, cx| {
         view.advance_body_preparation(response, id, cx)
@@ -547,9 +559,9 @@ pub fn install_body(
         view.install_body(
             response,
             &metadata,
-            &highlights,
+            highlights,
             &folds,
-            &brackets,
+            brackets,
             &diagnostics,
             window,
             cx,
@@ -568,7 +580,7 @@ pub fn apply_syntax(
     diagnostics: String,
 ) {
     update_view(tab_id, |view, cx| {
-        view.apply_syntax(revision, &highlights, &folds, &brackets, &diagnostics, cx);
+        view.apply_syntax(revision, highlights, &folds, brackets, &diagnostics, cx);
     });
 }
 

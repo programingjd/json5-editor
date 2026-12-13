@@ -604,6 +604,7 @@ pub(crate) struct RewrapJob {
     preparing: bool,
     reuse_lines: bool,
     text_system: Option<gpui::WindowTextSystem>,
+    tab_stop: Option<Pixels>,
     processed_rows: usize,
     polls: usize,
     started: Option<web_time::Instant>,
@@ -663,6 +664,14 @@ impl RewrapJob {
                 return false;
             }
         }
+        if self.preparing
+            && self.target.inline_metrics.is_empty()
+            && self.target.font_spans.is_empty()
+            && self.next_row < rows
+        {
+            return self.advance_preparing_fast(rows, started, BATCH_BUDGET, cx);
+        }
+
         // Work between browser frames. Never walk the full document in one poll.
         while self.next_row < rows && started.elapsed() < BATCH_BUDGET {
             let width = self.target.wrap_width;
@@ -759,6 +768,239 @@ impl RewrapJob {
         self.pending_line.is_none() && self.next_row == rows
     }
 
+    fn advance_preparing_fast(
+        &mut self,
+        rows: usize,
+        started: web_time::Instant,
+        budget: std::time::Duration,
+        cx: &mut App,
+    ) -> bool {
+        let text_system = self
+            .text_system
+            .get_or_insert_with(|| gpui::WindowTextSystem::new(cx.text_system().clone()));
+        let font = self.target.font.clone();
+        let font_size = self.target.font_size;
+        let wrap_width = self.target.wrap_width;
+        let wrapping_indent = self.target.wrapping_indent;
+        let tab_stop = *self
+            .tab_stop
+            .get_or_insert_with(|| tab_stop_width(text_system, &font, font_size, self.target.tab_size));
+
+        let layout = |text: &str| {
+            text_system.layout_line(
+                text,
+                font_size,
+                &[gpui::TextRun {
+                    len: text.len(),
+                    font: font.clone(),
+                    color: gpui::black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }],
+                None,
+            )
+        };
+        let shaped = |text: &str| expanded_width(&layout(text), text, tab_stop);
+        let glyph_starts = |text: &str| {
+            let layout = layout(text);
+            let glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+            let mut starts: Vec<Pixels> = glyphs.map(|glyph| glyph.position.x).collect();
+            starts.push(layout.width);
+            starts
+        };
+
+        let monospace = if wrap_width.is_some() {
+            if self.target.monospace.is_none() {
+                self.target.monospace = Some(MonospaceWidths::cached(
+                    &font,
+                    font_size,
+                    glyph_starts,
+                    shaped,
+                    cx,
+                ));
+            }
+            self.target.monospace.clone().flatten()
+        } else {
+            None
+        };
+
+        let measurements = self.target.width_measurements.clone();
+        let cached = |text: &str| measurements.borrow_mut().measure(text, || shaped(text));
+        let text = self.target.text.clone();
+        let mut lines = LinesFrom::new(&text, self.next_row);
+        let mut batch = Vec::<LineItem>::with_capacity(2048);
+        let mut scratch = std::mem::take(&mut self.target.scratch);
+        let mut char_widths = std::mem::take(&mut self.target.char_widths);
+        let mut row = self.next_row;
+        let mut since_check = 0usize;
+        let mut hit_incremental: Option<(usize, usize, usize)> = None;
+
+        while row < rows {
+            let (line_start, line_str) = lines
+                .next()
+                .unwrap_or((text.len(), Cow::Borrowed("")));
+            let line_len = line_str.len();
+
+            if line_len > INCREMENTAL_LINE_MIN_BYTES && wrap_width.is_some() {
+                hit_incremental = Some((row, line_start, line_start + line_len));
+                break;
+            }
+
+            if let Some(wrap_width) = wrap_width {
+                // Fast path: printable ASCII line that fits on one row (common case: >95% of lines).
+                if let Some(mono) = &monospace
+                    && is_printable_ascii(&line_str)
+                    && (line_len == 0 || mono.width(line_len).is_some_and(|w| w <= wrap_width))
+                {
+                    let mut valid_widths = WidthRange::all();
+                    if line_len > 0
+                        && let Some(w) = mono.width(line_len)
+                    {
+                        valid_widths.fits(w, wrap_width, px(0.));
+                    }
+                    let mut wrapped_lines = SmallVec::<[Range<usize>; 1]>::new();
+                    wrapped_lines.push(0..line_len);
+                    batch.push(LineItem {
+                        len: line_len,
+                        indent: 0,
+                        wrapped_lines,
+                        valid_widths,
+                    });
+                } else {
+                    let mut wrap_one = |slice: &str| {
+                        if let Some(mono) = &monospace
+                            && is_printable_ascii(slice)
+                        {
+                            return monospace_wrap(
+                                slice,
+                                wrap_width,
+                                wrapping_indent,
+                                &mut scratch,
+                                mono,
+                                cached,
+                            );
+                        }
+                        if let Some(mono) = &monospace
+                            && let Some(widths) = char_widths.line_widths(
+                                slice,
+                                mono,
+                                tab_stop,
+                                &mut |s: &str| shaped(s),
+                                &mut |s: &str| glyph_starts(s),
+                            )
+                        {
+                            return fast_wrap(slice, wrap_width, wrapping_indent, &mut scratch, &widths);
+                        }
+                        measured_wrap(slice, wrap_width, wrapping_indent, &mut scratch, cached)
+                    };
+
+                    let mut wrapped_lines = SmallVec::<[Range<usize>; 1]>::new();
+                    let mut prev_boundary_ix = 0;
+                    let mut indent_chars = 0;
+                    let mut valid_widths = WidthRange::all();
+
+                    match wrapping_indent {
+                        WrappingIndent::Same => {
+                            let measured = wrap_one(&line_str);
+                            valid_widths.intersect(measured.valid_widths);
+                            for boundary in measured.boundaries {
+                                wrapped_lines.push(prev_boundary_ix..boundary.ix);
+                                prev_boundary_ix = boundary.ix;
+                                indent_chars = boundary.next_indent;
+                            }
+                        }
+                        WrappingIndent::None => {
+                            let boundaries = wrap_one(&line_str);
+                            valid_widths.intersect(boundaries.valid_widths);
+                            if let Some(first_ix) = boundaries.boundaries.first().map(|b| b.ix) {
+                                wrapped_lines.push(prev_boundary_ix..first_ix);
+                                prev_boundary_ix = first_ix;
+                                let continuation = wrap_one(&line_str[first_ix..]);
+                                valid_widths.intersect(continuation.valid_widths);
+                                for boundary in continuation.boundaries {
+                                    let ix = first_ix + boundary.ix;
+                                    wrapped_lines.push(prev_boundary_ix..ix);
+                                    prev_boundary_ix = ix;
+                                }
+                            }
+                        }
+                    }
+                    if prev_boundary_ix < line_len || prev_boundary_ix == 0 {
+                        wrapped_lines.push(prev_boundary_ix..line_len);
+                    }
+                    batch.push(LineItem {
+                        len: line_len,
+                        indent: indent_chars,
+                        wrapped_lines,
+                        valid_widths,
+                    });
+                }
+            } else {
+                let mut wrapped_lines = SmallVec::<[Range<usize>; 1]>::new();
+                wrapped_lines.push(0..line_len);
+                batch.push(LineItem {
+                    len: line_len,
+                    indent: 0,
+                    wrapped_lines,
+                    valid_widths: WidthRange::empty(),
+                });
+            }
+
+            row += 1;
+            since_check += 1;
+            if since_check >= 256 || line_len > 256 {
+                since_check = 0;
+                if started.elapsed() >= budget {
+                    break;
+                }
+            }
+        }
+
+        scratch.release_excess();
+        self.target.scratch = scratch;
+        char_widths.release_excess();
+        self.target.char_widths = char_widths;
+
+        if !batch.is_empty() {
+            let added = batch.len();
+            self.target.lines.extend(batch, &());
+            self.target.revision = self.target.revision.wrapping_add(1);
+            self.processed_rows += added;
+            self.rewrapped_lines = true;
+            self.next_row = row;
+        }
+
+        if let Some((inc_row, start, end)) = hit_incremental {
+            let text_system = self
+                .text_system
+                .get_or_insert_with(|| gpui::WindowTextSystem::new(cx.text_system().clone()));
+            match self.target.begin_line_wrap(inc_row, start..end, text_system, cx) {
+                LineWrapStart::Done(item) => {
+                    self.install_single_line(inc_row, item);
+                }
+                LineWrapStart::Pending(mut pending) => {
+                    if let Some(item) = self.target.step_pending_line(
+                        &mut pending,
+                        started,
+                        budget,
+                        false,
+                        text_system,
+                    ) {
+                        self.install_single_line(inc_row, item);
+                    } else {
+                        self.pending_line = Some(pending);
+                        self.work_duration += started.elapsed();
+                        return false;
+                    }
+                }
+            }
+        }
+
+        self.work_duration += started.elapsed();
+        self.pending_line.is_none() && self.next_row == rows
+    }
+
     pub(crate) fn is_complete(&self) -> bool {
         self.pending_line.is_none()
             && self.next_row == self.target.text.len_lines(ropey::LineType::LF)
@@ -836,6 +1078,7 @@ impl TextWrapper {
             preparing: false,
             reuse_lines,
             text_system: None,
+            tab_stop: None,
             processed_rows: 0,
             polls: 0,
             started: None,
@@ -853,6 +1096,7 @@ impl TextWrapper {
         target.text = text;
         target.wrapping_indent = indent;
         target.tab_size = self.tab_size;
+        target.monospace = self.monospace.clone();
         target._initialized = true;
         RewrapJob {
             target,
@@ -863,6 +1107,7 @@ impl TextWrapper {
             preparing: true,
             reuse_lines: false,
             text_system: None,
+            tab_stop: None,
             processed_rows: 0,
             polls: 0,
             started: None,

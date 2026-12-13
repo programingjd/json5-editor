@@ -133,6 +133,12 @@ test('installEditorShortcuts intercepts handled editor shortcuts and leaves unha
     ['o', { ctrlKey: true }],
     ['s', { ctrlKey: true }],
     ['-', { ctrlKey: true, shiftKey: true }],
+    ['_', { ctrlKey: true, shiftKey: true }],
+    ['+', { ctrlKey: true, shiftKey: true }],
+    ['=', { ctrlKey: true, shiftKey: true }],
+    ['6', { ctrlKey: true, shiftKey: true, code: 'Digit6' }],
+    ['+', { ctrlKey: true, shiftKey: true, code: 'NumpadAdd' }],
+    ['-', { ctrlKey: true, shiftKey: true, code: 'NumpadSubtract' }],
     ['F3', {}],
     ['F3', { shiftKey: true }],
   ]) {

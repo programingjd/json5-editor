@@ -179,6 +179,15 @@ impl<M: InputModeKind> InputBaseState<M> {
             }
         }
 
+        let target_row = self.text.offset_to_point(new_offset).row;
+        if let Some(fold) = self.display_map.folded_range_at(target_row) {
+            let boundaries = self.fold_source_boundaries(fold);
+            if new_offset > boundaries.before_open {
+                new_offset = self.text.line_end_offset(fold.end_line);
+                new_affinity = false;
+            }
+        }
+
         (new_offset, new_affinity)
     }
 

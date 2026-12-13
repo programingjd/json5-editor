@@ -8,7 +8,7 @@ import { mountEditorShell } from './editor-shell.js';
 import './editor-shell.css';
 import { readColorScheme, toggleColorSchemeOverride, observeColorScheme } from './color-scheme.js';
 import {
-  installSearchShortcut, preserveHistoryMouseButtons, preserveNativeContextMenu,
+  installEditorShortcuts, preserveHistoryMouseButtons, preserveNativeContextMenu,
 } from './browser-shortcuts.js';
 
 export function reportEditorError(error) {
@@ -38,14 +38,24 @@ export async function startEditor({ initialDocument = null } = {}) {
   fileInput.hidden = true;
   document.body.append(fileInput);
 
+  let wasmModule = null;
   const wasmReady = import('./wasm/gpui_json5_editor_web.js').then(async (wasm) => {
     await wasm.default();
+    wasmModule = wasm;
     return wasm;
   });
-  const stopSearchShortcut = installSearchShortcut(() => {
-    if (!document.getElementById('document-loading').hidden) return;
-    void wasmReady.then(wasm => wasm.open_search()).catch(reportEditorError);
+  const stopEditorShortcuts = installEditorShortcuts(({ key, shift, repeat }) => {
+    if (!document.getElementById('document-loading').hidden) return true;
+    if (!wasmModule) return true;
+    return wasmModule.handle_editor_shortcut(key, shift, repeat);
   });
+  const onSearchRequested = () => {
+    if (!document.getElementById('document-loading').hidden) return;
+    queueMicrotask(() => {
+      void wasmReady.then(wasm => wasm.open_search()).catch(reportEditorError);
+    });
+  };
+  window.addEventListener('gpui-json5-search', onSearchRequested);
   const stopPreservingHistoryMouseButtons = preserveHistoryMouseButtons();
   const [wasm, fonts, hostedDocument] = await Promise.all([
     wasmReady,
@@ -163,7 +173,8 @@ export async function startEditor({ initialDocument = null } = {}) {
   window.addEventListener('pagehide', event => {
     if (!event.persisted) {
       stopObserving();
-      stopSearchShortcut();
+      stopEditorShortcuts();
+      window.removeEventListener('gpui-json5-search', onSearchRequested);
       stopPreservingHistoryMouseButtons();
       stopPreservingContextMenu();
       window.removeEventListener('blur', resetCanvasHover);

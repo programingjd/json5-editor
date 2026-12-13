@@ -139,9 +139,13 @@ impl FoldMap {
     }
 
     pub(super) fn set_candidates(&mut self, mut candidates: Vec<FoldRange>) {
-        // Sort and deduplicate by start_line
-        candidates.sort_by_key(|r| r.start_line);
-        candidates.dedup_by_key(|r| r.start_line);
+        // Sort and deduplicate by start_line (skip O(N log N) sort when already sorted).
+        if !candidates.is_sorted_by_key(|r| r.start_line) {
+            candidates.sort_by_key(|r| r.start_line);
+        }
+        if candidates.windows(2).any(|w| w[0].start_line == w[1].start_line) {
+            candidates.dedup_by_key(|r| r.start_line);
+        }
         self.candidates = candidates;
 
         // Remove any folded ranges that are no longer in candidates

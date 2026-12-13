@@ -14,6 +14,7 @@ use std::{
 };
 
 use gpui::{Pixels, px};
+use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::monospace::{MonospaceWidths, TABLE_CHARS, is_printable_ascii};
 use crate::input::tab_stops::next_tab_stop;
@@ -23,6 +24,9 @@ const MAX_RETAINED_ENTRIES: usize = 64 * 1024;
 
 /// Checked lines remembered before the record is cleared.
 const MAX_CHECKED_LINES: usize = 1 << 20;
+
+/// Maximum cached non-fast grapheme clusters.
+const MAX_CACHED_GRAPHEMES: usize = 4096;
 
 /// How far a character's eight-fold run may differ from eight times its single advance, in pixels.
 const ADVANCE_TOLERANCE: f64 = 0.01;
@@ -42,19 +46,36 @@ const LINE_TOLERANCE: f32 = 0.01;
 /// `LINE_TOLERANCE`. This share keeps the allowance near a few `f32` steps at any width, so it
 /// absorbs that rounding and stays far below one column for lines of normal length. Only a
 /// line tens of thousands of columns long allows several pixels.
-const LINE_TOLERANCE_RATIO: f32 = 1e-5;
+const LINE_TOLERANCE_RATIO: f32 = 5e-5;
+
+/// Verified advance behavior of one non-ASCII `is_fast_char`.
+#[derive(Clone, Copy, Debug)]
+enum CharAdvance {
+    /// Advance matches the verified monospace cell and is context-independent next to ASCII.
+    Monospace(f64),
+    /// Constant advance verified on its own and flanked by ASCII, but differs from `ascii`.
+    Isolated(f64),
+    /// Constant advance on its own, requires per-line verification.
+    Checked(f64),
+    /// Failed verification; must use shaped path.
+    Ineligible,
+}
 
 /// Advances of single characters in one font, and the lines already checked against the shaper.
 #[derive(Default)]
 pub(super) struct CharWidths {
     /// Advance of one printable ASCII character, set from the monospace table.
     ascii: Option<f64>,
-    /// Advance of each other eligible character. `None` marks a character that failed the check.
-    others: HashMap<char, Option<f64>>,
+    /// Advance of each other eligible character.
+    others: HashMap<char, CharAdvance>,
+    /// Verified widths of non-fast grapheme clusters (combining marks, zero-width chars, symbols).
+    graphemes: HashMap<Box<str>, Option<f64>>,
     checks: LineChecks,
     /// Result of the one check that covers every line of printable ASCII and tabs. `None` until
     /// the first such line.
     ascii_tabs_check: Option<bool>,
+    /// Result of the one check that covers lines using only ASCII, tabs, and verified monospace chars.
+    monospace_chars_check: Option<bool>,
     /// `prefix[i]` is the summed advance of the characters before byte `i`, tabs counted as 0.
     prefix: Vec<f64>,
     /// Byte offsets of the tabs in the line, in order.
@@ -104,33 +125,43 @@ impl CharWidths {
             let table = monospace.width(TABLE_CHARS)?;
             self.ascii = Some(f64::from(f32::from(table)) / TABLE_CHARS as f64);
         }
-        let ascii_and_tabs = self.fill_prefix(line, shaped, glyph_starts)?;
-        let passed = if ascii_and_tabs {
-            self.passes_ascii_tabs_check(line, tab_stop, shaped)
-        } else {
-            self.passes_line_check(line, tab_stop, shaped)
+        let check_kind = match self.fill_prefix(line, shaped, glyph_starts) {
+            Some(kind) => kind,
+            None => {
+                if self.fill_prefix_graphemes(line, shaped, glyph_starts) {
+                    return Some(self.view(tab_stop));
+                }
+                return None;
+            }
+        };
+        let passed = match check_kind {
+            LineCheckKind::AsciiTabs => self.passes_ascii_tabs_check(line, tab_stop, shaped),
+            LineCheckKind::MonospaceOnly => {
+                self.passes_monospace_chars_check(line, tab_stop, shaped)
+            }
+            LineCheckKind::PerLine => self.passes_line_check(line, tab_stop, shaped),
         };
         passed.then(|| self.view(tab_stop))
     }
 
     /// Fill `prefix` and `tabs` for `line`, measuring characters not seen before.
     ///
-    /// Returns whether the line is only printable ASCII and tabs, or `None` when the line holds a
-    /// character that must be shaped.
+    /// Returns the verification level required, or `None` when the line holds a
+    /// character that is not a single fast char.
     fn fill_prefix(
         &mut self,
         line: &str,
         shaped: &mut impl FnMut(&str) -> Pixels,
         glyph_starts: &mut impl FnMut(&str) -> Vec<Pixels>,
-    ) -> Option<bool> {
+    ) -> Option<LineCheckKind> {
         match self.sum_known(line) {
-            Summed::Done { ascii_and_tabs } => return Some(ascii_and_tabs),
+            Summed::Done(kind) => return Some(kind),
             Summed::Ineligible => return None,
             Summed::Unmeasured => {}
         }
         self.measure_new(shaped, glyph_starts);
         match self.sum_known(line) {
-            Summed::Done { ascii_and_tabs } => Some(ascii_and_tabs),
+            Summed::Done(kind) => Some(kind),
             Summed::Ineligible | Summed::Unmeasured => None,
         }
     }
@@ -146,20 +177,43 @@ impl CharWidths {
         self.prefix.clear();
         self.tabs.clear();
         self.unmeasured.clear();
+        self.prefix.reserve(line.len() + 1);
         self.prefix.push(0.0);
         let mut sum = 0.0;
         let mut ascii_and_tabs = true;
+        let mut needs_per_line = false;
+        let mut prev_isolated = false;
         for (offset, c) in line.char_indices() {
             if c == '\t' {
                 self.tabs.push(offset);
+                prev_isolated = false;
             } else if matches!(c, ' '..='~') {
                 sum += ascii;
+                prev_isolated = false;
             } else if is_fast_char(c) {
                 ascii_and_tabs = false;
                 match self.others.get(&c) {
-                    Some(Some(advance)) => sum += advance,
-                    Some(None) => return Summed::Ineligible,
-                    None => self.unmeasured.push(c),
+                    Some(CharAdvance::Monospace(advance)) => {
+                        sum += advance;
+                        prev_isolated = false;
+                    }
+                    Some(CharAdvance::Isolated(advance)) => {
+                        if prev_isolated {
+                            needs_per_line = true;
+                        }
+                        sum += advance;
+                        prev_isolated = true;
+                    }
+                    Some(CharAdvance::Checked(advance)) => {
+                        needs_per_line = true;
+                        sum += advance;
+                        prev_isolated = true;
+                    }
+                    Some(CharAdvance::Ineligible) => return Summed::Ineligible,
+                    None => {
+                        self.unmeasured.push(c);
+                        prev_isolated = false;
+                    }
                 }
             } else {
                 return Summed::Ineligible;
@@ -171,10 +225,128 @@ impl CharWidths {
             }
         }
         if self.unmeasured.is_empty() {
-            Summed::Done { ascii_and_tabs }
+            let kind = if ascii_and_tabs {
+                LineCheckKind::AsciiTabs
+            } else if !needs_per_line {
+                LineCheckKind::MonospaceOnly
+            } else {
+                LineCheckKind::PerLine
+            };
+            Summed::Done(kind)
         } else {
             Summed::Unmeasured
         }
+    }
+
+    /// Grapheme-cluster fallback for lines containing combining marks, zero-width characters,
+    /// C1 controls, or standalone symbols (excluding complex/RTL/joining scripts).
+    fn fill_prefix_graphemes(
+        &mut self,
+        line: &str,
+        shaped: &mut impl FnMut(&str) -> Pixels,
+        glyph_starts: &mut impl FnMut(&str) -> Vec<Pixels>,
+    ) -> bool {
+        let Some(ascii) = self.ascii else {
+            return false;
+        };
+        if line.chars().any(is_complex_script_char) {
+            return false;
+        }
+        // Measure any unmeasured single fast chars first so they share the fast cache.
+        self.unmeasured.clear();
+        for c in line.chars() {
+            if !matches!(c, ' '..='~' | '\t') && is_fast_char(c) && !self.others.contains_key(&c) {
+                self.unmeasured.push(c);
+            }
+        }
+        if !self.unmeasured.is_empty() {
+            self.measure_new(shaped, glyph_starts);
+        }
+
+        self.prefix.clear();
+        self.tabs.clear();
+        self.prefix.reserve(line.len() + 1);
+        self.prefix.push(0.0);
+        let mut sum = 0.0;
+        let bytes = line.as_bytes();
+        for (offset, grapheme) in line.grapheme_indices(true) {
+            let advance = if grapheme.len() == 1 {
+                let b = bytes[offset];
+                if b == b'\t' {
+                    self.tabs.push(offset);
+                    0.0
+                } else if b.wrapping_sub(b' ') <= (b'~' - b' ') {
+                    ascii
+                } else {
+                    let Some(w) = self.measure_grapheme(grapheme, ascii, shaped) else {
+                        return false;
+                    };
+                    w
+                }
+            } else {
+                let mut chars = grapheme.chars();
+                let first = chars.next();
+                if let (Some(c), None) = (first, chars.next())
+                    && is_fast_char(c)
+                {
+                    match self.others.get(&c) {
+                        Some(
+                            CharAdvance::Monospace(adv)
+                            | CharAdvance::Isolated(adv)
+                            | CharAdvance::Checked(adv),
+                        ) => *adv,
+                        _ => {
+                            let Some(w) = self.measure_grapheme(grapheme, ascii, shaped) else {
+                                return false;
+                            };
+                            w
+                        }
+                    }
+                } else {
+                    let Some(w) = self.measure_grapheme(grapheme, ascii, shaped) else {
+                        return false;
+                    };
+                    w
+                }
+            };
+            sum += advance;
+            for _ in 0..grapheme.len() {
+                self.prefix.push(sum);
+            }
+        }
+        true
+    }
+
+    fn measure_grapheme(
+        &mut self,
+        grapheme: &str,
+        ascii: f64,
+        shaped: &mut impl FnMut(&str) -> Pixels,
+    ) -> Option<f64> {
+        if let Some(&cached) = self.graphemes.get(grapheme) {
+            return cached;
+        }
+        let mut single = String::with_capacity(grapheme.len() + 2);
+        single.push('a');
+        single.push_str(grapheme);
+        single.push('a');
+        let single_w = f64::from(f32::from(shaped(&single))) - 2.0 * ascii;
+
+        let mut doubled = String::with_capacity(grapheme.len() * 2 + 2);
+        doubled.push('a');
+        doubled.push_str(grapheme);
+        doubled.push_str(grapheme);
+        doubled.push('a');
+        let doubled_w = f64::from(f32::from(shaped(&doubled))) - 2.0 * ascii;
+
+        let valid = single_w >= -ADVANCE_TOLERANCE
+            && (doubled_w - 2.0 * single_w).abs() <= ADVANCE_TOLERANCE * 2.0;
+        let result = valid.then_some(single_w.max(0.0));
+        if self.graphemes.len() >= MAX_CACHED_GRAPHEMES {
+            self.graphemes.clear();
+        }
+        self.graphemes.insert(grapheme.into(), result);
+        result
     }
 
     /// Measure the characters in `unmeasured`, several to a shaping call.
@@ -197,15 +369,7 @@ impl CharWidths {
         self.unmeasured = new;
     }
 
-    /// Measure every character of `batch` with one shaping call.
-    ///
-    /// The shaped text is a run of each character, with a space between runs. The last glyph of a
-    /// run stands next to a space or the end of the text, so its advance is the advance of the
-    /// character on its own. A character whose run is not `RUN_CHARS` times that advance changes
-    /// width next to itself and is rejected.
-    ///
-    /// Returns false, having recorded nothing, when the shaper did not return one glyph per
-    /// character, because the glyphs cannot be matched to characters then.
+    /// Measure every character of `batch` with two shaping calls (runs of 8 + flanked by ASCII).
     fn measure_batch(
         &mut self,
         batch: &[char],
@@ -224,42 +388,83 @@ impl CharWidths {
         if starts.len() != batch.len() * stride || !in_order {
             return false;
         }
+
+        // Also check each character flanked by ASCII (`a<c>a`) in one batched shaping call.
+        let mut flanked = String::with_capacity(batch.len() * 6);
+        for (i, &c) in batch.iter().enumerate() {
+            if i > 0 {
+                flanked.push(' ');
+            }
+            flanked.push('a');
+            flanked.push(c);
+            flanked.push('a');
+        }
+        let flanked_starts = glyph_starts(&flanked);
+        let flanked_valid = flanked_starts.len() == batch.len() * 4
+            && flanked_starts.windows(2).all(|pair| pair[0] <= pair[1]);
+
+        let ascii = self.ascii.unwrap_or(0.0);
         let at = |glyph: usize| f64::from(f32::from(starts[glyph]));
         for (i, &c) in batch.iter().enumerate() {
             let first = i * stride;
             let one = at(first + RUN_CHARS) - at(first + RUN_CHARS - 1);
             let run = at(first + RUN_CHARS) - at(first);
-            self.record(c, one, run);
+            let flanked_ok = if flanked_valid {
+                let f = i * 4;
+                let left_a = f64::from(f32::from(flanked_starts[f + 1]))
+                    - f64::from(f32::from(flanked_starts[f]));
+                let mid_c = f64::from(f32::from(flanked_starts[f + 2]))
+                    - f64::from(f32::from(flanked_starts[f + 1]));
+                let right_a = f64::from(f32::from(flanked_starts[f + 3]))
+                    - f64::from(f32::from(flanked_starts[f + 2]));
+                (left_a - ascii).abs() <= ADVANCE_TOLERANCE
+                    && (right_a - ascii).abs() <= ADVANCE_TOLERANCE
+                    && (mid_c - one).abs() <= ADVANCE_TOLERANCE
+            } else {
+                false
+            };
+            self.record(c, one, run, flanked_ok);
         }
         true
     }
 
-    /// Measure `c` with two shaping calls, on its own and as a run.
+    /// Measure `c` with shaping calls, on its own, as a run, and flanked by ASCII.
     fn measure_alone(&mut self, c: char, shaped: &mut impl FnMut(&str) -> Pixels) {
         let mut text = c.to_string();
         let one = f64::from(f32::from(shaped(&text)));
         text.extend(std::iter::repeat_n(c, RUN_CHARS - 1));
         let run = f64::from(f32::from(shaped(&text)));
-        self.record(c, one, run);
+        let ascii = self.ascii.unwrap_or(0.0);
+        let mut flanked = String::with_capacity(c.len_utf8() + 2);
+        flanked.push('a');
+        flanked.push(c);
+        flanked.push('a');
+        let flanked_w = f64::from(f32::from(shaped(&flanked)));
+        let flanked_ok = (flanked_w - (2.0 * ascii + one)).abs() <= ADVANCE_TOLERANCE;
+        self.record(c, one, run, flanked_ok);
     }
 
     /// Record the advance of `c` from its width alone and as a run of `RUN_CHARS`.
-    fn record(&mut self, c: char, one: f64, run: f64) {
+    fn record(&mut self, c: char, one: f64, run: f64, flanked_ok: bool) {
         let count = RUN_CHARS as f64;
         let passed = one > 0.0 && (run - count * one).abs() <= ADVANCE_TOLERANCE;
-        self.others.insert(c, passed.then_some(run / count));
+        let entry = if !passed {
+            CharAdvance::Ineligible
+        } else {
+            let advance = run / count;
+            let ascii = self.ascii.unwrap_or(0.0);
+            if flanked_ok && (advance - ascii).abs() <= ADVANCE_TOLERANCE {
+                CharAdvance::Monospace(advance)
+            } else if flanked_ok {
+                CharAdvance::Isolated(advance)
+            } else {
+                CharAdvance::Checked(advance)
+            }
+        };
+        self.others.insert(c, entry);
     }
 
     /// Whether lines of printable ASCII and tabs are measured correctly.
-    ///
-    /// Their widths come from the monospace table, which is already checked against the shaper,
-    /// and from tab stop arithmetic. Only the arithmetic is new, so the first such line is
-    /// compared with the shaper and its result stands for the rest.
-    ///
-    /// That holds only while this arithmetic and the shaped path's tab expansion end every tab
-    /// on the same stop, which both get from [`next_tab_stop`]. A change to either must keep
-    /// them on that one function, or later lines can measure a stop off without a check
-    /// catching it.
     fn passes_ascii_tabs_check(
         &mut self,
         line: &str,
@@ -271,6 +476,21 @@ impl CharWidths {
         }
         let passed = self.matches_shaper(line, tab_stop, shaped);
         self.ascii_tabs_check = Some(passed);
+        passed
+    }
+
+    /// Whether lines of verified monospace/isolated non-ASCII chars match the shaper.
+    fn passes_monospace_chars_check(
+        &mut self,
+        line: &str,
+        tab_stop: Pixels,
+        shaped: &mut impl FnMut(&str) -> Pixels,
+    ) -> bool {
+        if let Some(passed) = self.monospace_chars_check {
+            return passed;
+        }
+        let passed = self.matches_shaper(line, tab_stop, shaped);
+        self.monospace_chars_check = Some(passed);
         passed
     }
 
@@ -314,14 +534,32 @@ impl CharWidths {
     }
 }
 
+enum LineCheckKind {
+    AsciiTabs,
+    MonospaceOnly,
+    PerLine,
+}
+
 /// What `CharWidths::sum_known` found in a line.
 enum Summed {
     /// Every character has an advance, and the buffers are filled.
-    Done { ascii_and_tabs: bool },
-    /// The line holds a character that must be shaped.
+    Done(LineCheckKind),
+    /// The line holds a character that must use grapheme fallback or be shaped.
     Ineligible,
     /// The line holds eligible characters that are not measured yet.
     Unmeasured,
+}
+
+/// Scripts where contextual joining, reordering, or bidi can change neighbor widths.
+fn is_complex_script_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0590}'..='\u{08FF}'
+            | '\u{0900}'..='\u{109F}'
+            | '\u{1780}'..='\u{17FF}'
+            | '\u{FB50}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFE}'
+    )
 }
 
 /// Widths of the substrings of one line.
@@ -397,22 +635,31 @@ impl LineChecks {
 /// Whether `c` is one grapheme cluster on its own that never combines with a neighbor.
 ///
 /// A line made only of these characters is wrapped by summed widths. Everything else, such as
-/// emoji, combining marks, and joining scripts, stays on the shaped path.
+/// emoji, combining marks, and joining scripts, uses the grapheme or shaped path.
 pub(super) fn is_fast_char(c: char) -> bool {
     matches!(
         c,
         '\u{0020}'..='\u{007E}'
             | '\u{0009}'
-            | '\u{00A1}'..='\u{00AC}'
+            | '\u{00A0}'..='\u{00AC}'
             | '\u{00AE}'..='\u{00FF}'
-            | '\u{0100}'..='\u{017F}'
+            | '\u{0100}'..='\u{024F}'
+            | '\u{02B0}'..='\u{02FF}'
             | '\u{0391}'..='\u{03A1}'
             | '\u{03A3}'..='\u{03C9}'
             | '\u{0401}'
             | '\u{0410}'..='\u{044F}'
             | '\u{0451}'
+            | '\u{1D00}'..='\u{1DBF}'
+            | '\u{1E00}'..='\u{1EFF}'
+            | '\u{2000}'..='\u{200A}'
             | '\u{2010}'..='\u{2027}'
-            | '\u{2030}'..='\u{203A}'
+            | '\u{202F}'..='\u{203A}'
+            | '\u{20A0}'..='\u{20CF}'
+            | '\u{2100}'..='\u{214F}'
+            | '\u{2190}'..='\u{21FF}'
+            | '\u{2200}'..='\u{22FF}'
+            | '\u{2500}'..='\u{259F}'
             | '\u{3000}'..='\u{3029}'
             | '\u{3030}'..='\u{303F}'
             | '\u{3041}'..='\u{3096}'

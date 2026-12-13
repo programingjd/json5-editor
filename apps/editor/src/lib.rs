@@ -71,6 +71,7 @@ thread_local! {
 }
 
 struct Json5EditorGlobal {
+    app: Entity<Json5EditorApp>,
     editor: Entity<EditorState>,
     filename: Entity<SharedString>,
     syntax: Rc<RefCell<tree_sitter_highlighter::ParseSnapshot>>,
@@ -166,13 +167,6 @@ impl Json5EditorApp {
         let save_overlay = save_overlay::SaveOverlay::new(&editor, filename.clone(), window, cx);
         let convert_action = convert_action::ConvertAction::new(&editor, syntax.clone(), cx);
         let info_dialogs = info_dialogs::InfoDialogs::new(&editor, sbom_url, notice_url, cx);
-        cx.set_global(Json5EditorGlobal {
-            editor: editor.clone(),
-            filename: filename.clone(),
-            syntax: syntax.clone(),
-            save_overlay: save_overlay.clone(),
-            convert_action: convert_action.clone(),
-        });
 
         let bracket_decorations = editor.update(cx, |state, cx| {
             state.create_decorations_collection(Vec::new(), cx)
@@ -233,7 +227,11 @@ impl Json5EditorApp {
         let search_panel = search_panel::EditorSearchPanel::new(&editor, true, window, cx);
         let status_bar = status_bar::EditorStatusBar::new(&editor, cx);
         let filename_field = filename::Filename::new(filename.clone(), editor.clone(), cx);
-        cx.new(|cx: &mut Context<Self>| {
+        let editor_for_global = editor.clone();
+        let filename_for_global = filename.clone();
+        let save_overlay_for_global = save_overlay.clone();
+        let convert_action_for_global = convert_action.clone();
+        let app = cx.new(|cx: &mut Context<Self>| {
             let filename_observer = cx.observe(&filename, |_, filename, cx| {
                 update_document_name(filename.read(cx).as_ref());
             });
@@ -276,7 +274,16 @@ impl Json5EditorApp {
                 _layout_observer: layout_observer,
                 _conversion_observer: conversion_observer,
             }
-        })
+        });
+        cx.set_global(Json5EditorGlobal {
+            app: app.clone(),
+            editor: editor_for_global,
+            filename: filename_for_global,
+            syntax,
+            save_overlay: save_overlay_for_global,
+            convert_action: convert_action_for_global,
+        });
+        app
     }
 
     fn open(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -340,6 +347,110 @@ impl Json5EditorApp {
             ScopeCommand::CollapseChildren => editor.collapse_children(cx),
             ScopeCommand::ExpandChildren => editor.expand_children(cx),
         });
+    }
+
+    fn handle_editor_shortcut(
+        &mut self,
+        key: &str,
+        shift: bool,
+        repeat: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if (key, shift) == ("d", false) {
+            if !self.editor.read(cx).focus_handle(cx).is_focused(window) {
+                return false;
+            }
+            if !repeat && !self.modal_open(cx) && !self.convert_action.read(cx).is_busy() {
+                self.editor.update(cx, |editor, cx| {
+                    if editor.is_editable() {
+                        editor.duplicate_selection(window, cx);
+                    }
+                });
+            }
+            return true;
+        }
+
+        if key == "f3" {
+            if !self.modal_open(cx) {
+                self.search_panel
+                    .update(cx, |search, cx| search.navigate_match(shift, cx));
+            }
+            return true;
+        }
+
+        match (key, shift) {
+            ("f", false) => {
+                if !repeat && !self.modal_open(cx) {
+                    self.search_panel
+                        .update(cx, |search, cx| search.open(false, window, cx));
+                }
+                true
+            }
+            ("r", false) => {
+                if !repeat && !self.modal_open(cx) {
+                    self.search_panel
+                        .update(cx, |search, cx| search.open(true, window, cx));
+                }
+                true
+            }
+            ("o", false) => {
+                if !repeat && !self.modal_open(cx) {
+                    self.open(window, cx);
+                }
+                true
+            }
+            ("s", false) => {
+                if !repeat && !self.modal_open(cx) {
+                    self.save(window, cx);
+                }
+                true
+            }
+            ("b", false) => {
+                if !repeat {
+                    self.repair(window, cx);
+                }
+                true
+            }
+            ("i", false) => {
+                if !repeat {
+                    self.indent(window, cx);
+                }
+                true
+            }
+            ("j", false) => {
+                if !repeat && !self.modal_open(cx) {
+                    self.convert_action
+                        .update(cx, |action, cx| action.convert(cx));
+                }
+                true
+            }
+            ("-" | "_", true) => {
+                if !repeat {
+                    self.change_scopes(ScopeCommand::CollapseAll, cx);
+                }
+                true
+            }
+            ("+" | "=", true) => {
+                if !repeat {
+                    self.change_scopes(ScopeCommand::ExpandAll, cx);
+                }
+                true
+            }
+            ("-", false) => {
+                if !repeat {
+                    self.change_scopes(ScopeCommand::CollapseChildren, cx);
+                }
+                true
+            }
+            ("+" | "=", false) => {
+                if !repeat {
+                    self.change_scopes(ScopeCommand::ExpandChildren, cx);
+                }
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1053,6 +1164,34 @@ pub fn open_search() {
 }
 
 #[wasm_bindgen]
+pub fn handle_editor_shortcut(key: &str, shift: bool, repeat: bool) -> bool {
+    let mut handled = false;
+    APPLICATION.with(|application| {
+        let application = application.borrow();
+        let Some(handle) = application.as_ref() else {
+            return;
+        };
+        handle.update(|cx| {
+            let Some(window) = cx.windows().into_iter().next() else {
+                return;
+            };
+            let _ = cx.update_window(window, |_, window, cx| {
+                let Some(app) = cx
+                    .try_global::<Json5EditorGlobal>()
+                    .map(|global| global.app.clone())
+                else {
+                    return;
+                };
+                handled = app.update(cx, |app, cx| {
+                    app.handle_editor_shortcut(key, shift, repeat, window, cx)
+                });
+            });
+        });
+    });
+    handled
+}
+
+#[wasm_bindgen]
 pub fn consume_custom_context_menu() -> bool {
     APPLICATION.with(|application| {
         application
@@ -1135,18 +1274,15 @@ pub fn finish_save(name: String, error: String) {
     });
 }
 
-#[wasm_bindgen]
-pub fn open_prepared_json5_file(
+fn install_prepared_document(
     name: String,
-    view: String,
+    ready: prepared_document::ReadyDocument,
+    fallback_view: Option<String>,
     highlights: Vec<u32>,
     folds: Vec<u32>,
     brackets: Vec<u32>,
     diagnostics: String,
 ) -> bool {
-    let Ok(preparation) = prepared_document::take_ready(&view) else {
-        return false;
-    };
     let mut installed = false;
     APPLICATION.with(|application| {
         let application = application.borrow();
@@ -1173,28 +1309,39 @@ pub fn open_prepared_json5_file(
                 };
                 syntax.borrow_mut().prepare_open();
                 editor.update(cx, |state, cx| {
-                    // The worker's final projection often matches the streamed
-                    // preview exactly. Reuse its existing wrap/layout map rather
-                    // than replacing and measuring the entire document again.
-                    // Compare bytes before reusing: JSON5 comments or incomplete
-                    // preview tokens can legitimately produce a different view.
-                    if let Some(preparation) = preparation {
-                        if !state.set_prepared_value(preparation, window, cx) {
-                            return;
+                    match ready {
+                        prepared_document::ReadyDocument::Prepared(preparation) => {
+                            if !state.set_prepared_value(preparation, window, cx) {
+                                return;
+                            }
                         }
-                    } else if streaming::is_receiving() && state.text() == view.as_str() {
-                        log::info!("[JSON5 load] reusing the streamed preview buffer");
-                    } else {
-                        state.set_value(view.as_str(), window, cx);
-                    }
-                    if state.text() != view.as_str() {
-                        log::error!("Document installation changed the worker's formatted text");
-                        return;
+                        prepared_document::ReadyDocument::ReusedStream => {
+                            if !streaming::is_receiving() {
+                                return;
+                            }
+                            log::info!("[JSON5 load] reusing the streamed preview buffer");
+                        }
+                        prepared_document::ReadyDocument::None => {
+                            let Some(view) = fallback_view.as_deref() else {
+                                return;
+                            };
+                            if streaming::is_receiving() && state.text() == view {
+                                log::info!("[JSON5 load] reusing the streamed preview buffer");
+                            } else {
+                                state.set_value(view, window, cx);
+                            }
+                            if state.text() != view {
+                                log::error!(
+                                    "Document installation changed the worker's formatted text"
+                                );
+                                return;
+                            }
+                        }
                     }
                     if let Err(error) = syntax.borrow_mut().install(
-                        &highlights,
+                        highlights,
                         &folds,
-                        &brackets,
+                        brackets,
                         &diagnostics,
                         state.text(),
                     ) {
@@ -1232,6 +1379,48 @@ pub fn open_prepared_json5_file(
 }
 
 #[wasm_bindgen]
+pub fn open_prepared_json5_file_by_id(
+    id: u32,
+    name: String,
+    highlights: Vec<u32>,
+    folds: Vec<u32>,
+    brackets: Vec<u32>,
+    diagnostics: String,
+) -> bool {
+    let Ok(ready) = prepared_document::take_ready_by_id(id) else {
+        return false;
+    };
+    install_prepared_document(name, ready, None, highlights, folds, brackets, diagnostics)
+}
+
+#[wasm_bindgen]
+pub fn open_prepared_json5_file(
+    name: String,
+    view: String,
+    highlights: Vec<u32>,
+    folds: Vec<u32>,
+    brackets: Vec<u32>,
+    diagnostics: String,
+) -> bool {
+    let Ok(preparation) = prepared_document::take_ready(&view) else {
+        return false;
+    };
+    let ready = match preparation {
+        Some(prep) => prepared_document::ReadyDocument::Prepared(prep),
+        None => prepared_document::ReadyDocument::None,
+    };
+    install_prepared_document(
+        name,
+        ready,
+        Some(view),
+        highlights,
+        folds,
+        brackets,
+        diagnostics,
+    )
+}
+
+#[wasm_bindgen]
 pub fn apply_syntax_result(
     revision: u32,
     highlights: Vec<u32>,
@@ -1256,9 +1445,9 @@ pub fn apply_syntax_result(
             }
             editor.update(cx, |state, cx| {
                 if let Err(error) = syntax.borrow_mut().install(
-                    &highlights,
+                    highlights,
                     &folds,
-                    &brackets,
+                    brackets,
                     &diagnostics,
                     state.text(),
                 ) {

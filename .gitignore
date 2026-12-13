@@ -16,6 +16,8 @@
 /standalone.zip
 /sbom.json
 
+/test.json
+
 # Local editor and operating-system files
 /.idea/
 /.vscode/

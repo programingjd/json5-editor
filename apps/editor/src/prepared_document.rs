@@ -8,7 +8,8 @@ use wasm_bindgen::prelude::*;
 
 struct PendingDocument {
     id: u32,
-    content: SharedString,
+    byte_len: usize,
+    reused_stream: bool,
     preparation: Option<InputPreparation>,
 }
 
@@ -34,21 +35,36 @@ fn with_editor(action: impl FnOnce(Entity<EditorState>, &mut App)) -> bool {
     available
 }
 
-#[wasm_bindgen]
-pub fn prepare_json5_file(id: u32, view: String) -> bool {
+fn begin_prepare(id: u32, view: String) -> bool {
+    let byte_len = view.len();
     let content: SharedString = view.into();
     with_editor(|editor, cx| {
         let state = editor.read(cx);
         let reuse = crate::streaming::is_receiving() && state.text() == content.as_str();
-        let preparation = (!reuse).then(|| state.prepare_value(content.clone()));
+        let preparation = (!reuse).then(|| state.prepare_value(content));
         PENDING.with(|pending| {
             *pending.borrow_mut() = Some(PendingDocument {
                 id,
-                content,
+                byte_len,
+                reused_stream: reuse,
                 preparation,
             })
         });
     })
+}
+
+#[wasm_bindgen]
+pub fn prepare_json5_file(id: u32, view: String) -> bool {
+    begin_prepare(id, view)
+}
+
+#[wasm_bindgen]
+pub fn prepare_json5_file_bytes(id: u32, view_bytes: Vec<u8>) -> bool {
+    let view = match String::from_utf8(view_bytes) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    };
+    begin_prepare(id, view)
 }
 
 /// 0: more batches, 1: ready to commit, -1: cancelled or unavailable.
@@ -56,18 +72,30 @@ pub fn prepare_json5_file(id: u32, view: String) -> bool {
 pub fn advance_json5_file_preparation(id: u32) -> i32 {
     let mut progress = -1;
     with_editor(|editor, cx| {
-        PENDING.with(|pending| {
+        let mut document = PENDING.with(|pending| {
             let mut pending = pending.borrow_mut();
-            let Some(document) = pending.as_mut().filter(|document| document.id == id) else {
-                return;
-            };
-            progress = match document.preparation.as_mut() {
+            if pending.as_ref().is_some_and(|document| document.id == id) {
+                pending.take()
+            } else {
+                None
+            }
+        });
+        if let Some(doc) = document.as_mut() {
+            progress = match doc.preparation.as_mut() {
                 Some(preparation) => i32::from(
                     editor.update(cx, |state, cx| state.advance_preparation(preparation, cx)),
                 ),
                 None => 1,
             };
-        });
+        }
+        if let Some(doc) = document {
+            PENDING.with(|pending| {
+                let mut pending = pending.borrow_mut();
+                if pending.is_none() {
+                    *pending = Some(doc);
+                }
+            });
+        }
     });
     progress
 }
@@ -83,9 +111,7 @@ pub fn json5_file_preparation_progress(id: u32) -> Vec<u32> {
         let total = document
             .preparation
             .as_ref()
-            .map_or(document.content.len(), |preparation| {
-                preparation.text().len()
-            });
+            .map_or(document.byte_len, InputPreparation::byte_len);
         let processed = document
             .preparation
             .as_ref()
@@ -104,12 +130,35 @@ pub fn cancel_json5_file_preparation(id: u32) {
     });
 }
 
+pub(super) enum ReadyDocument {
+    Prepared(InputPreparation),
+    ReusedStream,
+    None,
+}
+
+pub(super) fn take_ready_by_id(id: u32) -> Result<ReadyDocument, ()> {
+    PENDING.with(|pending| {
+        let Some(document) = pending.borrow_mut().take() else {
+            return Ok(ReadyDocument::None);
+        };
+        if document.id != id {
+            return Err(());
+        }
+        match document.preparation {
+            Some(prep) if prep.is_complete() => Ok(ReadyDocument::Prepared(prep)),
+            Some(_) => Err(()),
+            None if document.reused_stream => Ok(ReadyDocument::ReusedStream),
+            None => Err(()),
+        }
+    })
+}
+
 pub(super) fn take_ready(view: &str) -> Result<Option<InputPreparation>, ()> {
     PENDING.with(|pending| {
         let Some(document) = pending.borrow_mut().take() else {
             return Ok(None);
         };
-        if document.content.as_str() != view
+        if document.byte_len != view.len()
             || document
                 .preparation
                 .as_ref()

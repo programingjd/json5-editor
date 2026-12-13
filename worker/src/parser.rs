@@ -62,6 +62,25 @@ impl DocumentParser {
     }
 
     pub(super) fn analyze(&mut self, source: &str) -> SyntaxResult {
+        if is_blank(source) {
+            self.tree = self.parser.parse(source, self.tree.as_ref());
+            return SyntaxResult {
+                highlights: Vec::new(),
+                folds: Vec::new(),
+                brackets: Vec::new(),
+                diagnostics: "[]".into(),
+            };
+        }
+        if let Some(fast) = try_fast_analyze(source) {
+            // Valid JSON5 fast path avoids allocating a multi-hundred-MB CST on
+            // large files; convert_to_json and invalid edits parse on demand.
+            self.tree = None;
+            return fast;
+        }
+        self.analyze_with_tree_sitter(source)
+    }
+
+    pub(super) fn analyze_with_tree_sitter(&mut self, source: &str) -> SyntaxResult {
         self.tree = self.parser.parse(source, self.tree.as_ref());
         if is_blank(source) {
             return SyntaxResult {
@@ -424,4 +443,662 @@ fn json5_structure(source: &str) -> (Vec<[u32; 4]>, Vec<(usize, usize)>, Vec<Ran
         strings.push(quote_start..source.len());
     }
     (folds, pairs, strings)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContainerKind {
+    Object,
+    Array,
+}
+
+#[derive(Clone, Copy)]
+struct OpenContainer {
+    kind: ContainerKind,
+    open_pos: usize,
+    bracket_idx: usize,
+    fold_idx: usize,
+    start_line: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expect {
+    Value,
+    ObjectKeyOrClose,
+    ObjectColon,
+    ObjectCommaOrClose,
+    ArrayValueOrClose,
+    ArrayCommaOrClose,
+    Done,
+}
+
+#[inline]
+fn push_highlight(highlights: &mut Vec<u32>, start: usize, end: usize, semantic: u32) {
+    if start >= end {
+        return;
+    }
+    let start = start as u32;
+    let end = end as u32;
+    let len = highlights.len();
+    if len >= 3 && highlights[len - 2] == start && highlights[len - 1] == semantic {
+        highlights[len - 2] = end;
+    } else {
+        highlights.extend_from_slice(&[start, end, semantic]);
+    }
+}
+
+#[inline]
+fn is_ascii_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+#[inline]
+fn is_ascii_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// Single-pass iterative JSON5 validator and syntax extractor.
+///
+/// Returns `Some(SyntaxResult)` only when the entire input is provably valid JSON5
+/// with identical highlights, folds, and bracket endpoints to the Tree-sitter path.
+/// Any syntax error, invalid escape, or non-ASCII syntax edge case returns `None`
+/// so the caller falls back to Tree-sitter's full parser and error recovery.
+fn try_fast_analyze(source: &str) -> Option<SyntaxResult> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    if len > u32::MAX as usize {
+        return None;
+    }
+
+    let mut pos = 0usize;
+    let mut line = 0usize;
+    let mut line_start = 0usize;
+    let mut highlights = Vec::with_capacity((len / 6).min(16 * 1024 * 1024));
+    let mut folds = Vec::with_capacity((len / 48).min(4 * 1024 * 1024));
+    let mut brackets = Vec::with_capacity((len / 48).min(4 * 1024 * 1024));
+    let mut stack = Vec::<OpenContainer>::with_capacity(64);
+    let mut has_single_line_fold = false;
+    let mut needs_fold_sort = false;
+    let mut last_fold_start_line: Option<usize> = None;
+
+    let skip_trivia = |pos: &mut usize,
+                       line: &mut usize,
+                       line_start: &mut usize,
+                       highlights: &mut Vec<u32>|
+     -> Option<()> {
+        while *pos < len {
+            let b = bytes[*pos];
+            match b {
+                b' ' | b'\t' | b'\r' | 0x0b | 0x0c => {
+                    *pos += 1;
+                }
+                b'\n' => {
+                    *line += 1;
+                    *pos += 1;
+                    *line_start = *pos;
+                }
+                0xEF if bytes.get(*pos + 1) == Some(&0xBB) && bytes.get(*pos + 2) == Some(&0xBF) => {
+                    *pos += 3;
+                }
+                b'/' => match bytes.get(*pos + 1) {
+                    Some(b'/') => {
+                        let start = *pos;
+                        *pos += 2;
+                        while *pos < len {
+                            let cb = bytes[*pos];
+                            if cb == b'\n' {
+                                break;
+                            }
+                            if cb == b'\r' {
+                                return None;
+                            }
+                            if cb == 0xE2
+                                && bytes.get(*pos + 1) == Some(&0x80)
+                                && matches!(bytes.get(*pos + 2), Some(0xA8 | 0xA9))
+                            {
+                                return None;
+                            }
+                            *pos += 1;
+                        }
+                        push_highlight(highlights, start, *pos, 8);
+                    }
+                    Some(b'*') => {
+                        let start = *pos;
+                        *pos += 2;
+                        let mut closed = false;
+                        while *pos < len {
+                            let cb = bytes[*pos];
+                            if cb == b'*' && bytes.get(*pos + 1) == Some(&b'/') {
+                                *pos += 2;
+                                closed = true;
+                                break;
+                            }
+                            if cb == b'\n' {
+                                *line += 1;
+                                *line_start = *pos + 1;
+                            }
+                            *pos += 1;
+                        }
+                        if !closed {
+                            return None;
+                        }
+                        push_highlight(highlights, start, *pos, 8);
+                    }
+                    _ => break,
+                },
+                b if b >= 0x80 => return None,
+                _ => break,
+            }
+        }
+        Some(())
+    };
+
+    let parse_string = |pos: &mut usize,
+                        line: &mut usize,
+                        line_start: &mut usize,
+                        highlights: &mut Vec<u32>,
+                        base_semantic: u32|
+     -> Option<()> {
+        let delim = bytes[*pos];
+        let mut seg_start = *pos;
+        *pos += 1;
+        while *pos < len {
+            let b = bytes[*pos];
+            if b == delim {
+                *pos += 1;
+                push_highlight(highlights, seg_start, *pos, base_semantic);
+                return Some(());
+            }
+            if b == b'\\' {
+                let esc_start = *pos;
+                push_highlight(highlights, seg_start, esc_start, base_semantic);
+                let next = *bytes.get(*pos + 1)?;
+                *pos += 2;
+                match next {
+                    b'\'' | b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'v' => {}
+                    b'0' => {
+                        if bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+                            return None;
+                        }
+                    }
+                    b'x' => {
+                        if *pos + 2 > len
+                            || !bytes[*pos].is_ascii_hexdigit()
+                            || !bytes[*pos + 1].is_ascii_hexdigit()
+                        {
+                            return None;
+                        }
+                        *pos += 2;
+                    }
+                    b'u' => {
+                        if *pos + 4 > len
+                            || !bytes[*pos].is_ascii_hexdigit()
+                            || !bytes[*pos + 1].is_ascii_hexdigit()
+                            || !bytes[*pos + 2].is_ascii_hexdigit()
+                            || !bytes[*pos + 3].is_ascii_hexdigit()
+                        {
+                            return None;
+                        }
+                        *pos += 4;
+                    }
+                    b'\n' => {
+                        *line += 1;
+                        *line_start = *pos;
+                    }
+                    b'\r' => {
+                        if bytes.get(*pos) == Some(&b'\n') {
+                            *pos += 1;
+                            *line += 1;
+                            *line_start = *pos;
+                        }
+                    }
+                    _ => return None,
+                }
+                push_highlight(highlights, esc_start, *pos, 9);
+                seg_start = *pos;
+                continue;
+            }
+            if b < 0x20 {
+                return None;
+            }
+            *pos += 1;
+        }
+        None
+    };
+
+    let mut expect = Expect::Value;
+    loop {
+        skip_trivia(&mut pos, &mut line, &mut line_start, &mut highlights)?;
+        if expect == Expect::Done {
+            if pos != len {
+                return None;
+            }
+            break;
+        }
+        if pos >= len {
+            return None;
+        }
+
+        let b = bytes[pos];
+        match expect {
+            Expect::ObjectKeyOrClose => {
+                if b == b'}' {
+                    let open = stack.pop()?;
+                    if open.kind != ContainerKind::Object {
+                        return None;
+                    }
+                    let close_pos = pos;
+                    brackets[open.bracket_idx * 2 + 1] = close_pos as u32;
+                    brackets.push(close_pos as u32);
+                    brackets.push(open.open_pos as u32);
+                    if line > open.start_line {
+                        folds[open.fold_idx * 4 + 1] = line as u32;
+                        folds[open.fold_idx * 4 + 3] = (close_pos - line_start + 1) as u32;
+                    } else {
+                        has_single_line_fold = true;
+                    }
+                    pos += 1;
+                    expect = match stack.last() {
+                        Some(OpenContainer {
+                            kind: ContainerKind::Object,
+                            ..
+                        }) => Expect::ObjectCommaOrClose,
+                        Some(OpenContainer {
+                            kind: ContainerKind::Array,
+                            ..
+                        }) => Expect::ArrayCommaOrClose,
+                        None => Expect::Done,
+                    };
+                } else if b == b'"' || b == b'\'' {
+                    parse_string(&mut pos, &mut line, &mut line_start, &mut highlights, 1)?;
+                    expect = Expect::ObjectColon;
+                } else if is_ascii_ident_start(b) {
+                    let start = pos;
+                    pos += 1;
+                    while pos < len && is_ascii_ident_continue(bytes[pos]) {
+                        pos += 1;
+                    }
+                    if pos < len && (bytes[pos] == b'\\' || bytes[pos] >= 0x80) {
+                        return None;
+                    }
+                    push_highlight(&mut highlights, start, pos, 1);
+                    expect = Expect::ObjectColon;
+                } else {
+                    return None;
+                }
+            }
+            Expect::ObjectColon => {
+                if b != b':' {
+                    return None;
+                }
+                pos += 1;
+                expect = Expect::Value;
+            }
+            Expect::ObjectCommaOrClose => {
+                if b == b',' {
+                    push_highlight(&mut highlights, pos, pos + 1, 7);
+                    pos += 1;
+                    expect = Expect::ObjectKeyOrClose;
+                } else if b == b'}' {
+                    let open = stack.pop()?;
+                    if open.kind != ContainerKind::Object {
+                        return None;
+                    }
+                    let close_pos = pos;
+                    brackets[open.bracket_idx * 2 + 1] = close_pos as u32;
+                    brackets.push(close_pos as u32);
+                    brackets.push(open.open_pos as u32);
+                    if line > open.start_line {
+                        folds[open.fold_idx * 4 + 1] = line as u32;
+                        folds[open.fold_idx * 4 + 3] = (close_pos - line_start + 1) as u32;
+                    } else {
+                        has_single_line_fold = true;
+                    }
+                    pos += 1;
+                    expect = match stack.last() {
+                        Some(OpenContainer {
+                            kind: ContainerKind::Object,
+                            ..
+                        }) => Expect::ObjectCommaOrClose,
+                        Some(OpenContainer {
+                            kind: ContainerKind::Array,
+                            ..
+                        }) => Expect::ArrayCommaOrClose,
+                        None => Expect::Done,
+                    };
+                } else {
+                    return None;
+                }
+            }
+            Expect::ArrayValueOrClose => {
+                if b == b']' {
+                    let open = stack.pop()?;
+                    if open.kind != ContainerKind::Array {
+                        return None;
+                    }
+                    let close_pos = pos;
+                    brackets[open.bracket_idx * 2 + 1] = close_pos as u32;
+                    brackets.push(close_pos as u32);
+                    brackets.push(open.open_pos as u32);
+                    if line > open.start_line {
+                        folds[open.fold_idx * 4 + 1] = line as u32;
+                        folds[open.fold_idx * 4 + 3] = (close_pos - line_start + 1) as u32;
+                    } else {
+                        has_single_line_fold = true;
+                    }
+                    pos += 1;
+                    expect = match stack.last() {
+                        Some(OpenContainer {
+                            kind: ContainerKind::Object,
+                            ..
+                        }) => Expect::ObjectCommaOrClose,
+                        Some(OpenContainer {
+                            kind: ContainerKind::Array,
+                            ..
+                        }) => Expect::ArrayCommaOrClose,
+                        None => Expect::Done,
+                    };
+                } else {
+                    expect = Expect::Value;
+                }
+            }
+            Expect::ArrayCommaOrClose => {
+                if b == b',' {
+                    push_highlight(&mut highlights, pos, pos + 1, 7);
+                    pos += 1;
+                    expect = Expect::ArrayValueOrClose;
+                } else if b == b']' {
+                    let open = stack.pop()?;
+                    if open.kind != ContainerKind::Array {
+                        return None;
+                    }
+                    let close_pos = pos;
+                    brackets[open.bracket_idx * 2 + 1] = close_pos as u32;
+                    brackets.push(close_pos as u32);
+                    brackets.push(open.open_pos as u32);
+                    if line > open.start_line {
+                        folds[open.fold_idx * 4 + 1] = line as u32;
+                        folds[open.fold_idx * 4 + 3] = (close_pos - line_start + 1) as u32;
+                    } else {
+                        has_single_line_fold = true;
+                    }
+                    pos += 1;
+                    expect = match stack.last() {
+                        Some(OpenContainer {
+                            kind: ContainerKind::Object,
+                            ..
+                        }) => Expect::ObjectCommaOrClose,
+                        Some(OpenContainer {
+                            kind: ContainerKind::Array,
+                            ..
+                        }) => Expect::ArrayCommaOrClose,
+                        None => Expect::Done,
+                    };
+                } else {
+                    return None;
+                }
+            }
+            Expect::Value => match b {
+                b'{' | b'[' => {
+                    let bracket_idx = brackets.len() / 2;
+                    brackets.push(pos as u32);
+                    brackets.push(0);
+                    let fold_idx = folds.len() / 4;
+                    if last_fold_start_line == Some(line) {
+                        needs_fold_sort = true;
+                    }
+                    last_fold_start_line = Some(line);
+                    folds.extend_from_slice(&[line as u32, 0, (pos - line_start) as u32, 0]);
+                    let kind = if b == b'{' {
+                        ContainerKind::Object
+                    } else {
+                        ContainerKind::Array
+                    };
+                    stack.push(OpenContainer {
+                        kind,
+                        open_pos: pos,
+                        bracket_idx,
+                        fold_idx,
+                        start_line: line,
+                    });
+                    pos += 1;
+                    expect = if kind == ContainerKind::Object {
+                        Expect::ObjectKeyOrClose
+                    } else {
+                        Expect::ArrayValueOrClose
+                    };
+                }
+                b'"' | b'\'' => {
+                    parse_string(&mut pos, &mut line, &mut line_start, &mut highlights, 2)?;
+                    expect = match stack.last() {
+                        Some(OpenContainer {
+                            kind: ContainerKind::Object,
+                            ..
+                        }) => Expect::ObjectCommaOrClose,
+                        Some(OpenContainer {
+                            kind: ContainerKind::Array,
+                            ..
+                        }) => Expect::ArrayCommaOrClose,
+                        None => Expect::Done,
+                    };
+                }
+                b't' => {
+                    if !bytes[pos..].starts_with(b"true") {
+                        return None;
+                    }
+                    let end = pos + 4;
+                    if bytes
+                        .get(end)
+                        .is_some_and(|&next| is_ascii_ident_continue(next) || next >= 0x80)
+                    {
+                        return None;
+                    }
+                    push_highlight(&mut highlights, pos, end, 4);
+                    pos = end;
+                    expect = match stack.last() {
+                        Some(OpenContainer {
+                            kind: ContainerKind::Object,
+                            ..
+                        }) => Expect::ObjectCommaOrClose,
+                        Some(OpenContainer {
+                            kind: ContainerKind::Array,
+                            ..
+                        }) => Expect::ArrayCommaOrClose,
+                        None => Expect::Done,
+                    };
+                }
+                b'f' => {
+                    if !bytes[pos..].starts_with(b"false") {
+                        return None;
+                    }
+                    let end = pos + 5;
+                    if bytes
+                        .get(end)
+                        .is_some_and(|&next| is_ascii_ident_continue(next) || next >= 0x80)
+                    {
+                        return None;
+                    }
+                    push_highlight(&mut highlights, pos, end, 4);
+                    pos = end;
+                    expect = match stack.last() {
+                        Some(OpenContainer {
+                            kind: ContainerKind::Object,
+                            ..
+                        }) => Expect::ObjectCommaOrClose,
+                        Some(OpenContainer {
+                            kind: ContainerKind::Array,
+                            ..
+                        }) => Expect::ArrayCommaOrClose,
+                        None => Expect::Done,
+                    };
+                }
+                b'n' => {
+                    if !bytes[pos..].starts_with(b"null") {
+                        return None;
+                    }
+                    let end = pos + 4;
+                    if bytes
+                        .get(end)
+                        .is_some_and(|&next| is_ascii_ident_continue(next) || next >= 0x80)
+                    {
+                        return None;
+                    }
+                    push_highlight(&mut highlights, pos, end, 5);
+                    pos = end;
+                    expect = match stack.last() {
+                        Some(OpenContainer {
+                            kind: ContainerKind::Object,
+                            ..
+                        }) => Expect::ObjectCommaOrClose,
+                        Some(OpenContainer {
+                            kind: ContainerKind::Array,
+                            ..
+                        }) => Expect::ArrayCommaOrClose,
+                        None => Expect::Done,
+                    };
+                }
+                b'+' | b'-' | b'0'..=b'9' | b'.' | b'I' | b'N' => {
+                    let start = pos;
+                    if b == b'+' || b == b'-' {
+                        pos += 1;
+                        if pos >= len {
+                            return None;
+                        }
+                    }
+                    let nb = bytes[pos];
+                    if nb == b'I' {
+                        if !bytes[pos..].starts_with(b"Infinity") {
+                            return None;
+                        }
+                        pos += 8;
+                    } else if nb == b'N' {
+                        if !bytes[pos..].starts_with(b"NaN") {
+                            return None;
+                        }
+                        pos += 3;
+                    } else if nb == b'0' && matches!(bytes.get(pos + 1), Some(b'x' | b'X')) {
+                        pos += 2;
+                        let hex_start = pos;
+                        while pos < len && bytes[pos].is_ascii_hexdigit() {
+                            pos += 1;
+                        }
+                        if pos == hex_start {
+                            return None;
+                        }
+                    } else if nb == b'.' {
+                        pos += 1;
+                        let frac_start = pos;
+                        while pos < len && bytes[pos].is_ascii_digit() {
+                            pos += 1;
+                        }
+                        if pos == frac_start {
+                            return None;
+                        }
+                        if pos < len && matches!(bytes[pos], b'e' | b'E') {
+                            pos += 1;
+                            if pos < len && matches!(bytes[pos], b'+' | b'-') {
+                                pos += 1;
+                            }
+                            let exp_start = pos;
+                            while pos < len && bytes[pos].is_ascii_digit() {
+                                pos += 1;
+                            }
+                            if pos == exp_start {
+                                return None;
+                            }
+                        }
+                    } else if nb.is_ascii_digit() {
+                        if nb == b'0' {
+                            pos += 1;
+                            if pos < len && bytes[pos].is_ascii_digit() {
+                                return None;
+                            }
+                        } else {
+                            pos += 1;
+                            while pos < len && bytes[pos].is_ascii_digit() {
+                                pos += 1;
+                            }
+                        }
+                        if pos < len && bytes[pos] == b'.' {
+                            pos += 1;
+                            while pos < len && bytes[pos].is_ascii_digit() {
+                                pos += 1;
+                            }
+                        }
+                        if pos < len && matches!(bytes[pos], b'e' | b'E') {
+                            pos += 1;
+                            if pos < len && matches!(bytes[pos], b'+' | b'-') {
+                                pos += 1;
+                            }
+                            let exp_start = pos;
+                            while pos < len && bytes[pos].is_ascii_digit() {
+                                pos += 1;
+                            }
+                            if pos == exp_start {
+                                return None;
+                            }
+                        }
+                    } else {
+                        return None;
+                    }
+                    if bytes.get(pos).is_some_and(|&next| {
+                        is_ascii_ident_continue(next) || next == b'.' || next >= 0x80
+                    }) {
+                        return None;
+                    }
+                    push_highlight(&mut highlights, start, pos, 3);
+                    expect = match stack.last() {
+                        Some(OpenContainer {
+                            kind: ContainerKind::Object,
+                            ..
+                        }) => Expect::ObjectCommaOrClose,
+                        Some(OpenContainer {
+                            kind: ContainerKind::Array,
+                            ..
+                        }) => Expect::ArrayCommaOrClose,
+                        None => Expect::Done,
+                    };
+                }
+                _ => return None,
+            },
+            Expect::Done => unreachable!(),
+        }
+    }
+
+    if !stack.is_empty() {
+        return None;
+    }
+
+    if has_single_line_fold {
+        let mut write = 0usize;
+        let mut read = 0usize;
+        while read < folds.len() {
+            if folds[read + 1] != 0 {
+                if write != read {
+                    folds.copy_within(read..read + 4, write);
+                }
+                write += 4;
+            }
+            read += 4;
+        }
+        folds.truncate(write);
+    }
+
+    if needs_fold_sort && folds.len() >= 8 {
+        let mut grouped: Vec<[u32; 4]> = folds
+            .chunks_exact(4)
+            .map(|c| [c[0], c[1], c[2], c[3]])
+            .collect();
+        grouped.sort_unstable();
+        folds.clear();
+        for f in grouped {
+            folds.extend_from_slice(&f);
+        }
+    }
+
+    Some(SyntaxResult {
+        highlights,
+        folds,
+        brackets,
+        diagnostics: "[]".into(),
+    })
 }

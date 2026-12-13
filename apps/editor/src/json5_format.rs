@@ -1,19 +1,342 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OffsetRun {
+    view_start: usize,
+    view_end: usize,
+    source_start: usize,
+    is_source: bool,
+}
+
+#[derive(Clone, Debug)]
+struct OffsetMap {
+    runs: Vec<OffsetRun>,
+    end_source: usize,
+}
+
+impl OffsetMap {
+    fn from_source(source: &str, width: usize) -> Self {
+        let mut core = AutoIndentCore::new(RunMappedOutput::new(source.len()), 0, width);
+        let done = core.step(source, usize::MAX);
+        debug_assert!(done);
+        let mapped = core.into_output();
+        OffsetMap {
+            runs: mapped.runs,
+            end_source: mapped.end_source,
+        }
+    }
+
+    fn get(&self, view_pos: usize) -> usize {
+        let idx = self.runs.partition_point(|run| run.view_end <= view_pos);
+        if let Some(run) = self.runs.get(idx) {
+            if run.is_source {
+                run.source_start + (view_pos - run.view_start)
+            } else {
+                run.source_start
+            }
+        } else {
+            self.end_source
+        }
+    }
+
+    fn apply_edit(
+        &mut self,
+        view_range: std::ops::Range<usize>,
+        source_start: usize,
+        source_end: usize,
+        replacement_len: usize,
+        old_view_len: usize,
+    ) {
+        let view_delta = replacement_len as isize - view_range.len() as isize;
+        let source_delta = replacement_len as isize - (source_end - source_start) as isize;
+        let adjust_source = |offset: usize| -> usize {
+            if offset >= source_end {
+                offset
+                    .checked_add_signed(source_delta)
+                    .unwrap_or(source_start)
+            } else {
+                source_start + replacement_len
+            }
+        };
+
+        let mut next = Vec::with_capacity(self.runs.len() + 2);
+        let push_run = |runs: &mut Vec<OffsetRun>, run: OffsetRun| {
+            if run.view_start >= run.view_end {
+                return;
+            }
+            if let Some(last) = runs.last_mut()
+                && last.is_source == run.is_source
+                && last.view_end == run.view_start
+                && ((run.is_source
+                    && last.source_start + (last.view_end - last.view_start) == run.source_start)
+                    || (!run.is_source && last.source_start == run.source_start))
+            {
+                last.view_end = run.view_end;
+                return;
+            }
+            runs.push(run);
+        };
+
+        // Prefix: indices < view_range.start keep their exact original mapping.
+        for &run in &self.runs {
+            if run.view_end <= view_range.start {
+                push_run(&mut next, run);
+            } else if run.view_start < view_range.start {
+                push_run(
+                    &mut next,
+                    OffsetRun {
+                        view_start: run.view_start,
+                        view_end: view_range.start,
+                        source_start: run.source_start,
+                        is_source: run.is_source,
+                    },
+                );
+                break;
+            } else {
+                break;
+            }
+        }
+
+        // Replacement: [view_range.start .. view_range.start + replacement_len) maps 1:1 to source_start..
+        if replacement_len > 0 {
+            push_run(
+                &mut next,
+                OffsetRun {
+                    view_start: view_range.start,
+                    view_end: view_range.start + replacement_len,
+                    source_start,
+                    is_source: true,
+                },
+            );
+        }
+
+        // Suffix: original view indices > view_range.end shift by view_delta and adjust source.
+        // Note: if replacement_len == 0 and view_range.end < old_view_len, original index
+        // `view_range.start` must still map to `source_start` (matching the flat Vec<usize> logic
+        // where `..=view_range.start` is kept before suffix starting at `view_range.end + 1`).
+        let suffix_start_view = if replacement_len == 0 && view_range.end < old_view_len {
+            push_run(
+                &mut next,
+                OffsetRun {
+                    view_start: view_range.start,
+                    view_end: view_range.start + 1,
+                    source_start,
+                    is_source: false,
+                },
+            );
+            view_range.end + 1
+        } else {
+            view_range.end
+        };
+
+        let first_suffix = self
+            .runs
+            .partition_point(|run| run.view_end <= suffix_start_view);
+        for &run in &self.runs[first_suffix..] {
+            let orig_start = run.view_start.max(suffix_start_view);
+            let orig_end = run.view_end;
+            if orig_start >= orig_end {
+                continue;
+            }
+            let new_v_start = orig_start.wrapping_add_signed(view_delta);
+            let new_v_end = orig_end.wrapping_add_signed(view_delta);
+            if run.is_source {
+                let s0 = run.source_start + (orig_start - run.view_start);
+                let s1 = run.source_start + (orig_end - run.view_start);
+                if s0 >= source_end {
+                    push_run(
+                        &mut next,
+                        OffsetRun {
+                            view_start: new_v_start,
+                            view_end: new_v_end,
+                            source_start: adjust_source(s0),
+                            is_source: true,
+                        },
+                    );
+                } else if s1 <= source_end {
+                    push_run(
+                        &mut next,
+                        OffsetRun {
+                            view_start: new_v_start,
+                            view_end: new_v_end,
+                            source_start: source_start + replacement_len,
+                            is_source: false,
+                        },
+                    );
+                } else {
+                    let split = source_end - s0;
+                    push_run(
+                        &mut next,
+                        OffsetRun {
+                            view_start: new_v_start,
+                            view_end: new_v_start + split,
+                            source_start: source_start + replacement_len,
+                            is_source: false,
+                        },
+                    );
+                    push_run(
+                        &mut next,
+                        OffsetRun {
+                            view_start: new_v_start + split,
+                            view_end: new_v_end,
+                            source_start: adjust_source(source_end),
+                            is_source: true,
+                        },
+                    );
+                }
+            } else {
+                push_run(
+                    &mut next,
+                    OffsetRun {
+                        view_start: new_v_start,
+                        view_end: new_v_end,
+                        source_start: adjust_source(run.source_start),
+                        is_source: false,
+                    },
+                );
+            }
+        }
+
+        self.end_source = if view_range.end >= old_view_len {
+            source_start + replacement_len
+        } else {
+            adjust_source(self.end_source)
+        };
+        self.runs = next;
+    }
+
+    #[cfg(test)]
+    fn to_vec(&self, view_len: usize) -> Vec<usize> {
+        (0..=view_len).map(|i| self.get(i)).collect()
+    }
+}
+
+struct RunMappedOutput {
+    output: String,
+    runs: Vec<OffsetRun>,
+    end_source: usize,
+}
+
+impl RunMappedOutput {
+    fn new(source_len: usize) -> Self {
+        Self {
+            output: String::with_capacity(source_len + source_len / 4),
+            runs: Vec::with_capacity(source_len / 16 + 16),
+            end_source: 0,
+        }
+    }
+
+    fn push_run(&mut self, run: OffsetRun) {
+        if run.view_start >= run.view_end {
+            return;
+        }
+        if let Some(last) = self.runs.last_mut()
+            && last.is_source == run.is_source
+            && last.view_end == run.view_start
+            && ((run.is_source
+                && last.source_start + (last.view_end - last.view_start) == run.source_start)
+                || (!run.is_source && last.source_start == run.source_start))
+        {
+            last.view_end = run.view_end;
+            return;
+        }
+        self.runs.push(run);
+    }
+}
+
+impl FormatOutput for RunMappedOutput {
+    fn output(&self) -> &str {
+        &self.output
+    }
+
+    fn append_source(&mut self, source: &str, range: std::ops::Range<usize>) {
+        let v_start = self.output.len();
+        self.output.push_str(&source[range.clone()]);
+        let v_end = self.output.len();
+        self.push_run(OffsetRun {
+            view_start: v_start,
+            view_end: v_end,
+            source_start: range.start,
+            is_source: true,
+        });
+        self.end_source = range.end;
+    }
+
+    fn push_virtual(&mut self, character: char, source_anchor: usize) {
+        let v_start = self.output.len();
+        self.output.push(character);
+        let v_end = self.output.len();
+        self.push_run(OffsetRun {
+            view_start: v_start,
+            view_end: v_end,
+            source_start: source_anchor,
+            is_source: false,
+        });
+        self.end_source = source_anchor;
+    }
+
+    fn push_indent(&mut self, depth: usize, width: usize, source_anchor: usize) {
+        let spaces = depth.saturating_mul(width);
+        if spaces == 0 {
+            return;
+        }
+        let v_start = self.output.len();
+        push_spaces(&mut self.output, spaces);
+        let v_end = self.output.len();
+        self.push_run(OffsetRun {
+            view_start: v_start,
+            view_end: v_end,
+            source_start: source_anchor,
+            is_source: false,
+        });
+        self.end_source = source_anchor;
+    }
+
+    fn trim_trailing_space(&mut self) {
+        let trimmed = self.output.trim_end_matches([' ', '\t']).len();
+        if trimmed == self.output.len() {
+            return;
+        }
+        self.output.truncate(trimmed);
+        while let Some(last) = self.runs.last_mut() {
+            if last.view_start >= trimmed {
+                self.end_source = last.source_start;
+                self.runs.pop();
+            } else if last.view_end > trimmed {
+                self.end_source = if last.is_source {
+                    last.source_start + (trimmed - last.view_start)
+                } else {
+                    last.source_start
+                };
+                last.view_end = trimmed;
+                break;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 #[allow(dead_code)]
 pub(super) struct SourceProjection {
     source: String,
     view: String,
-    /// Maps every byte boundary in `view` to a byte boundary in `source`.
-    source_offsets: Vec<usize>,
+    width: usize,
+    /// Lazily materialized on the first edit so file open pays zero offset-map cost.
+    source_offsets: Option<OffsetMap>,
 }
 
 #[allow(dead_code)]
 impl SourceProjection {
     pub(super) fn new(source: &str, width: usize) -> Self {
-        let (view, source_offsets) = auto_indent_with_map(source, 0, width);
+        Self::new_owned(source.to_owned(), width)
+    }
+
+    pub(super) fn new_owned(source: String, width: usize) -> Self {
+        let view = auto_indent(&source, width);
         Self {
-            source: source.to_owned(),
+            source,
             view,
-            source_offsets,
+            width,
+            source_offsets: None,
         }
     }
 
@@ -27,34 +350,33 @@ impl SourceProjection {
 
     /// Apply one editor-buffer edit to the corresponding range in the source.
     pub(super) fn apply_edit(&mut self, view_range: std::ops::Range<usize>, replacement: &str) {
-        let source_start = self.source_offsets[view_range.start];
-        let source_end = self.source_offsets[view_range.end];
+        let old_view_len = self.view.len();
+        let map = self
+            .source_offsets
+            .get_or_insert_with(|| OffsetMap::from_source(&self.source, self.width));
+        let source_start = map.get(view_range.start);
+        let source_end = map.get(view_range.end);
         self.source
             .replace_range(source_start..source_end, replacement);
-
-        let source_delta = replacement.len() as isize - (source_end - source_start) as isize;
-        let mut source_offsets =
-            Vec::with_capacity(self.source_offsets.len() - view_range.len() + replacement.len());
-        source_offsets.extend_from_slice(&self.source_offsets[..=view_range.start]);
-        for byte in 1..=replacement.len() {
-            source_offsets.push(source_start + byte);
-        }
-        let suffix_start = view_range
-            .end
-            .saturating_add(1)
-            .min(self.source_offsets.len());
-        source_offsets.extend(self.source_offsets[suffix_start..].iter().map(|offset| {
-            if *offset >= source_end {
-                offset
-                    .checked_add_signed(source_delta)
-                    .unwrap_or(source_start)
-            } else {
-                source_start + replacement.len()
-            }
-        }));
-
+        map.apply_edit(
+            view_range.clone(),
+            source_start,
+            source_end,
+            replacement.len(),
+            old_view_len,
+        );
         self.view.replace_range(view_range, replacement);
-        self.source_offsets = source_offsets;
+    }
+}
+
+fn push_spaces(output: &mut String, mut count: usize) {
+    const SPACES: &str = "                                                                ";
+    while count >= SPACES.len() {
+        output.push_str(SPACES);
+        count -= SPACES.len();
+    }
+    if count > 0 {
+        output.push_str(&SPACES[..count]);
     }
 }
 
@@ -677,9 +999,7 @@ impl FormatOutput for String {
     }
 
     fn push_indent(&mut self, depth: usize, width: usize, _source_anchor: usize) {
-        for _ in 0..depth.saturating_mul(width) {
-            self.push(' ');
-        }
+        push_spaces(self, depth.saturating_mul(width));
     }
 
     fn trim_trailing_space(&mut self) {
@@ -688,11 +1008,13 @@ impl FormatOutput for String {
     }
 }
 
+#[cfg(test)]
 struct MappedOutput {
     output: String,
     source_offsets: Vec<usize>,
 }
 
+#[cfg(test)]
 impl MappedOutput {
     fn with_source_capacity(source_len: usize) -> Self {
         let output = String::with_capacity(source_len + source_len / 4);
@@ -705,6 +1027,7 @@ impl MappedOutput {
     }
 }
 
+#[cfg(test)]
 impl FormatOutput for MappedOutput {
     fn output(&self) -> &str {
         &self.output
@@ -731,6 +1054,7 @@ impl FormatOutput for MappedOutput {
     }
 }
 
+#[cfg(test)]
 fn auto_indent_with_map(
     source: &str,
     initial_depth: usize,
@@ -779,14 +1103,25 @@ impl PendingLookahead {
         source: &str,
         budget: usize,
     ) -> (usize, Option<Option<char>>) {
+        let bytes = source.as_bytes();
         let mut scanned = 0usize;
-        let scan_start = *self.scan_pos_mut();
-        while *self.scan_pos_mut() < source.len() && scanned < budget {
-            let pos = *self.scan_pos_mut();
-            let character = source[pos..].chars().next().expect("valid utf8");
-            if !character.is_whitespace() {
-                return (scanned, Some(Some(character)));
-            }
+        let mut pos = *self.scan_pos_mut();
+        while pos < bytes.len() && scanned < budget {
+            let b = bytes[pos];
+            let (character, len) = if b < 0x80 {
+                if !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+                    *self.scan_pos_mut() = pos;
+                    return (scanned, Some(Some(b as char)));
+                }
+                (b as char, 1)
+            } else {
+                let character = source[pos..].chars().next().expect("valid utf8");
+                if !character.is_whitespace() {
+                    *self.scan_pos_mut() = pos;
+                    return (scanned, Some(Some(character)));
+                }
+                (character, character.len_utf8())
+            };
             if let Self::AfterBlockComment {
                 anchor,
                 starts_with_ws,
@@ -801,14 +1136,13 @@ impl PendingLookahead {
                     *has_newline = true;
                 }
             }
-            let len = character.len_utf8();
-            *self.scan_pos_mut() += len;
+            pos += len;
             scanned += len;
         }
-        if *self.scan_pos_mut() >= source.len() {
+        *self.scan_pos_mut() = pos;
+        if pos >= bytes.len() {
             (scanned, Some(None))
         } else {
-            let _ = scan_start;
             (scanned, None)
         }
     }
@@ -882,7 +1216,9 @@ impl<O: FormatOutput> AutoIndentCore<O> {
         let max_bytes = max_bytes.max(1);
         let mut work = 0usize;
         let width = self.width;
-        while work < max_bytes && (self.pending_lookahead.is_some() || self.pos < source.len()) {
+        let bytes = source.as_bytes();
+        let len = bytes.len();
+        while work < max_bytes && (self.pending_lookahead.is_some() || self.pos < len) {
             if let Some(mut lookahead) = self.pending_lookahead.take() {
                 let remaining = max_bytes - work;
                 let (scanned, result) = lookahead.step_whitespace(source, remaining);
@@ -899,10 +1235,97 @@ impl<O: FormatOutput> AutoIndentCore<O> {
             }
 
             let source_start = self.pos;
-            let character = source[source_start..].chars().next().expect("valid utf8");
-            let source_end = source_start + character.len_utf8();
+            let remaining = max_bytes - work;
+
+            // Bulk fast paths for strings, comments, and plain tokens when budget allows.
+            if let Some(delimiter) = self.quote {
+                let delim = delimiter as u8;
+                if !self.escaped {
+                    // Each copied byte counts as 2 units of work (input + output).
+                    let max_run = (remaining / 2).max(1);
+                    let limit = source_start.saturating_add(max_run).min(len);
+                    let mut i = source_start;
+                    while i < limit {
+                        let b = bytes[i];
+                        if b == delim || b == b'\\' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    // Ensure we didn't split a multi-byte UTF-8 character at `limit`.
+                    if i == limit && i < len && !source.is_char_boundary(i) {
+                        while i < len && !source.is_char_boundary(i) {
+                            i += 1;
+                        }
+                    }
+                    if i > source_start {
+                        self.output.append_source(source, source_start..i);
+                        self.pos = i;
+                        work += (i - source_start) * 2;
+                        continue;
+                    }
+                    // Stopped on `delim` or `\\` right at `source_start`.
+                    if bytes[source_start] == delim {
+                        self.output.append_source(source, source_start..source_start + 1);
+                        self.quote = None;
+                        self.pos = source_start + 1;
+                        work += 2;
+                        continue;
+                    }
+                    // Backslash: consume backslash (and escaped ASCII byte if budget permits).
+                    self.output.append_source(source, source_start..source_start + 1);
+                    self.escaped = true;
+                    self.pos = source_start + 1;
+                    work += 2;
+                    continue;
+                }
+            } else if self.line_comment {
+                let max_run = (remaining / 2).max(1);
+                let limit = source_start.saturating_add(max_run).min(len);
+                let mut i = source_start;
+                while i < limit && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i == limit && i < len && !source.is_char_boundary(i) {
+                    while i < len && !source.is_char_boundary(i) {
+                        i += 1;
+                    }
+                }
+                if i > source_start {
+                    self.output.append_source(source, source_start..i);
+                    self.pos = i;
+                    work += (i - source_start) * 2;
+                    continue;
+                }
+            } else if self.block_comment {
+                let max_run = (remaining / 2).max(1);
+                let limit = source_start.saturating_add(max_run).min(len);
+                let mut i = source_start;
+                while i < limit && bytes[i] != b'*' && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i == limit && i < len && !source.is_char_boundary(i) {
+                    while i < len && !source.is_char_boundary(i) {
+                        i += 1;
+                    }
+                }
+                if i > source_start {
+                    self.output.append_source(source, source_start..i);
+                    self.pos = i;
+                    work += (i - source_start) * 2;
+                    continue;
+                }
+            }
+
+            let first_byte = bytes[source_start];
+            let (character, source_end) = if first_byte < 0x80 {
+                (first_byte as char, source_start + 1)
+            } else {
+                let ch = source[source_start..].chars().next().expect("valid utf8");
+                (ch, source_start + ch.len_utf8())
+            };
             let rest = &source[source_end..];
-            let next = rest.chars().next();
+            let next_byte = bytes.get(source_end).copied();
             let was_whitespace = self.prev_was_whitespace;
             self.prev_was_whitespace = false;
             let out_before = self.output.output().len();
@@ -918,7 +1341,7 @@ impl<O: FormatOutput> AutoIndentCore<O> {
                     self.output.append_source(source, source_start..source_end);
                 }
             } else if self.block_comment {
-                if character == '*' && next == Some('/') {
+                if character == '*' && next_byte == Some(b'/') {
                     let comment_end = source_end + 1;
                     self.output.append_source(source, source_start..comment_end);
                     self.block_comment = false;
@@ -939,8 +1362,8 @@ impl<O: FormatOutput> AutoIndentCore<O> {
                             .take_while(|&byte| byte == b' ')
                             .count();
                         work += existing;
-                        for _ in existing..target {
-                            self.output.push_virtual(' ', source_end);
+                        if target > existing {
+                            self.output.push_indent(target - existing, 1, source_end);
                         }
                     }
                 }
@@ -953,7 +1376,7 @@ impl<O: FormatOutput> AutoIndentCore<O> {
                 } else if character == delimiter {
                     self.quote = None;
                 }
-            } else if character == '/' && next == Some('/') {
+            } else if character == '/' && next_byte == Some(b'/') {
                 self.output.trim_trailing_space();
                 if self.output.output().ends_with('\n') {
                     self.output.push_indent(self.depth, width, source_start);
@@ -965,7 +1388,7 @@ impl<O: FormatOutput> AutoIndentCore<O> {
                     .append_source(source, source_start..comment_start_end);
                 self.line_comment = true;
                 next_pos = comment_start_end;
-            } else if character == '/' && next == Some('*') {
+            } else if character == '/' && next_byte == Some(b'*') {
                 self.output.trim_trailing_space();
                 if self.output.output().ends_with('\n') {
                     self.output.push_indent(self.depth, width, source_start);
@@ -980,7 +1403,19 @@ impl<O: FormatOutput> AutoIndentCore<O> {
             } else if character == '"' || character == '\'' {
                 self.output.append_source(source, source_start..source_end);
                 self.quote = Some(character);
-            } else if character.is_whitespace() {
+            } else if first_byte < 0x80
+                && matches!(first_byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+            {
+                let limit = source_start.saturating_add(remaining).min(len);
+                let mut i = source_end;
+                while i < limit
+                    && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+                {
+                    i += 1;
+                }
+                self.prev_was_whitespace = true;
+                next_pos = i;
+            } else if first_byte >= 0x80 && character.is_whitespace() {
                 // Whitespace outside strings and comments is supplied by the
                 // formatting rules below.
                 self.prev_was_whitespace = true;
@@ -995,9 +1430,10 @@ impl<O: FormatOutput> AutoIndentCore<O> {
             } else if character == '}' || character == ']' {
                 self.depth = self.depth.saturating_sub(1);
                 self.output.trim_trailing_space();
-                if !self.output.output().ends_with('\n')
-                    && !self.output.output().is_empty()
-                    && !matches!(self.output.output().chars().last(), Some('{' | '['))
+                let out = self.output.output();
+                if !out.ends_with('\n')
+                    && !out.is_empty()
+                    && !matches!(out.as_bytes().last(), Some(b'{' | b'['))
                 {
                     self.output.push_virtual('\n', source_start);
                 }
@@ -1025,14 +1461,42 @@ impl<O: FormatOutput> AutoIndentCore<O> {
                 {
                     self.output.push_virtual(' ', source_start);
                 }
-                self.output.append_source(source, source_start..source_end);
+                if first_byte < 0x80
+                    && matches!(
+                        first_byte,
+                        b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | b'.' | b'-' | b'+'
+                    )
+                {
+                    let max_run = (remaining / 2).max(1);
+                    let limit = source_start.saturating_add(max_run).min(len);
+                    let mut i = source_end;
+                    while i < limit
+                        && matches!(
+                            bytes[i],
+                            b'0'..=b'9'
+                                | b'a'..=b'z'
+                                | b'A'..=b'Z'
+                                | b'_'
+                                | b'$'
+                                | b'.'
+                                | b'-'
+                                | b'+'
+                        )
+                    {
+                        i += 1;
+                    }
+                    self.output.append_source(source, source_start..i);
+                    next_pos = i;
+                } else {
+                    self.output.append_source(source, source_start..source_end);
+                }
             }
 
             self.pos = next_pos;
             work += (next_pos - source_start) + self.output.output().len().saturating_sub(out_before);
         }
 
-        if self.pos >= source.len() && self.pending_lookahead.is_none() {
+        if self.pos >= len && self.pending_lookahead.is_none() {
             self.output.trim_trailing_space();
             true
         } else {
@@ -1246,9 +1710,7 @@ impl FormatOutput for SelectionTrackingOutput {
     }
 
     fn push_indent(&mut self, depth: usize, width: usize, _source_anchor: usize) {
-        for _ in 0..depth.saturating_mul(width) {
-            self.output.push(' ');
-        }
+        push_spaces(&mut self.output, depth.saturating_mul(width));
     }
 
     fn trim_trailing_space(&mut self) {
@@ -1815,13 +2277,74 @@ flag:true}"#,
         let after_marker = after_block.view().find("*/").unwrap() + 3;
         after_block.apply_edit(after_marker..after_marker, "x");
         after_block.apply_edit(after_marker + 1..after_marker + 2, "");
-        assert!(after_block.source_offsets.windows(2).all(|w| w[0] <= w[1]));
+        let offsets = after_block
+            .source_offsets
+            .as_ref()
+            .unwrap()
+            .to_vec(after_block.view().len());
+        assert!(offsets.windows(2).all(|w| w[0] <= w[1]));
 
         let mut inside_block = SourceProjection::new("{\n/*\na\n*/\n}", 2);
         let generated_indent = inside_block.view().find("a").unwrap() - 2;
         inside_block.apply_edit(generated_indent..generated_indent, "x");
         inside_block.apply_edit(generated_indent + 1..generated_indent + 2, "");
-        assert!(inside_block.source_offsets.windows(2).all(|w| w[0] <= w[1]));
+        let offsets = inside_block
+            .source_offsets
+            .as_ref()
+            .unwrap()
+            .to_vec(inside_block.view().len());
+        assert!(offsets.windows(2).all(|w| w[0] <= w[1]));
+
+        // Verify OffsetMap matches flat MappedOutput before and after edits.
+        let sample = "{\n  /*\n  a\n  */\n  \"k\": [1, 2, 3], // c\n  b: 'hi'\n}";
+        let (expected_view, mut expected_offsets) = auto_indent_with_map(sample, 0, 2);
+        let mut proj = SourceProjection::new(sample, 2);
+        assert_eq!(proj.view(), expected_view);
+        let initial_map = OffsetMap::from_source(sample, 2);
+        assert_eq!(initial_map.to_vec(expected_view.len()), expected_offsets);
+
+        let mut expected_source = sample.to_owned();
+        let edits: &[(std::ops::Range<usize>, &str)] = &[
+            (expected_view.find('2').unwrap()..expected_view.find('2').unwrap() + 1, "200"),
+            (0..0, " "),
+            (3..5, ""),
+            (expected_view.len()..expected_view.len(), "\n"),
+        ];
+        for (range, replacement) in edits {
+            let start = range.start.min(proj.view().len());
+            let end = range.end.min(proj.view().len());
+            let source_start = expected_offsets[start];
+            let source_end = expected_offsets[end];
+            expected_source.replace_range(source_start..source_end, replacement);
+            let source_delta = replacement.len() as isize - (source_end - source_start) as isize;
+            let mut next_offsets =
+                Vec::with_capacity(expected_offsets.len() - (end - start) + replacement.len());
+            next_offsets.extend_from_slice(&expected_offsets[..=start]);
+            for byte in 1..=replacement.len() {
+                next_offsets.push(source_start + byte);
+            }
+            let suffix_start = end.saturating_add(1).min(expected_offsets.len());
+            next_offsets.extend(expected_offsets[suffix_start..].iter().map(|offset| {
+                if *offset >= source_end {
+                    offset
+                        .checked_add_signed(source_delta)
+                        .unwrap_or(source_start)
+                } else {
+                    source_start + replacement.len()
+                }
+            }));
+            expected_offsets = next_offsets;
+
+            proj.apply_edit(start..end, replacement);
+            assert_eq!(proj.source(), expected_source);
+            assert_eq!(
+                proj.source_offsets
+                    .as_ref()
+                    .unwrap()
+                    .to_vec(proj.view().len()),
+                expected_offsets
+            );
+        }
     }
 
     #[test]

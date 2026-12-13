@@ -84,8 +84,19 @@ impl DisplayMap {
             .preparation_matches(job, width, indent)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn stage_prepared_replacement(&mut self, job: super::RewrapJob) {
         self.stage_prepared_wrap(job, true);
+    }
+
+    /// Install a completed whole-document preparation directly without an extra text comparison.
+    pub(crate) fn install_prepared_replacement(&mut self, job: super::RewrapJob) {
+        debug_assert!(job.is_complete());
+        self.prepared_replacement = None;
+        let prev_version = self.rows_version();
+        self.wrap_map = WrapMap::from_prepared(job, prev_version);
+        self.fold_map = FoldMap::new();
+        self.rebuild_fold_projection();
     }
 
     pub(crate) fn stage_prepared_wrap(&mut self, job: super::RewrapJob, reset_folds: bool) {

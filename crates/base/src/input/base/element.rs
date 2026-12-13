@@ -1173,7 +1173,7 @@ struct FoldedLines {
 struct FoldIconLayout {
     line_number_hitbox: Hitbox,
     icons: Vec<(usize, bool, gpui::AnyElement)>,
-    inline_masks: Vec<(Bounds<Pixels>, Hsla)>,
+    inline_masks: Vec<(usize, Bounds<Pixels>, Hsla)>,
     placeholders: Vec<gpui::AnyElement>,
 }
 
@@ -3039,6 +3039,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         if let Some(width) = inline_body_width.filter(|width| *width > px(0.)) {
                             let editor_background = self.state.read(cx).editor_style.background;
                             icon_layout.inline_masks.push((
+                                info.buffer_line,
                                 Bounds::new(
                                     point(placeholder_x, placeholder_y),
                                     size(width, line_height),
@@ -3147,9 +3148,36 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                                 None,
                             )
                             .width;
+                        let closing_decoration = info.closing_delimiter_start.and_then(|offset| {
+                            let state = self.state.read(cx);
+                            if state.masked {
+                                return None;
+                            }
+                            let mut style = HighlightStyle::default();
+                            let mut matched = false;
+                            for layer in state.extras.decoration_layers().into_iter().rev() {
+                                for decoration in layer {
+                                    if decoration.range.start <= offset
+                                        && offset < decoration.range.end
+                                    {
+                                        style = style.highlight(decoration.style);
+                                        matched = true;
+                                    }
+                                }
+                            }
+                            matched.then_some(style)
+                        });
+                        let closing_fg = closing_decoration
+                            .and_then(|style| style.color)
+                            .unwrap_or(normal_placeholder_fg);
+                        let closing_bg = (!info.is_selected)
+                            .then(|| closing_decoration.and_then(|style| style.background_color))
+                            .flatten();
                         let mut closing_element = gpui::div()
                             .id(("fold-closing-delimiter", buffer_line))
-                            .text_color(normal_placeholder_fg)
+                            .h(line_height)
+                            .text_color(closing_fg)
+                            .when_some(closing_bg, |el, bg| el.bg(bg))
                             .child(info.closing_text.clone())
                             .on_mouse_down(MouseButton::Left, {
                                 let state = state.clone();
@@ -3560,12 +3588,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             }
 
             icon.paint(window, cx);
-        }
-        for (bounds, color) in &fold_icon_layout.inline_masks {
-            window.paint_quad(fill(*bounds, *color));
-        }
-        for placeholder in &mut fold_icon_layout.placeholders {
-            placeholder.paint(window, cx);
         }
     }
 
@@ -5236,10 +5258,21 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             .map(|row| (row, ghost_lines_height));
         let active_row = {
             let state = self.state.read(cx);
-            current_row.filter(|_| {
-                !state.mode.is_active_line_only_when_focused()
-                    || state.has_selection_focus(window, cx)
-            })
+            current_row
+                .map(|row| {
+                    if state.display_map.is_buffer_line_hidden(row) {
+                        state
+                            .display_map
+                            .fold_covering_line(row)
+                            .map_or(row, |fold| fold.start_line)
+                    } else {
+                        row
+                    }
+                })
+                .filter(|_| {
+                    !state.mode.is_active_line_only_when_focused()
+                        || state.has_selection_focus(window, cx)
+                })
         };
         // Ghost lines follow the cursor row's text, so they push down the
         // spacers below it as well as every row after it.
@@ -5822,6 +5855,20 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 element.paint(window, cx);
             }
             for placeholder in &mut prepaint.folded_lines.placeholders {
+                placeholder.paint(window, cx);
+            }
+            for &(buffer_line, mask_bounds, color) in &prepaint.fold_icon_layout.inline_masks {
+                window.paint_quad(fill(
+                    mask_bounds,
+                    if disabled { color.opacity(0.5) } else { color },
+                ));
+                if prepaint.active_row == Some(buffer_line) {
+                    if let Some(bg_color) = active_line_color {
+                        window.paint_quad(fill(mask_bounds, bg_color));
+                    }
+                }
+            }
+            for placeholder in &mut prepaint.fold_icon_layout.placeholders {
                 placeholder.paint(window, cx);
             }
 

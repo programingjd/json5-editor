@@ -295,15 +295,25 @@ export class DocumentClient {
     // undo history stay intact until the final synchronous commit.
     await this.yieldToBrowser();
     if (this.pendingLoad !== load) return;
-    if (!this.wasm.prepare_json5_file(load.id, message.view)) {
+    const prepared = message.viewBytes && this.wasm.prepare_json5_file_bytes
+      ? this.wasm.prepare_json5_file_bytes(load.id, message.viewBytes)
+      : this.wasm.prepare_json5_file(
+        load.id,
+        message.view ?? (message.viewBytes ? new TextDecoder().decode(message.viewBytes) : ''),
+      );
+    if (!prepared) {
       throw new Error('The editor could not prepare the document');
     }
-    const updateProgress = () => {
+    let lastProgressUpdate = 0;
+    const updateProgress = (force = false) => {
+      const now = performance.now();
+      if (!force && now - lastProgressUpdate < 32) return;
+      lastProgressUpdate = now;
       const measured = this.wasm.json5_file_preparation_progress(load.id);
       load.layoutProgress = measured.length === 2 ? measured : null;
       this.loading('installing');
     };
-    updateProgress();
+    updateProgress(true);
     let batches = 0;
     let wrapping = 0;
     const advance = () => {
@@ -312,7 +322,7 @@ export class DocumentClient {
       wrapping += performance.now() - batchStart;
       batches++;
       if (progress < 0) throw new Error('Document preparation is unavailable');
-      updateProgress();
+      updateProgress(progress === 1);
       return progress;
     };
     while (this.pendingLoad === load) {
@@ -342,8 +352,12 @@ export class DocumentClient {
     if (this.pendingLoad !== load) return;
     const commitStart = performance.now();
     this.loading('installing', false);
-    if (!this.wasm.open_prepared_json5_file(message.name, message.view,
-      message.highlights, message.folds, message.brackets, message.diagnostics)) {
+    const installed = this.wasm.open_prepared_json5_file_by_id
+      ? this.wasm.open_prepared_json5_file_by_id(load.id, message.name,
+        message.highlights, message.folds, message.brackets, message.diagnostics)
+      : this.wasm.open_prepared_json5_file(message.name, message.view,
+        message.highlights, message.folds, message.brackets, message.diagnostics);
+    if (!installed) {
       throw new Error('The editor could not install the prepared document');
     }
     console.info(`[JSON5 load] layout: ${wrapping.toFixed(1)} ms in ${batches} batches; ` +
