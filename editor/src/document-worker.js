@@ -202,30 +202,8 @@ async function process(message) {
     sendSyntax('syntax', id, document.revision, result);
   } else if (type === 'save') {
     if (message.revision !== document.revision) throw new Error('Document worker save revision mismatch');
-    const formatting = message.formatting;
-    let content = document.processor.save_formatted(
-      message.convert_to_json || formatting === 'minimize-json' ? 'keep' : formatting,
-    );
-    if (message.convert_to_json) {
-      // Already-valid JSON needs no syntax conversion. Preserve its exact
-      // formatting when requested instead of serializing it again.
-      let keep = false;
-      if (formatting === 'keep') {
-        try { JSON.parse(content); keep = true; } catch { /* JSON5 needs conversion. */ }
-      }
-      if (!keep) {
-        content = document.processor.convert_to_json(
-          formatting === 'minimize' || formatting === 'minimize-json',
-        );
-      }
-    } else if (formatting === 'minimize-json') {
-      try {
-        JSON.parse(content);
-        content = document.processor.save_formatted('minimize');
-      } catch { /* Keep non-JSON (such as unconverted JSON5) untouched. */ }
-    }
-    self.postMessage({ type: 'saved', id, name: message.name,
-      content });
+    const content = document.processor.prepare_save(message.formatting, !!message.convert_to_json);
+    self.postMessage({ type: 'saved', id, name: message.name, content });
   } else if (type === 'convert') {
     if (message.revision !== document.revision) throw new Error('Document worker conversion revision mismatch');
     const content = document.processor.convert_to_json(false);

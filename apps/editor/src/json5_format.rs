@@ -2927,66 +2927,134 @@ fn next_chunk_end(text: &str, start: usize, max_bytes: usize) -> usize {
 
 #[allow(dead_code)]
 pub(super) fn compact(source: &str) -> String {
-    let characters: Vec<char> = source.chars().collect();
-    let mut output = String::with_capacity(source.len());
-    let mut ix = 0usize;
-    let mut quote = None;
-    let mut escaped = false;
-    let mut line_comment = false;
-    let mut block_comment = false;
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut output = String::with_capacity(len);
+    let mut pos = 0usize;
+    let mut run_start: Option<usize> = None;
 
-    while ix < characters.len() {
-        let character = characters[ix];
-        let next = characters.get(ix + 1).copied();
-
-        if line_comment {
-            if character == '\n' {
-                output.push('\n');
-                line_comment = false;
-            } else {
-                output.push(character);
+    macro_rules! flush_run {
+        ($end:expr) => {
+            if let Some(start) = run_start.take() {
+                if $end > start {
+                    output.push_str(&source[start..$end]);
+                }
             }
-        } else if block_comment {
-            output.push(character);
-            if character == '*' && next == Some('/') {
-                output.push('/');
-                ix += 1;
-                block_comment = false;
-            }
-        } else if let Some(delimiter) = quote {
-            output.push(character);
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == delimiter {
-                quote = None;
-            }
-        } else if character == '/' && next == Some('/') {
-            output.push_str("//");
-            ix += 1;
-            line_comment = true;
-        } else if character == '/' && next == Some('*') {
-            output.push_str("/*");
-            ix += 1;
-            block_comment = true;
-        } else if character == '"' || character == '\'' {
-            output.push(character);
-            quote = Some(character);
-        } else if character.is_whitespace() {
-            if characters.get(ix + 1).copied().is_some_and(is_word)
-                && output.chars().last().is_some_and(is_word)
-                && !output.ends_with(' ')
-            {
-                output.push(' ');
-            }
-        } else {
-            output.push(character);
-        }
-        ix += 1;
+        };
     }
 
-    output.trim().to_owned()
+    while pos < len {
+        let b = bytes[pos];
+        match b {
+            b'"' | b'\'' => {
+                if run_start.is_none() {
+                    run_start = Some(pos);
+                }
+                let delim = b;
+                pos += 1;
+                while pos < len {
+                    let c = bytes[pos];
+                    if c == delim {
+                        pos += 1;
+                        break;
+                    }
+                    if c == b'\\' {
+                        pos += 1;
+                        if pos < len {
+                            pos += if bytes[pos] < 0x80 {
+                                1
+                            } else {
+                                source[pos..].chars().next().map_or(1, char::len_utf8)
+                            };
+                        }
+                        continue;
+                    }
+                    pos += 1;
+                }
+            }
+            b'/' if pos + 1 < len && bytes[pos + 1] == b'/' => {
+                if run_start.is_none() {
+                    run_start = Some(pos);
+                }
+                pos += 2;
+                while pos < len && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                if pos < len {
+                    pos += 1;
+                }
+            }
+            b'/' if pos + 1 < len && bytes[pos + 1] == b'*' => {
+                if run_start.is_none() {
+                    run_start = Some(pos);
+                }
+                pos += 2;
+                while pos < len {
+                    if bytes[pos] == b'*' && pos + 1 < len && bytes[pos + 1] == b'/' {
+                        pos += 2;
+                        break;
+                    }
+                    pos += 1;
+                }
+            }
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => {
+                flush_run!(pos);
+                pos += 1;
+                while pos < len && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+                    pos += 1;
+                }
+                if pos < len
+                    && !output.is_empty()
+                    && !output.ends_with(' ')
+                    && source[pos..].chars().next().is_some_and(is_word)
+                    && output.chars().last().is_some_and(is_word)
+                {
+                    output.push(' ');
+                }
+            }
+            _ if b >= 0x80 => {
+                let ch = source[pos..].chars().next().expect("valid utf8");
+                let ch_len = ch.len_utf8();
+                if ch.is_whitespace() {
+                    flush_run!(pos);
+                    pos += ch_len;
+                    while pos < len {
+                        let next_ch = source[pos..].chars().next().expect("valid utf8");
+                        if !next_ch.is_whitespace() {
+                            break;
+                        }
+                        pos += next_ch.len_utf8();
+                    }
+                    if pos < len
+                        && !output.is_empty()
+                        && !output.ends_with(' ')
+                        && source[pos..].chars().next().is_some_and(is_word)
+                        && output.chars().last().is_some_and(is_word)
+                    {
+                        output.push(' ');
+                    }
+                } else {
+                    if run_start.is_none() {
+                        run_start = Some(pos);
+                    }
+                    pos += ch_len;
+                }
+            }
+            _ => {
+                if run_start.is_none() {
+                    run_start = Some(pos);
+                }
+                pos += 1;
+            }
+        }
+    }
+    flush_run!(len);
+    let trimmed = output.trim();
+    if trimmed.len() == output.len() {
+        output
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 #[allow(dead_code)] // The gallery editor does not have a file-save action yet.

@@ -452,6 +452,7 @@ function createTabDocuments(
       documents.cancelAction();
       documents.abortOpen();
       documents.worker?.terminate();
+      documents.actionWorker?.terminate();
     }
   };
   const jsonBodyForStorage = editorBody => pendingRequestBody ?? sourceBody ?? editorBody ?? '';

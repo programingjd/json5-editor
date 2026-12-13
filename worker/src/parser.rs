@@ -38,6 +38,9 @@ impl DocumentParser {
         view: &str,
         compact: bool,
     ) -> Result<String, String> {
+        if let Some(result) = crate::json_conversion::try_convert_fast(source, compact) {
+            return result;
+        }
         if is_blank(source) {
             return Ok(String::new());
         }
@@ -199,9 +202,22 @@ impl DocumentParser {
 
 /// Returns whether `source` contains only JSON5 whitespace (including optional BOM).
 pub(super) fn is_blank(source: &str) -> bool {
-    source
-        .chars()
-        .all(|ch| (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{FEFF}')
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+                return false;
+            }
+            i += 1;
+        } else {
+            return source[i..]
+                .chars()
+                .all(|ch| (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{FEFF}');
+        }
+    }
+    true
 }
 
 fn semantic_id(capture: &str) -> u32 {

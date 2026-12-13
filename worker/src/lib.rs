@@ -177,6 +177,53 @@ impl DocumentProcessor {
             .convert_to_json(self.source.source(), self.source.view(), compact)
             .map_err(|error| JsValue::from_str(&error))
     }
+
+    /// Single-call save / HTTP-send preparation that avoids redundant WASM->JS copies
+    /// and JS `JSON.parse` validation on large payloads.
+    pub fn prepare_save(
+        &mut self,
+        formatting: &str,
+        convert_to_json: bool,
+    ) -> Result<String, JsValue> {
+        let source = self.source.source();
+        if convert_to_json {
+            match formatting {
+                "keep" => {
+                    // Already-valid strict JSON needs no syntax conversion; preserve verbatim.
+                    if json_conversion::is_strict_json(source) {
+                        Ok(source.to_owned())
+                    } else {
+                        self.parser
+                            .convert_to_json(source, self.source.view(), false)
+                            .map_err(|error| JsValue::from_str(&error))
+                    }
+                }
+                "minimize" | "minimize-json" => self
+                    .parser
+                    .convert_to_json(source, self.source.view(), true)
+                    .map_err(|error| JsValue::from_str(&error)),
+                "indent" => self
+                    .parser
+                    .convert_to_json(source, self.source.view(), false)
+                    .map_err(|error| JsValue::from_str(&error)),
+                _ => Err(JsValue::from_str("Unknown save formatting option")),
+            }
+        } else {
+            match formatting {
+                "keep" => Ok(source.to_owned()),
+                "minimize" => Ok(json5_format::compact(source)),
+                "indent" => Ok(json5_format::auto_indent(source, 2)),
+                "minimize-json" => {
+                    if json_conversion::is_strict_json(source) {
+                        Ok(json5_format::compact(source))
+                    } else {
+                        Ok(source.to_owned())
+                    }
+                }
+                _ => Err(JsValue::from_str("Unknown save formatting option")),
+            }
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -322,11 +369,48 @@ pub fn transform_convert_to_json(
     selection_end: usize,
 ) -> Result<TransformResult, JsValue> {
     let source = decode_utf8(bytes);
-    let mut parser =
-        parser::DocumentParser::new().map_err(|error| JsValue::from_str(&error))?;
-    let content = parser
-        .convert_to_json(&source, &source, false)
-        .map_err(|error| JsValue::from_str(&error))?;
+    if parser::is_blank(&source) {
+        if source.is_empty() {
+            return Ok(TransformResult {
+                changed: false,
+                content_bytes: Vec::new(),
+                has_selection: false,
+                selection_start: 0,
+                selection_end: 0,
+                match_count: 0,
+            });
+        }
+        return Ok(TransformResult {
+            changed: true,
+            content_bytes: Vec::new(),
+            has_selection: true,
+            selection_start: 0,
+            selection_end: 0,
+            match_count: 0,
+        });
+    }
+    if json5_format::is_already_indented(&source, 2)
+        && json_conversion::is_strict_json_canonical_escapes(&source)
+    {
+        return Ok(TransformResult {
+            changed: false,
+            content_bytes: Vec::new(),
+            has_selection: false,
+            selection_start,
+            selection_end,
+            match_count: 0,
+        });
+    }
+    let content = match json_conversion::try_convert_fast(&source, false) {
+        Some(result) => result.map_err(|error| JsValue::from_str(&error))?,
+        None => {
+            let mut parser =
+                parser::DocumentParser::new().map_err(|error| JsValue::from_str(&error))?;
+            parser
+                .convert_to_json(&source, &source, false)
+                .map_err(|error| JsValue::from_str(&error))?
+        }
+    };
     if content == source {
         return Ok(TransformResult {
             changed: false,
@@ -525,5 +609,126 @@ mod tests {
                 "expected diagnostics on {sample:?}"
             );
         }
+    }
+
+    #[test]
+    fn fast_json_conversion_matches_tree_sitter_and_strict_json_matches_serde() {
+        let valid_cases = [
+            "",
+            "   \n\t  ",
+            "\u{FEFF}  ",
+            "{}",
+            "[]",
+            "true",
+            "false",
+            "null",
+            "0",
+            "-0",
+            "42",
+            "+42",
+            ".5",
+            "-.5",
+            "1.",
+            "-1.",
+            "1.e5",
+            ".5e-2",
+            "0xDeCaf",
+            "-0x123456789abcdef0123456789abcdef",
+            "Infinity",
+            "+Infinity",
+            "-Infinity",
+            "NaN",
+            "+NaN",
+            "-NaN",
+            r#"{"a":1,"b":"hello","c":[true,false,null,{"d":[]}]}"#,
+            r#"{unquotedKey: 'single\'quoted'}"#,
+            r#"{a: 'double "quote" inside single'}"#,
+            r#"{a: 'slash \/'}"#,
+            r#"{a: 'v \v'}"#,
+            r#"{a: 'hex \x41 \u0062'}"#,
+            "{multiline: \"a\\\nb\"}",
+            "{nums: [0xdecaf, +Infinity, -NaN, .5, 1., +1, -0, 1e+2, /* trailing */ ]}",
+            "{nested: { emptyObj: {}, emptyArr: [], a: 1, // tail\n  },}",
+            "{\"crlf\": \"a\\\r\nb\"}",
+            "\u{FEFF}{\"bom\": \"éà€\", \"slash\": \"a\\/b\"}",
+            r#"{a: 'null \0'}"#,
+            "{ true: 1, null: 2, multiline: \"c\\\rd\\\u{2028}e\\\u{2029}f\" }",
+            "{ /* unicode key fallback */ naïve: 'ok' }",
+        ];
+        let mut ts_parser = tree_sitter::Parser::new();
+        ts_parser
+            .set_language(&tree_sitter_json5_orchard::LANGUAGE.into())
+            .unwrap();
+        let mut dp = parser::DocumentParser::new().unwrap();
+
+        for (idx, sample) in valid_cases.iter().enumerate() {
+            for compact in [false, true] {
+                let tree = ts_parser.parse(sample, None).unwrap();
+                let expected = json_conversion::convert(&tree, sample, compact);
+                let actual = dp.convert_to_json(sample, sample, compact);
+                assert_eq!(
+                    actual, expected,
+                    "convert_to_json(compact={compact}) mismatch on {sample:?}"
+                );
+                // All cases except the last three intentionally exercise the zero-CST fast path.
+                if idx < valid_cases.len() - 3 {
+                    assert!(
+                        json_conversion::try_convert_fast(sample, compact).is_some(),
+                        "expected fast path for {sample:?}"
+                    );
+                }
+            }
+            let serde_ok = serde_json::from_str::<serde_json::Value>(sample).is_ok();
+            // Note: serde_json accepts some edge cases identically to JSON.parse for RFC 8259.
+            if !sample.starts_with('\u{FEFF}') {
+                assert_eq!(
+                    json_conversion::is_strict_json(sample),
+                    serde_ok,
+                    "is_strict_json mismatch on {sample:?}"
+                );
+            }
+        }
+
+        let invalid_cases = [
+            "{a: }",
+            "{a: '\\q'}",
+            "{a: '\\01'}",
+            "{a: 1} trailing",
+            "{a: [1, 2}",
+            "// only comment\n",
+            "/* unterminated",
+            "{\"unclosed\": \"abc",
+            "\u{0085}",
+            "01",
+            "+",
+            "-",
+            ".",
+            "0x",
+            "1e",
+            "1e+",
+            "[1,,2]",
+            "{a: 1 b: 2}",
+        ];
+        for sample in invalid_cases {
+            for compact in [false, true] {
+                let actual = dp.convert_to_json(sample, sample, compact);
+                assert!(
+                    actual.is_err(),
+                    "expected error for convert_to_json(compact={compact}) on {sample:?}, got {actual:?}"
+                );
+            }
+            assert!(
+                !json_conversion::is_strict_json(sample),
+                "is_strict_json should reject {sample:?}"
+            );
+        }
+
+        // Strict JSON edge checks: BOM, trailing comma, \/ canonical escape check.
+        assert!(!json_conversion::is_strict_json("\u{FEFF}{}"));
+        assert!(!json_conversion::is_strict_json("{\"a\":1,}"));
+        assert!(!json_conversion::is_strict_json("[1,]"));
+        assert!(json_conversion::is_strict_json("{\"a\":\"x\\/y\"}"));
+        assert!(!json_conversion::is_strict_json_canonical_escapes("{\"a\":\"x\\/y\"}"));
+        assert!(json_conversion::is_strict_json_canonical_escapes("{\"a\":\"x/y\"}"));
     }
 }
