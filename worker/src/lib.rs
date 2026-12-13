@@ -114,9 +114,49 @@ impl DocumentProcessor {
                 new_end_position: Point::new(edit.new_end_row, edit.new_end_column),
             });
             self.source
-                .apply_edit(edit.start..edit.old_end, &edit.replacement);
+                .apply_edit_owned(edit.start..edit.old_end, edit.replacement);
         }
         Ok(self.parser.analyze(self.source.view()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_edit_bytes(
+        &mut self,
+        start: usize,
+        old_end: usize,
+        replacement_bytes: Vec<u8>,
+        start_row: usize,
+        start_column: usize,
+        old_end_row: usize,
+        old_end_column: usize,
+        new_end_row: usize,
+        new_end_column: usize,
+    ) -> Result<(), JsValue> {
+        let view = self.source.view();
+        if start > old_end
+            || old_end > view.len()
+            || !view.is_char_boundary(start)
+            || !view.is_char_boundary(old_end)
+        {
+            return Err(JsValue::from_str(
+                "Document worker received an invalid edit range",
+            ));
+        }
+        let replacement = decode_utf8(replacement_bytes);
+        self.parser.edit(&InputEdit {
+            start_byte: start,
+            old_end_byte: old_end,
+            new_end_byte: start + replacement.len(),
+            start_position: Point::new(start_row, start_column),
+            old_end_position: Point::new(old_end_row, old_end_column),
+            new_end_position: Point::new(new_end_row, new_end_column),
+        });
+        self.source.apply_edit_owned(start..old_end, replacement);
+        Ok(())
+    }
+
+    pub fn analyze(&mut self) -> SyntaxResult {
+        self.parser.analyze(self.source.view())
     }
 
     pub fn save(&self, remove_indentation: bool) -> String {
@@ -242,6 +282,16 @@ pub fn transform_indent(
     let source = decode_utf8(bytes);
     let start = selection_start.min(source.len());
     let end = selection_end.min(source.len()).max(start);
+    if json5_format::is_already_indented(&source, width) {
+        return TransformResult {
+            changed: false,
+            content_bytes: Vec::new(),
+            has_selection: false,
+            selection_start: start,
+            selection_end: end,
+            match_count: 0,
+        };
+    }
     let (formatted, mapped) =
         json5_format::auto_indent_with_selection(&source, width, start..end);
     if formatted == source {

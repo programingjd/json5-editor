@@ -153,8 +153,13 @@ impl<M: InputModeKind> InputBaseState<M> {
             Cow::Borrowed(_) => text,
             Cow::Owned(normalized) => normalized,
         };
-        let mut next_rope = self.text.clone();
-        next_rope.replace(range, &normalized);
+        let next_rope = if range == (0..self.text.len()) {
+            Rope::from(normalized.as_str())
+        } else {
+            let mut next_rope = self.text.clone();
+            next_rope.replace(range, &normalized);
+            next_rope
+        };
         let wrap_width = self.expected_wrap_width_for_text(&next_rope, window);
         let job = self
             .display_map
@@ -426,8 +431,13 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.rewrap_epoch = self.rewrap_epoch.wrapping_add(1);
             self.rewrap_task = None;
             self.pending_rewrap = None;
-            let reset_folds = self.selected_range() == (0..self.text.len());
-            self.display_map.stage_prepared_wrap(job, reset_folds);
+            let range = self.selected_range();
+            let reset_folds = range == (0..self.text.len());
+            let next_rope = job.text().clone();
+            self.display_map.stage_prepared_wrap_trusted(job, reset_folds);
+            self.replace_prepared_paste_range(range, &new_text, next_rope, window, cx);
+            self.scroll_to(self.cursor(), None, cx);
+            return;
         }
 
         self.replace_text_in_range_silent(None, &new_text, window, cx);

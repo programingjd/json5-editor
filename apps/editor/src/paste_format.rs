@@ -10,11 +10,18 @@ use crate::json5_format::{
     PasteFormatter,
 };
 
-const STEP_BYTES: usize = 16 * 1024;
+const STEP_BYTES: usize = 512 * 1024;
 const INDENT_WIDTH: usize = 2;
 
 pub(crate) fn json5_paste_transformer(editor: &EditorState, pasted: String) -> PasteTransform {
     if editor.caret_count() != 1 {
+        return PasteTransform::Unchanged(pasted);
+    }
+    if !pasted
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'{' | b'[' | b'}' | b']' | b',' | b':'))
+    {
         return PasteTransform::Unchanged(pasted);
     }
     let rope = editor.text().clone();

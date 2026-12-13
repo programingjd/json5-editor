@@ -118,6 +118,13 @@ impl MonospaceWidths {
     pub(super) fn width(&self, chars: usize) -> Option<Pixels> {
         self.widths.get(chars).copied()
     }
+
+    /// Largest character count `n` in the table whose width is `<= max_width`.
+    pub(super) fn max_fitting_chars(&self, max_width: Pixels) -> usize {
+        self.widths
+            .partition_point(|&w| w <= max_width)
+            .saturating_sub(1)
+    }
 }
 
 /// Results of [`MonospaceWidths::detect`] by font and font size bits.

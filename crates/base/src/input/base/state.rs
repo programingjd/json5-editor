@@ -4839,6 +4839,37 @@ impl<M: InputModeKind> InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let slices: Vec<(Range<usize>, &str)> = edits
+            .iter()
+            .map(|(range, text)| (range.clone(), text.as_str()))
+            .collect();
+        self.replace_text_in_ranges_slices(&slices, None, window, cx);
+    }
+
+    pub(super) fn replace_prepared_paste_range(
+        &mut self,
+        range: Range<usize>,
+        new_text: &str,
+        next_rope: Rope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_editable() {
+            return;
+        }
+        self.pause_blink_cursor(cx);
+        self.silent_replace_text = true;
+        self.replace_text_in_ranges_slices(&[(range, new_text)], Some(next_rope), window, cx);
+        self.silent_replace_text = false;
+    }
+
+    fn replace_text_in_ranges_slices(
+        &mut self,
+        edits: &[(Range<usize>, &str)],
+        mut prepared_next_rope: Option<Rope>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.is_editable() || edits.is_empty() {
             return;
         }
@@ -4858,7 +4889,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         // highest offsets first, leaving lower offsets unchanged.
         let mut sorted: Vec<(Range<usize>, &str)> = edits
             .iter()
-            .map(|(range, text)| (self.normalize_token_range(range.clone()), text.as_str()))
+            .map(|(range, text)| (self.normalize_token_range(range.clone()), *text))
             .collect();
         sorted.sort_by_key(|edit| std::cmp::Reverse(edit.0.start));
         if !self.token_spans().is_empty() {
@@ -4925,7 +4956,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         for (range, new_text) in &sorted {
             let old_text = self.text.clone();
             self.mode.adjust_auto_closed_pair(range, new_text.len());
-            self.text.replace(range.clone(), new_text);
+            if let Some(next_rope) = (!group).then(|| prepared_next_rope.take()).flatten() {
+                self.text = next_rope;
+            } else {
+                self.text.replace(range.clone(), new_text);
+            }
 
             M::adjust_annotations(self, range, new_text.len());
             recorded |= self.push_history(
@@ -4944,7 +4979,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                 self.adopt_gutter_wrap_width(&old_text, window);
             }
             self.display_map
-                .on_text_changed(&self.text, range, &Rope::from(*new_text), cx);
+                .on_text_changed_str(&self.text, range, new_text, cx);
 
             let edit = super::mode::replacement_input_edit(&old_text, &self.text, range, new_text);
             if self.emit_events || self.replaying_history || self.committing_history {
@@ -5360,8 +5395,9 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                         self.selections.iter().copied().collect(),
                     );
                 } else {
-                    self.replace_text_in_ranges(
-                        &[(range.clone(), new_text.to_string())],
+                    self.replace_text_in_ranges_slices(
+                        &[(range.clone(), new_text)],
+                        None,
                         window,
                         cx,
                     );

@@ -132,6 +132,16 @@ export function queue_syntax_edit(revision, start, old_end, replacement,
   } }));
 }
 
+export function queue_syntax_edit_bytes(revision, start, old_end, replacement_bytes,
+  start_row, start_column, old_end_row, old_end_column, new_end_row, new_end_column) {
+  // Copy out of WASM linear memory synchronously before returning to Rust.
+  const ownedBytes = new Uint8Array(replacement_bytes);
+  window.dispatchEvent(new CustomEvent('gpui-json5-edit', { detail: {
+    revision, edit: { start, old_end, replacementBytes: ownedBytes, start_row, start_column,
+      old_end_row, old_end_column, new_end_row, new_end_column },
+  } }));
+}
+
 export function request_toggle_color_scheme() {
   // Let the Rust click handler unwind before CSS changes are reported to GPUI.
   queueMicrotask(() => window.dispatchEvent(new Event('gpui-json5-toggle-color-scheme')));

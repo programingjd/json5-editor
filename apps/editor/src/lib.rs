@@ -1515,6 +1515,26 @@ fn queue_editor_syntax_edit(
     edit: gpui_kit::component::input::InputEdit,
     text: &ropey::Rope,
 ) {
+    let byte_len = edit.new_end_byte.saturating_sub(edit.start_byte);
+    if byte_len >= 64 * 1024 {
+        let mut bytes = Vec::with_capacity(byte_len);
+        for chunk in text.slice(edit.start_byte..edit.new_end_byte).chunks() {
+            bytes.extend_from_slice(chunk.as_bytes());
+        }
+        queue_syntax_edit_bytes(
+            revision,
+            edit.start_byte,
+            edit.old_end_byte,
+            &bytes,
+            edit.start_position.row,
+            edit.start_position.column,
+            edit.old_end_position.row,
+            edit.old_end_position.column,
+            edit.new_end_position.row,
+            edit.new_end_position.column,
+        );
+        return;
+    }
     let replacement = text.slice(edit.start_byte..edit.new_end_byte).to_string();
     queue_syntax_edit(
         revision,
@@ -1576,6 +1596,19 @@ extern "C" {
         start: usize,
         old_end: usize,
         replacement: &str,
+        start_row: usize,
+        start_column: usize,
+        old_end_row: usize,
+        old_end_column: usize,
+        new_end_row: usize,
+        new_end_column: usize,
+    );
+    #[allow(clippy::too_many_arguments)]
+    fn queue_syntax_edit_bytes(
+        revision: u32,
+        start: usize,
+        old_end: usize,
+        replacement_bytes: &[u8],
         start_row: usize,
         start_column: usize,
         old_end_row: usize,

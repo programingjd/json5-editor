@@ -290,6 +290,20 @@ impl FormatOutput for RunMappedOutput {
         self.end_source = source_anchor;
     }
 
+    fn push_newline_indent(&mut self, depth: usize, width: usize, source_anchor: usize) {
+        let spaces = depth.saturating_mul(width);
+        let v_start = self.output.len();
+        push_newline_spaces(&mut self.output, spaces);
+        let v_end = self.output.len();
+        self.push_run(OffsetRun {
+            view_start: v_start,
+            view_end: v_end,
+            source_start: source_anchor,
+            is_source: false,
+        });
+        self.end_source = source_anchor;
+    }
+
     fn trim_trailing_space(&mut self) {
         let trimmed = self.output.trim_end_matches([' ', '\t']).len();
         if trimmed == self.output.len() {
@@ -318,9 +332,10 @@ impl FormatOutput for RunMappedOutput {
 #[allow(dead_code)]
 pub(super) struct SourceProjection {
     source: String,
-    view: String,
+    /// `None` when `view` is byte-for-byte identical to `source` (identity projection).
+    view: Option<String>,
     width: usize,
-    /// Lazily materialized on the first edit so file open pays zero offset-map cost.
+    /// Lazily materialized on the first non-identity edit so file open pays zero offset-map cost.
     source_offsets: Option<OffsetMap>,
 }
 
@@ -331,7 +346,16 @@ impl SourceProjection {
     }
 
     pub(super) fn new_owned(source: String, width: usize) -> Self {
-        let view = auto_indent(&source, width);
+        let view = if is_already_indented(&source, width) {
+            None
+        } else {
+            let formatted = auto_indent(&source, width);
+            if formatted == source {
+                None
+            } else {
+                Some(formatted)
+            }
+        };
         Self {
             source,
             view,
@@ -341,7 +365,7 @@ impl SourceProjection {
     }
 
     pub(super) fn view(&self) -> &str {
-        &self.view
+        self.view.as_deref().unwrap_or(&self.source)
     }
 
     pub(super) fn source(&self) -> &str {
@@ -350,7 +374,18 @@ impl SourceProjection {
 
     /// Apply one editor-buffer edit to the corresponding range in the source.
     pub(super) fn apply_edit(&mut self, view_range: std::ops::Range<usize>, replacement: &str) {
-        let old_view_len = self.view.len();
+        let old_view_len = self.view().len();
+        if view_range.start == 0 && view_range.end == old_view_len {
+            self.source.clear();
+            self.source.push_str(replacement);
+            self.view = None;
+            self.source_offsets = None;
+            return;
+        }
+        let Some(view) = self.view.as_mut() else {
+            self.source.replace_range(view_range, replacement);
+            return;
+        };
         let map = self
             .source_offsets
             .get_or_insert_with(|| OffsetMap::from_source(&self.source, self.width));
@@ -365,12 +400,38 @@ impl SourceProjection {
             replacement.len(),
             old_view_len,
         );
-        self.view.replace_range(view_range, replacement);
+        view.replace_range(view_range, replacement);
+    }
+
+    /// Like [`Self::apply_edit`], taking ownership of `replacement` to avoid
+    /// copying full-document replacements.
+    pub(super) fn apply_edit_owned(
+        &mut self,
+        view_range: std::ops::Range<usize>,
+        replacement: String,
+    ) {
+        let old_view_len = self.view().len();
+        if view_range.start == 0 && view_range.end == old_view_len {
+            self.source = replacement;
+            self.view = None;
+            self.source_offsets = None;
+            return;
+        }
+        self.apply_edit(view_range, &replacement);
     }
 }
 
+const NEWLINE_SPACES: &str = "\n                                                                                                                                ";
+const SPACES: &str = "                                                                                                                                ";
+
+#[inline]
 fn push_spaces(output: &mut String, mut count: usize) {
-    const SPACES: &str = "                                                                ";
+    if count <= SPACES.len() {
+        if count > 0 {
+            output.push_str(&SPACES[..count]);
+        }
+        return;
+    }
     while count >= SPACES.len() {
         output.push_str(SPACES);
         count -= SPACES.len();
@@ -380,9 +441,497 @@ fn push_spaces(output: &mut String, mut count: usize) {
     }
 }
 
+#[inline]
+fn push_newline_spaces(output: &mut String, count: usize) {
+    if count <= SPACES.len() {
+        output.push_str(&NEWLINE_SPACES[..1 + count]);
+    } else {
+        output.push_str(NEWLINE_SPACES);
+        push_spaces(output, count - SPACES.len());
+    }
+}
+
+#[inline]
+fn trim_trailing_space_string(output: &mut String, min_len: usize) {
+    let bytes = output.as_bytes();
+    let mut end = bytes.len();
+    while end > min_len && matches!(bytes[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    if end != bytes.len() {
+        output.truncate(end);
+    }
+}
+
+fn estimate_indented_capacity(source: &str) -> usize {
+    let bytes = source.as_bytes();
+    let sample_len = bytes.len().min(4096);
+    if sample_len >= 64 {
+        let mut newlines = 0usize;
+        for &b in &bytes[..sample_len] {
+            if b == b'\n' {
+                newlines += 1;
+            }
+        }
+        if newlines.saturating_mul(16) < sample_len {
+            // Minified or dense JSON typically expands ~1.5x when indented.
+            return source
+                .len()
+                .saturating_add((source.len() / 5).saturating_mul(3))
+                .saturating_add(64);
+        }
+    }
+    source
+        .len()
+        .saturating_add(source.len() / 8)
+        .saturating_add(64)
+}
+
+#[inline]
+fn all_spaces(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    let len = bytes.len();
+    const SP8: u64 = 0x2020_2020_2020_2020;
+    while i + 8 <= len {
+        let word = u64::from_ne_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        if word != SP8 {
+            return false;
+        }
+        i += 8;
+    }
+    while i < len {
+        if bytes[i] != b' ' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[allow(dead_code, unused_assignments)]
+pub(super) fn is_already_indented(source: &str, width: usize) -> bool {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return true;
+    }
+    let mut pos = 0usize;
+    let mut out_pos = 0usize;
+    #[allow(unused_assignments)]
+    let mut trailing_spaces = 0usize;
+    #[allow(unused_assignments)]
+    let mut last_non_space = 0u8;
+    let mut depth = 0usize;
+    let mut prev_was_whitespace = false;
+
+    macro_rules! flush_spaces {
+        () => {
+            if trailing_spaces > 0 {
+                let end = out_pos + trailing_spaces;
+                if end > len || !all_spaces(&bytes[out_pos..end]) {
+                    return false;
+                }
+                out_pos = end;
+                trailing_spaces = 0;
+            }
+        };
+    }
+
+    macro_rules! emit_source {
+        ($start:expr, $end:expr) => {{
+            let start = $start;
+            let end = $end;
+            let slice_len = end - start;
+            if slice_len > 0 {
+                flush_spaces!();
+                if out_pos != start {
+                    if out_pos + slice_len > len || bytes[out_pos..out_pos + slice_len] != bytes[start..end] {
+                        return false;
+                    }
+                }
+                out_pos += slice_len;
+                last_non_space = bytes[end - 1];
+            }
+        }};
+    }
+
+    macro_rules! emit_newline_indent {
+        ($spaces:expr) => {{
+            flush_spaces!();
+            if out_pos >= len || bytes[out_pos] != b'\n' {
+                return false;
+            }
+            out_pos += 1;
+            last_non_space = b'\n';
+            trailing_spaces = $spaces;
+        }};
+    }
+
+    while pos < len {
+        let b = bytes[pos];
+        let was_whitespace = prev_was_whitespace;
+        prev_was_whitespace = false;
+
+        match b {
+            b'"' | b'\'' => {
+                let delim = b;
+                let start = pos;
+                pos += 1;
+                while pos < len {
+                    let c = bytes[pos];
+                    if c == delim {
+                        pos += 1;
+                        break;
+                    }
+                    if c == b'\\' {
+                        pos += 1;
+                        if pos < len {
+                            let esc = bytes[pos];
+                            pos += if esc < 0x80 {
+                                1
+                            } else {
+                                source[pos..].chars().next().expect("valid utf8").len_utf8()
+                            };
+                        }
+                        continue;
+                    }
+                    pos += 1;
+                }
+                if pos < len && bytes[pos] == b':' {
+                    pos += 1;
+                    emit_source!(start, pos);
+                    // Common case: `"key": ` followed immediately by non-whitespace.
+                    if pos + 1 < len
+                        && out_pos == pos
+                        && bytes[pos] == b' '
+                        && bytes[pos + 1] > b' '
+                        && bytes[pos + 1] < 0x80
+                        && !matches!(bytes[pos + 1], b',' | b'}' | b']' | b':' | b'/')
+                    {
+                        pos += 1;
+                        out_pos = pos;
+                        last_non_space = b' ';
+                        prev_was_whitespace = true;
+                    } else {
+                        trailing_spaces += 1;
+                    }
+                } else {
+                    emit_source!(start, pos);
+                }
+            }
+            b'{' | b'[' => {
+                let closer = if b == b'{' { b'}' } else { b']' };
+                emit_source!(pos, pos + 1);
+                pos += 1;
+                depth += 1;
+                // Ultra-fast common path: `{\n<indent><non-ws>` already matches in place!
+                let spaces = depth.saturating_mul(width);
+                if out_pos == pos
+                    && pos + 1 + spaces < len
+                    && bytes[pos] == b'\n'
+                    && all_spaces(&bytes[pos + 1..pos + 1 + spaces])
+                {
+                    let next_b = bytes[pos + 1 + spaces];
+                    if next_b > b' ' && next_b < 0x80 && next_b != closer && next_b != b'}' && next_b != b']' && next_b != b'/' && next_b != b',' && next_b != b':' {
+                        pos += 1 + spaces;
+                        out_pos = pos;
+                        last_non_space = if spaces > 0 { b' ' } else { b'\n' };
+                        prev_was_whitespace = true;
+                        continue;
+                    }
+                }
+                let ws_start = pos;
+                while pos < len {
+                    let c = bytes[pos];
+                    if c < 0x80 {
+                        if !matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+                            break;
+                        }
+                        pos += 1;
+                    } else {
+                        let ch = source[pos..].chars().next().expect("valid utf8");
+                        if !ch.is_whitespace() {
+                            break;
+                        }
+                        pos += ch.len_utf8();
+                    }
+                }
+                prev_was_whitespace = pos > ws_start;
+                if pos < len && bytes[pos] == closer {
+                    // Empty container: emit closer directly.
+                    depth -= 1;
+                    emit_source!(pos, pos + 1);
+                    pos += 1;
+                    prev_was_whitespace = false;
+                } else {
+                    emit_newline_indent!(spaces);
+                }
+            }
+            b',' => {
+                // Trim trailing spaces/tabs before comma.
+                if trailing_spaces > 0 {
+                    trailing_spaces = 0;
+                } else if out_pos > 0 && matches!(bytes[out_pos - 1], b' ' | b'\t') {
+                    return false;
+                }
+                emit_source!(pos, pos + 1);
+                pos += 1;
+                // Ultra-fast common path: `,\n<indent><non-ws>` already matches in place!
+                let spaces = depth.saturating_mul(width);
+                if out_pos == pos
+                    && pos + 1 + spaces < len
+                    && bytes[pos] == b'\n'
+                    && all_spaces(&bytes[pos + 1..pos + 1 + spaces])
+                {
+                    let next_b = bytes[pos + 1 + spaces];
+                    if next_b > b' ' && next_b < 0x80 && next_b != b'}' && next_b != b']' && next_b != b'/' && next_b != b',' && next_b != b':' {
+                        pos += 1 + spaces;
+                        out_pos = pos;
+                        last_non_space = if spaces > 0 { b' ' } else { b'\n' };
+                        prev_was_whitespace = true;
+                        continue;
+                    }
+                }
+                let ws_start = pos;
+                while pos < len {
+                    let c = bytes[pos];
+                    if c < 0x80 {
+                        if !matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+                            break;
+                        }
+                        pos += 1;
+                    } else {
+                        let ch = source[pos..].chars().next().expect("valid utf8");
+                        if !ch.is_whitespace() {
+                            break;
+                        }
+                        pos += ch.len_utf8();
+                    }
+                }
+                prev_was_whitespace = pos > ws_start;
+                if pos < len && bytes[pos] == b'/' {
+                    trailing_spaces += 1;
+                } else {
+                    emit_newline_indent!(spaces);
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                if trailing_spaces > 0 {
+                    trailing_spaces = 0;
+                } else if out_pos > 0 && matches!(bytes[out_pos - 1], b' ' | b'\t') {
+                    return false;
+                }
+                let is_empty = out_pos == 0;
+                let ends_with_nl = !is_empty && last_non_space == b'\n';
+                if !ends_with_nl
+                    && !is_empty
+                    && !matches!(last_non_space, b'{' | b'[')
+                {
+                    emit_newline_indent!(depth.saturating_mul(width));
+                } else if ends_with_nl {
+                    trailing_spaces = depth.saturating_mul(width);
+                }
+                emit_source!(pos, pos + 1);
+                pos += 1;
+            }
+            b':' => {
+                if trailing_spaces > 0 {
+                    trailing_spaces = 0;
+                } else if out_pos > 0 && matches!(bytes[out_pos - 1], b' ' | b'\t') {
+                    return false;
+                }
+                emit_source!(pos, pos + 1);
+                pos += 1;
+                trailing_spaces += 1;
+            }
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => {
+                pos += 1;
+                while pos < len && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+                    pos += 1;
+                }
+                prev_was_whitespace = true;
+            }
+            b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | b'.' | b'-' | b'+' => {
+                if was_whitespace && trailing_spaces == 0 && out_pos > 0 {
+                    let prev_char = source[..out_pos].chars().next_back().expect("valid utf8");
+                    if is_word(prev_char) && is_word(b as char) {
+                        trailing_spaces += 1;
+                    }
+                }
+                let start = pos;
+                pos += 1;
+                while pos < len
+                    && matches!(
+                        bytes[pos],
+                        b'0'..=b'9'
+                            | b'a'..=b'z'
+                            | b'A'..=b'Z'
+                            | b'_'
+                            | b'$'
+                            | b'.'
+                            | b'-'
+                            | b'+'
+                    )
+                {
+                    pos += 1;
+                }
+                emit_source!(start, pos);
+            }
+            b'/' if pos + 1 < len && bytes[pos + 1] == b'/' => {
+                if trailing_spaces > 0 {
+                    trailing_spaces = 0;
+                } else if out_pos > 0 && matches!(bytes[out_pos - 1], b' ' | b'\t') {
+                    return false;
+                }
+                if out_pos > 0 && last_non_space == b'\n' {
+                    trailing_spaces = depth.saturating_mul(width);
+                } else if out_pos > 0 {
+                    trailing_spaces = 1;
+                }
+                let start = pos;
+                pos += 2;
+                while pos < len && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                // Trailing spaces/tabs before '\n' in a line comment are trimmed by formatter.
+                if pos < len {
+                    if pos > start && matches!(bytes[pos - 1], b' ' | b'\t') {
+                        return false;
+                    }
+                    pos += 1; // include '\n'
+                    emit_source!(start, pos);
+                    trailing_spaces = depth.saturating_mul(width);
+                } else {
+                    if pos > start && matches!(bytes[pos - 1], b' ' | b'\t') {
+                        return false;
+                    }
+                    emit_source!(start, pos);
+                }
+            }
+            b'/' if pos + 1 < len && bytes[pos + 1] == b'*' => {
+                if trailing_spaces > 0 {
+                    trailing_spaces = 0;
+                } else if out_pos > 0 && matches!(bytes[out_pos - 1], b' ' | b'\t') {
+                    return false;
+                }
+                if out_pos > 0 && last_non_space == b'\n' {
+                    trailing_spaces = depth.saturating_mul(width);
+                } else if out_pos > 0 {
+                    trailing_spaces = 1;
+                }
+                let mut seg_start = pos;
+                pos += 2;
+                let mut closed = false;
+                while pos < len {
+                    let c = bytes[pos];
+                    if c == b'*' && pos + 1 < len && bytes[pos + 1] == b'/' {
+                        pos += 2;
+                        emit_source!(seg_start, pos);
+                        closed = true;
+                        break;
+                    }
+                    if c == b'\n' {
+                        pos += 1;
+                        emit_source!(seg_start, pos);
+                        let target = depth.saturating_mul(width);
+                        let existing = bytes[pos..]
+                            .iter()
+                            .take(target)
+                            .take_while(|&&byte| byte == b' ')
+                            .count();
+                        if target > existing {
+                            return false;
+                        }
+                        seg_start = pos;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                if !closed {
+                    emit_source!(seg_start, pos);
+                    break;
+                }
+                let ws_start = pos;
+                let mut has_newline = false;
+                while pos < len {
+                    let c = bytes[pos];
+                    if c < 0x80 {
+                        if !matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+                            break;
+                        }
+                        if c == b'\n' {
+                            has_newline = true;
+                        }
+                        pos += 1;
+                    } else {
+                        let ch = source[pos..].chars().next().expect("valid utf8");
+                        if !ch.is_whitespace() {
+                            break;
+                        }
+                        pos += ch.len_utf8();
+                    }
+                }
+                let starts_with_ws = pos > ws_start;
+                prev_was_whitespace = starts_with_ws;
+                if pos < len {
+                    if has_newline {
+                        emit_newline_indent!(depth.saturating_mul(width));
+                    } else if starts_with_ws {
+                        trailing_spaces += 1;
+                    }
+                }
+            }
+            _ => {
+                let (ch, ch_len) = if b < 0x80 {
+                    (b as char, 1)
+                } else {
+                    let ch = source[pos..].chars().next().expect("valid utf8");
+                    (ch, ch.len_utf8())
+                };
+                if b >= 0x80 && ch.is_whitespace() {
+                    pos += ch_len;
+                    prev_was_whitespace = true;
+                    continue;
+                }
+                if was_whitespace && trailing_spaces == 0 && out_pos > 0 {
+                    let prev_char = source[..out_pos].chars().next_back().expect("valid utf8");
+                    if (is_word(prev_char) && is_word(ch))
+                        || (prev_char == '/' && matches!(ch, '/' | '*'))
+                    {
+                        trailing_spaces += 1;
+                    }
+                }
+                emit_source!(pos, pos + ch_len);
+                pos += ch_len;
+            }
+        }
+    }
+
+    // Trailing spaces at EOF are trimmed by formatter.
+    let _ = trailing_spaces;
+    if out_pos > 0 && matches!(bytes[out_pos - 1], b' ' | b'\t') {
+        return false;
+    }
+    out_pos == len
+}
+
 #[allow(dead_code)]
 pub(super) fn auto_indent(source: &str, width: usize) -> String {
-    let mut core = AutoIndentCore::new(String::with_capacity(source.len() + source.len() / 4), 0, width);
+    let mut core = AutoIndentCore::new(
+        String::with_capacity(estimate_indented_capacity(source)),
+        0,
+        width,
+    );
     let done = core.step(source, usize::MAX);
     debug_assert!(done);
     core.into_output()
@@ -474,9 +1023,181 @@ impl LexicalContextScanner {
 
     #[allow(dead_code)]
     pub(super) fn advance_str(&mut self, chunk: &str) {
-        for character in chunk.chars() {
-            self.advance_char(character);
+        const NORMAL_SPECIAL: [u8; 256] = {
+            let mut t = [0u8; 256];
+            t[b'"' as usize] = 1;
+            t[b'\'' as usize] = 2;
+            t[b'{' as usize] = 3;
+            t[b'[' as usize] = 3;
+            t[b'}' as usize] = 4;
+            t[b']' as usize] = 4;
+            t[b'/' as usize] = 5;
+            t
+        };
+        let bytes = chunk.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        let mut depth = self.depth;
+        while i < len {
+            if self.line_comment {
+                while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+                if i < len {
+                    self.line_comment = false;
+                    i += 1;
+                }
+                continue;
+            }
+            if self.block_comment {
+                if self.pending_star {
+                    self.pending_star = false;
+                    if bytes[i] == b'/' {
+                        self.block_comment = false;
+                        i += 1;
+                        continue;
+                    }
+                    if bytes[i] == b'*' {
+                        self.pending_star = true;
+                        i += 1;
+                        continue;
+                    }
+                    i += 1;
+                }
+                while i < len && bytes[i] != b'*' {
+                    i += 1;
+                }
+                if i < len {
+                    self.pending_star = true;
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(delimiter) = self.quote {
+                let delim = delimiter as u8;
+                if self.escaped {
+                    self.escaped = false;
+                    i += if bytes[i] < 0x80 {
+                        1
+                    } else {
+                        chunk[i..].chars().next().map_or(1, char::len_utf8)
+                    };
+                    continue;
+                }
+                while i < len {
+                    let b = bytes[i];
+                    if b == delim {
+                        self.quote = None;
+                        i += 1;
+                        break;
+                    }
+                    if b == b'\\' {
+                        i += 1;
+                        if i < len {
+                            i += if bytes[i] < 0x80 {
+                                1
+                            } else {
+                                chunk[i..].chars().next().map_or(1, char::len_utf8)
+                            };
+                        } else {
+                            self.escaped = true;
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if self.pending_slash {
+                self.pending_slash = false;
+                let b = bytes[i];
+                if b == b'/' {
+                    self.line_comment = true;
+                    i += 1;
+                    continue;
+                }
+                if b == b'*' {
+                    self.block_comment = true;
+                    i += 1;
+                    continue;
+                }
+            }
+            while i < len {
+                while i < len && NORMAL_SPECIAL[bytes[i] as usize] == 0 {
+                    i += 1;
+                }
+                if i >= len {
+                    break;
+                }
+                match NORMAL_SPECIAL[bytes[i] as usize] {
+                    1 => {
+                        i += 1;
+                        let mut closed = false;
+                        while i < len {
+                            let b = bytes[i];
+                            if b == b'"' {
+                                i += 1;
+                                closed = true;
+                                break;
+                            }
+                            if b == b'\\' {
+                                i += 1;
+                                if i < len {
+                                    i += if bytes[i] < 0x80 {
+                                        1
+                                    } else {
+                                        chunk[i..].chars().next().map_or(1, char::len_utf8)
+                                    };
+                                } else {
+                                    self.quote = Some('"');
+                                    self.escaped = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            i += 1;
+                        }
+                        if !closed && self.quote.is_none() {
+                            self.quote = Some('"');
+                            break;
+                        }
+                    }
+                    2 => {
+                        self.quote = Some('\'');
+                        i += 1;
+                        break;
+                    }
+                    3 => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    4 => {
+                        depth = depth.saturating_sub(1);
+                        i += 1;
+                    }
+                    5 => {
+                        i += 1;
+                        if i < len {
+                            if bytes[i] == b'/' {
+                                self.line_comment = true;
+                                i += 1;
+                                break;
+                            }
+                            if bytes[i] == b'*' {
+                                self.block_comment = true;
+                                i += 1;
+                                break;
+                            }
+                        } else {
+                            self.pending_slash = true;
+                            break;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
         }
+        self.depth = depth;
     }
 
     pub(super) fn finish(self) -> LexicalContext {
@@ -616,64 +1337,158 @@ impl StructureScanner {
 
     fn step(&mut self, source: &str, max_bytes: usize) -> bool {
         let end = next_chunk_end(source, self.pos, max_bytes);
-        for character in source[self.pos..end].chars() {
-            if self.first_non_ws.is_none() && !character.is_whitespace() {
-                self.first_non_ws = Some(character);
+        let bytes = source.as_bytes();
+        let mut i = self.pos;
+        if self.first_non_ws.is_none() {
+            while i < end {
+                let b = bytes[i];
+                if b < 0x80 {
+                    if !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+                        self.first_non_ws = Some(b as char);
+                        break;
+                    }
+                    i += 1;
+                } else {
+                    let ch = source[i..end].chars().next().expect("valid utf8");
+                    if !ch.is_whitespace() {
+                        self.first_non_ws = Some(ch);
+                        break;
+                    }
+                    i += ch.len_utf8();
+                }
             }
+            if self.first_non_ws.is_none() {
+                self.pos = end;
+                return self.pos >= source.len();
+            }
+        }
+        while i < end {
             if self.line_comment {
-                if matches!(character, '\n' | '\r') {
+                while i < end && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+                if i < end {
                     self.line_comment = false;
+                    i += 1;
                 }
                 continue;
             }
             if self.block_comment {
                 if self.pending_star {
-                    if character == '/' {
-                        self.pending_star = false;
+                    self.pending_star = false;
+                    if bytes[i] == b'/' {
                         self.block_comment = false;
+                        i += 1;
                         continue;
                     }
-                    self.pending_star = character == '*';
-                    continue;
+                    if bytes[i] == b'*' {
+                        self.pending_star = true;
+                        i += 1;
+                        continue;
+                    }
+                    i += 1;
                 }
-                if character == '*' {
+                while i < end && bytes[i] != b'*' {
+                    i += 1;
+                }
+                if i < end {
                     self.pending_star = true;
+                    i += 1;
                 }
                 continue;
             }
             if let Some(delimiter) = self.quote {
+                let delim = delimiter as u8;
                 if self.escaped {
                     self.escaped = false;
-                } else if character == '\\' {
-                    self.escaped = true;
-                } else if character == delimiter {
-                    self.quote = None;
+                    i += if bytes[i] < 0x80 {
+                        1
+                    } else {
+                        source[i..end].chars().next().map_or(1, char::len_utf8)
+                    };
+                    continue;
+                }
+                while i < end {
+                    let b = bytes[i];
+                    if b == delim {
+                        self.quote = None;
+                        i += 1;
+                        break;
+                    }
+                    if b == b'\\' {
+                        i += 1;
+                        if i < end {
+                            i += if bytes[i] < 0x80 {
+                                1
+                            } else {
+                                source[i..end].chars().next().map_or(1, char::len_utf8)
+                            };
+                        } else {
+                            self.escaped = true;
+                        }
+                        continue;
+                    }
+                    i += 1;
                 }
                 continue;
             }
             if self.pending_slash {
                 self.pending_slash = false;
-                if character == '/' {
+                if bytes[i] == b'/' {
                     self.line_comment = true;
+                    i += 1;
                     continue;
                 }
-                if character == '*' {
+                if bytes[i] == b'*' {
                     self.block_comment = true;
+                    i += 1;
                     continue;
                 }
             }
-            if character == '/' {
-                self.pending_slash = true;
-            } else if character == '"' || character == '\'' {
-                self.quote = Some(character);
-            } else if if self.depth == 0 {
-                matches!(character, '{' | '[')
-            } else {
-                matches!(character, '{' | '[' | '}' | ']' | ',' | ':')
-            } {
-                self.found = true;
-                self.pos = end;
-                return true;
+            while i < end {
+                match bytes[i] {
+                    b'{' | b'[' => {
+                        self.found = true;
+                        self.pos = end;
+                        return true;
+                    }
+                    b'}' | b']' | b',' | b':' if self.depth > 0 => {
+                        self.found = true;
+                        self.pos = end;
+                        return true;
+                    }
+                    b'"' => {
+                        self.quote = Some('"');
+                        i += 1;
+                        break;
+                    }
+                    b'\'' => {
+                        self.quote = Some('\'');
+                        i += 1;
+                        break;
+                    }
+                    b'/' => {
+                        i += 1;
+                        if i < end {
+                            if bytes[i] == b'/' {
+                                self.line_comment = true;
+                                i += 1;
+                                break;
+                            }
+                            if bytes[i] == b'*' {
+                                self.block_comment = true;
+                                i += 1;
+                                break;
+                            }
+                        } else {
+                            self.pending_slash = true;
+                            break;
+                        }
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
             }
         }
         self.pos = end;
@@ -685,6 +1500,56 @@ impl StructureScanner {
 pub(super) enum PasteFormatStep {
     Pending,
     Ready(String),
+}
+
+struct PrefixedString {
+    buf: String,
+    prefix_len: usize,
+}
+
+impl PrefixedString {
+    fn with_prefix_and_capacity(prefix_capacity: usize, body_capacity: usize) -> Self {
+        Self {
+            buf: String::with_capacity(prefix_capacity.saturating_add(body_capacity)),
+            prefix_len: 0,
+        }
+    }
+
+    fn finish_prefix(&mut self) {
+        self.prefix_len = self.buf.len();
+    }
+}
+
+impl FormatOutput for PrefixedString {
+    #[inline]
+    fn output(&self) -> &str {
+        &self.buf[self.prefix_len..]
+    }
+
+    #[inline]
+    fn append_source(&mut self, source: &str, range: std::ops::Range<usize>) {
+        self.buf.push_str(&source[range]);
+    }
+
+    #[inline]
+    fn push_virtual(&mut self, character: char, _source_anchor: usize) {
+        self.buf.push(character);
+    }
+
+    #[inline]
+    fn push_indent(&mut self, depth: usize, width: usize, _source_anchor: usize) {
+        push_spaces(&mut self.buf, depth.saturating_mul(width));
+    }
+
+    #[inline]
+    fn push_newline_indent(&mut self, depth: usize, width: usize, _source_anchor: usize) {
+        push_newline_spaces(&mut self.buf, depth.saturating_mul(width));
+    }
+
+    #[inline]
+    fn trim_trailing_space(&mut self) {
+        trim_trailing_space_string(&mut self.buf, self.prefix_len);
+    }
 }
 
 enum PasteFormatPhase {
@@ -700,10 +1565,9 @@ enum PasteFormatPhase {
         scanner: StructureScanner,
     },
     Indent {
-        had_cr: bool,
         first_non_ws: Option<char>,
         normalized: String,
-        core: AutoIndentCore<String>,
+        core: AutoIndentCore<PrefixedString>,
     },
     Done(String),
 }
@@ -778,18 +1642,32 @@ impl PasteFormatter {
                 } => {
                     let end = next_chunk_end(&original, pos, remaining);
                     remaining = remaining.saturating_sub(end - pos);
-                    for character in original[pos..end].chars() {
-                        if pending_cr {
-                            pending_cr = false;
-                            if character == '\n' {
-                                continue;
-                            }
+                    let slice = &original.as_bytes()[pos..end];
+                    let mut i = 0usize;
+                    if pending_cr {
+                        pending_cr = false;
+                        if slice.first() == Some(&b'\n') {
+                            i = 1;
                         }
-                        if character == '\r' {
+                    }
+                    while i < slice.len() {
+                        let seg_start = i;
+                        while i < slice.len() && slice[i] != b'\r' {
+                            i += 1;
+                        }
+                        if i > seg_start {
+                            normalized.push_str(&original[pos + seg_start..pos + i]);
+                        }
+                        if i < slice.len() {
                             normalized.push('\n');
-                            pending_cr = true;
-                        } else {
-                            normalized.push(character);
+                            i += 1;
+                            if i < slice.len() {
+                                if slice[i] == b'\n' {
+                                    i += 1;
+                                }
+                            } else {
+                                pending_cr = true;
+                            }
                         }
                     }
                     if end >= original.len() {
@@ -827,20 +1705,45 @@ impl PasteFormatter {
                     if !scanner.found {
                         return PasteFormatStep::Ready(original.unwrap_or(normalized));
                     }
-                    let cap = normalized.len() + normalized.len() / 4;
+                    // Fast path: if pasting at depth 0 with no prefix/suffix changes and the
+                    // text is already canonically indented, skip allocating & reformatting!
+                    let starts_with_close = matches!(scanner.first_non_ws, Some('}' | ']'));
+                    let before_trimmed_last = self.line_prefix.trimmed_last;
+                    let wrap_brackets = !starts_with_close
+                        && ((before_trimmed_last == Some('{') && self.after.non_space == Some('}'))
+                            || (before_trimmed_last == Some('[')
+                                && self.after.non_space == Some(']')));
+                    if original.is_none()
+                        && self.context.depth == 0
+                        && !wrap_brackets
+                        && !(!starts_with_close && matches!(before_trimmed_last, Some('{' | '[')))
+                        && !normalized.ends_with('\n')
+                        && is_already_indented(&normalized, self.width)
+                    {
+                        return PasteFormatStep::Ready(normalized);
+                    }
+                    // Pre-write any paste prefix before formatting so completion needs
+                    // no post-indent full-buffer copy or shift.
+                    let body_cap = estimate_indented_capacity(&normalized);
+                    let prefix_cap = self.context.depth.saturating_mul(self.width) + 2;
+                    let mut prefixed =
+                        PrefixedString::with_prefix_and_capacity(prefix_cap, body_cap);
+                    write_paste_prefix(
+                        self.context,
+                        self.line_prefix,
+                        self.after,
+                        self.width,
+                        scanner.first_non_ws,
+                        &mut prefixed.buf,
+                    );
+                    prefixed.finish_prefix();
                     self.phase = Some(PasteFormatPhase::Indent {
-                        had_cr: original.is_some(),
                         first_non_ws: scanner.first_non_ws,
                         normalized,
-                        core: AutoIndentCore::new(
-                            String::with_capacity(cap),
-                            self.context.depth,
-                            self.width,
-                        ),
+                        core: AutoIndentCore::new(prefixed, self.context.depth, self.width),
                     });
                 }
                 PasteFormatPhase::Indent {
-                    had_cr,
                     first_non_ws,
                     normalized,
                     mut core,
@@ -851,13 +1754,13 @@ impl PasteFormatter {
                     }
                     if !finished {
                         self.phase = Some(PasteFormatPhase::Indent {
-                            had_cr,
                             first_non_ws,
                             normalized,
                             core,
                         });
                         return PasteFormatStep::Pending;
                     }
+                    let prefixed = core.into_output();
                     let formatted = finish_paste_formatting(
                         self.context,
                         self.line_prefix,
@@ -865,17 +1768,45 @@ impl PasteFormatter {
                         self.width,
                         first_non_ws,
                         &normalized,
-                        core.into_output(),
+                        prefixed,
                     );
-                    return PasteFormatStep::Ready(if !had_cr && formatted == normalized {
-                        normalized
-                    } else {
-                        formatted
-                    });
+                    return PasteFormatStep::Ready(formatted);
                 }
             }
         }
         PasteFormatStep::Pending
+    }
+}
+
+fn write_paste_prefix(
+    context: LexicalContext,
+    line_prefix: LinePrefixSummary,
+    after: AfterContext,
+    width: usize,
+    first_non_ws: Option<char>,
+    out: &mut String,
+) {
+    let starts_with_close = matches!(first_non_ws, Some('}' | ']'));
+    let before_trimmed_last = line_prefix.trimmed_last;
+    if !starts_with_close
+        && ((before_trimmed_last == Some('{') && after.non_space == Some('}'))
+            || (before_trimmed_last == Some('[') && after.non_space == Some(']')))
+    {
+        push_newline_spaces(out, context.depth.saturating_mul(width));
+    } else if !starts_with_close && matches!(before_trimmed_last, Some('{' | '[')) {
+        push_newline_spaces(out, context.depth.saturating_mul(width));
+    } else if line_prefix.all_whitespace {
+        let first_line_depth = if starts_with_close {
+            context.depth.saturating_sub(1)
+        } else {
+            context.depth
+        };
+        let missing_spaces = first_line_depth
+            .saturating_mul(width)
+            .saturating_sub(line_prefix.whitespace_spaces);
+        if missing_spaces > 0 {
+            push_spaces(out, missing_spaces);
+        }
     }
 }
 
@@ -886,9 +1817,11 @@ fn finish_paste_formatting(
     width: usize,
     first_non_ws: Option<char>,
     normalized: &str,
-    mut formatted: String,
+    prefixed: PrefixedString,
 ) -> String {
-    while formatted.ends_with('\n') {
+    let mut formatted = prefixed.buf;
+    let prefix_len = prefixed.prefix_len;
+    while formatted.len() > prefix_len && formatted.ends_with('\n') {
         formatted.pop();
     }
 
@@ -898,35 +1831,14 @@ fn finish_paste_formatting(
         && ((before_trimmed_last == Some('{') && after.non_space == Some('}'))
             || (before_trimmed_last == Some('[') && after.non_space == Some(']')))
     {
-        let inner = " ".repeat(context.depth.saturating_mul(width));
-        let close = " ".repeat(
-            context
-                .depth
-                .saturating_sub(1)
-                .saturating_mul(width)
-                .saturating_sub(after.leading_spaces),
-        );
-        formatted = format!("\n{inner}{formatted}\n{close}");
-    } else {
-        if normalized.ends_with('\n') && !matches!(after.first, Some('\n' | '\r')) {
-            formatted.push('\n');
-        }
-        if !starts_with_close && matches!(before_trimmed_last, Some('{' | '[')) {
-            let inner = " ".repeat(context.depth.saturating_mul(width));
-            formatted = format!("\n{inner}{formatted}");
-        } else if line_prefix.all_whitespace {
-            let first_line_depth = if starts_with_close {
-                context.depth.saturating_sub(1)
-            } else {
-                context.depth
-            };
-            let missing_spaces = first_line_depth
-                .saturating_mul(width)
-                .saturating_sub(line_prefix.whitespace_spaces);
-            if missing_spaces > 0 {
-                formatted.insert_str(0, &" ".repeat(missing_spaces));
-            }
-        }
+        let close_spaces = context
+            .depth
+            .saturating_sub(1)
+            .saturating_mul(width)
+            .saturating_sub(after.leading_spaces);
+        push_newline_spaces(&mut formatted, close_spaces);
+    } else if normalized.ends_with('\n') && !matches!(after.first, Some('\n' | '\r')) {
+        formatted.push('\n');
     }
 
     formatted
@@ -983,28 +1895,42 @@ trait FormatOutput {
             self.push_virtual(' ', source_anchor);
         }
     }
+
+    fn push_newline_indent(&mut self, depth: usize, width: usize, source_anchor: usize) {
+        self.push_virtual('\n', source_anchor);
+        self.push_indent(depth, width, source_anchor);
+    }
 }
 
 impl FormatOutput for String {
+    #[inline]
     fn output(&self) -> &str {
         self
     }
 
+    #[inline]
     fn append_source(&mut self, source: &str, range: std::ops::Range<usize>) {
         self.push_str(&source[range]);
     }
 
+    #[inline]
     fn push_virtual(&mut self, character: char, _source_anchor: usize) {
         self.push(character);
     }
 
+    #[inline]
     fn push_indent(&mut self, depth: usize, width: usize, _source_anchor: usize) {
         push_spaces(self, depth.saturating_mul(width));
     }
 
+    #[inline]
+    fn push_newline_indent(&mut self, depth: usize, width: usize, _source_anchor: usize) {
+        push_newline_spaces(self, depth.saturating_mul(width));
+    }
+
+    #[inline]
     fn trim_trailing_space(&mut self) {
-        let trimmed = self.trim_end_matches([' ', '\t']).len();
-        self.truncate(trimmed);
+        trim_trailing_space_string(self, 0);
     }
 }
 
@@ -1182,51 +2108,69 @@ impl<O: FormatOutput> AutoIndentCore<O> {
         match lookahead {
             PendingLookahead::AfterBlockComment {
                 anchor,
+                scan_pos,
                 starts_with_ws,
                 has_newline,
-                ..
             } => {
+                self.pos = scan_pos;
+                self.prev_was_whitespace = scan_pos > anchor;
                 if found.is_some() {
                     if has_newline {
-                        self.output.push_virtual('\n', anchor);
-                        self.output.push_indent(self.depth, width, anchor);
+                        self.output.push_newline_indent(self.depth, width, anchor);
                     } else if starts_with_ws {
                         self.output.push_virtual(' ', anchor);
                     }
                 }
             }
-            PendingLookahead::AfterOpenContainer { anchor, closer, .. } => {
+            PendingLookahead::AfterOpenContainer {
+                anchor,
+                scan_pos,
+                closer,
+            } => {
+                self.pos = scan_pos;
+                self.prev_was_whitespace = scan_pos > anchor;
                 if found != Some(closer) {
-                    self.output.push_virtual('\n', anchor);
-                    self.output.push_indent(self.depth, width, anchor);
+                    self.output.push_newline_indent(self.depth, width, anchor);
                 }
             }
-            PendingLookahead::AfterComma { anchor, .. } => {
+            PendingLookahead::AfterComma { anchor, scan_pos } => {
+                self.pos = scan_pos;
+                self.prev_was_whitespace = scan_pos > anchor;
                 if found == Some('/') {
                     self.output.push_virtual(' ', anchor);
                 } else {
-                    self.output.push_virtual('\n', anchor);
-                    self.output.push_indent(self.depth, width, anchor);
+                    self.output.push_newline_indent(self.depth, width, anchor);
                 }
             }
         }
     }
 
     fn step(&mut self, source: &str, max_bytes: usize) -> bool {
-        let max_bytes = max_bytes.max(1);
+        if max_bytes == usize::MAX {
+            self.step_impl::<true>(source, usize::MAX)
+        } else {
+            self.step_impl::<false>(source, max_bytes.max(1))
+        }
+    }
+
+    fn step_impl<const UNBOUNDED: bool>(&mut self, source: &str, max_bytes: usize) -> bool {
         let mut work = 0usize;
         let width = self.width;
         let bytes = source.as_bytes();
         let len = bytes.len();
-        while work < max_bytes && (self.pending_lookahead.is_some() || self.pos < len) {
+        while (UNBOUNDED || work < max_bytes) && (self.pending_lookahead.is_some() || self.pos < len) {
             if let Some(mut lookahead) = self.pending_lookahead.take() {
-                let remaining = max_bytes - work;
+                let remaining = if UNBOUNDED { usize::MAX } else { max_bytes - work };
                 let (scanned, result) = lookahead.step_whitespace(source, remaining);
-                work += scanned;
+                if !UNBOUNDED {
+                    work += scanned;
+                }
                 if let Some(found) = result {
-                    let out_before = self.output.output().len();
+                    let out_before = if UNBOUNDED { 0 } else { self.output.output().len() };
                     self.apply_lookahead(lookahead, found);
-                    work += self.output.output().len().saturating_sub(out_before);
+                    if !UNBOUNDED {
+                        work += self.output.output().len().saturating_sub(out_before);
+                    }
                 } else {
                     self.pending_lookahead = Some(lookahead);
                     return false;
@@ -1235,7 +2179,326 @@ impl<O: FormatOutput> AutoIndentCore<O> {
             }
 
             let source_start = self.pos;
-            let remaining = max_bytes - work;
+            let remaining = if UNBOUNDED { usize::MAX } else { max_bytes - work };
+
+            // Fast inner loop for normal JSON state (outside quotes/comments/lookahead).
+            // Keeps `pos`, `depth`, and `prev_was_whitespace` in local registers and avoids
+            // re-checking comment/quote flags on every token.
+            if self.quote.is_none() && !self.line_comment && !self.block_comment {
+                let mut pos = self.pos;
+                let mut depth = self.depth;
+                let mut prev_ws = self.prev_was_whitespace;
+                while (UNBOUNDED || work < max_bytes) && pos < len {
+                    let rem = if UNBOUNDED { usize::MAX } else { max_bytes - work };
+                    let start = pos;
+                    let b = bytes[pos];
+                    let was_ws = prev_ws;
+                    prev_ws = false;
+                    let out_before = if UNBOUNDED { 0 } else { self.output.output().len() };
+
+                    match b {
+                        b'"' | b'\'' => {
+                            let delim = b;
+                            let limit = if UNBOUNDED {
+                                len
+                            } else {
+                                start.saturating_add((rem / 2).max(1)).min(len)
+                            };
+                            let mut i = start + 1;
+                            let mut closed = false;
+                            while i < limit {
+                                let c = bytes[i];
+                                if c == delim {
+                                    i += 1;
+                                    closed = true;
+                                    break;
+                                }
+                                if c == b'\\' {
+                                    i += 1;
+                                    if i < limit {
+                                        let esc = bytes[i];
+                                        i += if esc < 0x80 {
+                                            1
+                                        } else {
+                                            source[i..]
+                                                .chars()
+                                                .next()
+                                                .expect("valid utf8")
+                                                .len_utf8()
+                                        };
+                                        continue;
+                                    } else {
+                                        if !UNBOUNDED {
+                                            i -= 1;
+                                        }
+                                        break;
+                                    }
+                                }
+                                i += 1;
+                            }
+                            if closed {
+                                if i < limit && bytes[i] == b':' {
+                                    let key_end = i + 1;
+                                    self.output.append_source(source, start..key_end);
+                                    self.output.push_virtual(' ', key_end);
+                                    pos = key_end;
+                                } else {
+                                    self.output.append_source(source, start..i);
+                                    pos = i;
+                                }
+                            } else {
+                                if !UNBOUNDED && i == limit && i < len && !source.is_char_boundary(i) {
+                                    while i < len && !source.is_char_boundary(i) {
+                                        i += 1;
+                                    }
+                                }
+                                self.output.append_source(source, start..i);
+                                self.quote = Some(b as char);
+                                pos = i;
+                                if !UNBOUNDED {
+                                    work += (pos - start)
+                                        + self.output.output().len().saturating_sub(out_before);
+                                }
+                                break;
+                            }
+                        }
+                        b'{' | b'[' => {
+                            let source_end = start + 1;
+                            self.output.append_source(source, start..source_end);
+                            depth += 1;
+                            let closer = if b == b'{' { b'}' } else { b']' };
+                            let ws_limit = if UNBOUNDED {
+                                len
+                            } else {
+                                source_end.saturating_add(rem.saturating_sub(2)).min(len)
+                            };
+                            let mut scan = source_end;
+                            let mut found: Option<Option<u8>> = None;
+                            while scan < ws_limit {
+                                let c = bytes[scan];
+                                if c < 0x80 {
+                                    if !matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+                                        found = Some(Some(c));
+                                        break;
+                                    }
+                                    scan += 1;
+                                } else {
+                                    let ch = source[scan..].chars().next().expect("valid utf8");
+                                    if !ch.is_whitespace() {
+                                        found = Some(Some(0x80));
+                                        break;
+                                    }
+                                    scan += ch.len_utf8();
+                                }
+                            }
+                            if found.is_none() && scan >= len {
+                                found = Some(None);
+                            }
+                            if let Some(next_tok) = found {
+                                prev_ws = scan > source_end;
+                                if next_tok != Some(closer) {
+                                    self.output.push_newline_indent(depth, width, source_end);
+                                }
+                                pos = scan;
+                            } else {
+                                self.pending_lookahead =
+                                    Some(PendingLookahead::AfterOpenContainer {
+                                        anchor: source_end,
+                                        scan_pos: scan,
+                                        closer: closer as char,
+                                    });
+                                if !UNBOUNDED {
+                                    work += (scan - start)
+                                        + self.output.output().len().saturating_sub(out_before);
+                                }
+                                pos = source_end;
+                                break;
+                            }
+                        }
+                        b',' => {
+                            let source_end = start + 1;
+                            self.output.trim_trailing_space();
+                            self.output.append_source(source, start..source_end);
+                            let ws_limit = if UNBOUNDED {
+                                len
+                            } else {
+                                source_end.saturating_add(rem.saturating_sub(2)).min(len)
+                            };
+                            let mut scan = source_end;
+                            let mut found: Option<Option<u8>> = None;
+                            while scan < ws_limit {
+                                let c = bytes[scan];
+                                if c < 0x80 {
+                                    if !matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+                                        found = Some(Some(c));
+                                        break;
+                                    }
+                                    scan += 1;
+                                } else {
+                                    let ch = source[scan..].chars().next().expect("valid utf8");
+                                    if !ch.is_whitespace() {
+                                        found = Some(Some(0x80));
+                                        break;
+                                    }
+                                    scan += ch.len_utf8();
+                                }
+                            }
+                            if found.is_none() && scan >= len {
+                                found = Some(None);
+                            }
+                            if let Some(next_tok) = found {
+                                prev_ws = scan > source_end;
+                                if next_tok == Some(b'/') {
+                                    self.output.push_virtual(' ', source_end);
+                                } else {
+                                    self.output.push_newline_indent(depth, width, source_end);
+                                }
+                                pos = scan;
+                            } else {
+                                self.pending_lookahead = Some(PendingLookahead::AfterComma {
+                                    anchor: source_end,
+                                    scan_pos: scan,
+                                });
+                                if !UNBOUNDED {
+                                    work += (scan - start)
+                                        + self.output.output().len().saturating_sub(out_before);
+                                }
+                                pos = source_end;
+                                break;
+                            }
+                        }
+                        b'}' | b']' => {
+                            let source_end = start + 1;
+                            depth = depth.saturating_sub(1);
+                            self.output.trim_trailing_space();
+                            let last = self.output.output().as_bytes().last().copied();
+                            if last == Some(b'\n') {
+                                self.output.push_indent(depth, width, start);
+                            } else if let Some(last_b) = last
+                                && last_b != b'{'
+                                && last_b != b'['
+                            {
+                                self.output.push_newline_indent(depth, width, start);
+                            }
+                            self.output.append_source(source, start..source_end);
+                            pos = source_end;
+                        }
+                        b':' => {
+                            let source_end = start + 1;
+                            self.output.trim_trailing_space();
+                            self.output.append_source(source, start..source_end);
+                            self.output.push_virtual(' ', source_end);
+                            pos = source_end;
+                        }
+                        b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => {
+                            let limit = if UNBOUNDED {
+                                len
+                            } else {
+                                start.saturating_add(rem).min(len)
+                            };
+                            let mut i = start + 1;
+                            while i < limit
+                                && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+                            {
+                                i += 1;
+                            }
+                            prev_ws = true;
+                            pos = i;
+                        }
+                        b'0'..=b'9'
+                        | b'a'..=b'z'
+                        | b'A'..=b'Z'
+                        | b'_'
+                        | b'$'
+                        | b'.'
+                        | b'-'
+                        | b'+' => {
+                            if was_ws
+                                && self.output.output().chars().last().is_some_and(|previous| {
+                                    is_word(previous) && is_word(b as char)
+                                })
+                            {
+                                self.output.push_virtual(' ', start);
+                            }
+                            let limit = if UNBOUNDED {
+                                len
+                            } else {
+                                start.saturating_add((rem / 2).max(1)).min(len)
+                            };
+                            let mut i = start + 1;
+                            while i < limit
+                                && matches!(
+                                    bytes[i],
+                                    b'0'..=b'9'
+                                        | b'a'..=b'z'
+                                        | b'A'..=b'Z'
+                                        | b'_'
+                                        | b'$'
+                                        | b'.'
+                                        | b'-'
+                                        | b'+'
+                                )
+                            {
+                                i += 1;
+                            }
+                            self.output.append_source(source, start..i);
+                            pos = i;
+                        }
+                        b'/' if start + 1 < len && matches!(bytes[start + 1], b'/' | b'*') => {
+                            self.output.trim_trailing_space();
+                            if self.output.output().ends_with('\n') {
+                                self.output.push_indent(depth, width, start);
+                            } else if !self.output.output().is_empty() {
+                                self.output.push_virtual(' ', start);
+                            }
+                            let comment_end = start + 2;
+                            self.output.append_source(source, start..comment_end);
+                            if bytes[start + 1] == b'/' {
+                                self.line_comment = true;
+                            } else {
+                                self.block_comment = true;
+                            }
+                            pos = comment_end;
+                            if !UNBOUNDED {
+                                work += (pos - start)
+                                    + self.output.output().len().saturating_sub(out_before);
+                            }
+                            break;
+                        }
+                        _ => {
+                            let (ch, ch_end) = if b < 0x80 {
+                                (b as char, start + 1)
+                            } else {
+                                let ch = source[start..].chars().next().expect("valid utf8");
+                                (ch, start + ch.len_utf8())
+                            };
+                            if b >= 0x80 && ch.is_whitespace() {
+                                prev_ws = true;
+                                pos = ch_end;
+                            } else {
+                                if was_ws
+                                    && self.output.output().chars().last().is_some_and(|previous| {
+                                        (is_word(previous) && is_word(ch))
+                                            || (previous == '/' && matches!(ch, '/' | '*'))
+                                    })
+                                {
+                                    self.output.push_virtual(' ', start);
+                                }
+                                self.output.append_source(source, start..ch_end);
+                                pos = ch_end;
+                            }
+                        }
+                    }
+
+                    if !UNBOUNDED {
+                        work += (pos - start) + self.output.output().len().saturating_sub(out_before);
+                    }
+                }
+                self.pos = pos;
+                self.depth = depth;
+                self.prev_was_whitespace = prev_ws;
+                continue;
+            }
 
             // Bulk fast paths for strings, comments, and plain tokens when budget allows.
             if let Some(delimiter) = self.quote {
@@ -1259,6 +2522,15 @@ impl<O: FormatOutput> AutoIndentCore<O> {
                         }
                     }
                     if i > source_start {
+                        // If we hit the closing quote within budget, include it in the same append.
+                        if i < limit && bytes[i] == delim {
+                            let end = i + 1;
+                            self.output.append_source(source, source_start..end);
+                            self.quote = None;
+                            self.pos = end;
+                            work += (end - source_start) * 2;
+                            continue;
+                        }
                         self.output.append_source(source, source_start..i);
                         self.pos = i;
                         work += (i - source_start) * 2;
@@ -1266,14 +2538,16 @@ impl<O: FormatOutput> AutoIndentCore<O> {
                     }
                     // Stopped on `delim` or `\\` right at `source_start`.
                     if bytes[source_start] == delim {
-                        self.output.append_source(source, source_start..source_start + 1);
+                        self.output
+                            .append_source(source, source_start..source_start + 1);
                         self.quote = None;
                         self.pos = source_start + 1;
                         work += 2;
                         continue;
                     }
-                    // Backslash: consume backslash (and escaped ASCII byte if budget permits).
-                    self.output.append_source(source, source_start..source_start + 1);
+                    // Backslash: consume backslash.
+                    self.output
+                        .append_source(source, source_start..source_start + 1);
                     self.escaped = true;
                     self.pos = source_start + 1;
                     work += 2;
@@ -1376,33 +2650,173 @@ impl<O: FormatOutput> AutoIndentCore<O> {
                 } else if character == delimiter {
                     self.quote = None;
                 }
-            } else if character == '/' && next_byte == Some(b'/') {
-                self.output.trim_trailing_space();
-                if self.output.output().ends_with('\n') {
-                    self.output.push_indent(self.depth, width, source_start);
-                } else if !self.output.output().is_empty() {
-                    self.output.push_virtual(' ', source_start);
+            } else if first_byte == b'"' || first_byte == b'\'' {
+                // Fast inline full-string scan (plus `"key": ` fast path) when budget permits.
+                let delim = first_byte;
+                let max_run = (remaining / 2).max(1);
+                let limit = source_start.saturating_add(max_run).min(len);
+                let mut i = source_end;
+                let mut closed = false;
+                while i < limit {
+                    let b = bytes[i];
+                    if b == delim {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    if b == b'\\' {
+                        i += 1;
+                        if i < limit {
+                            let esc = bytes[i];
+                            if esc < 0x80 {
+                                i += 1;
+                            } else {
+                                let ch_len =
+                                    source[i..].chars().next().expect("valid utf8").len_utf8();
+                                i += ch_len;
+                            }
+                            continue;
+                        } else {
+                            // Escape straddles `limit`: stop before `\\` so normal path handles it.
+                            i -= 1;
+                            break;
+                        }
+                    }
+                    i += 1;
                 }
-                let comment_start_end = source_end + 1;
-                self.output
-                    .append_source(source, source_start..comment_start_end);
-                self.line_comment = true;
-                next_pos = comment_start_end;
-            } else if character == '/' && next_byte == Some(b'*') {
-                self.output.trim_trailing_space();
-                if self.output.output().ends_with('\n') {
-                    self.output.push_indent(self.depth, width, source_start);
-                } else if !self.output.output().is_empty() {
-                    self.output.push_virtual(' ', source_start);
+                if closed {
+                    // Mega fast path for JSON keys: `"key":` -> copy `"key":` + virtual `' '`!
+                    if i < limit && bytes[i] == b':' {
+                        let key_colon_end = i + 1;
+                        self.output
+                            .append_source(source, source_start..key_colon_end);
+                        self.output.push_virtual(' ', key_colon_end);
+                        next_pos = key_colon_end;
+                    } else {
+                        self.output.append_source(source, source_start..i);
+                        next_pos = i;
+                    }
+                } else {
+                    if i == limit && i < len && !source.is_char_boundary(i) {
+                        while i < len && !source.is_char_boundary(i) {
+                            i += 1;
+                        }
+                    }
+                    self.output.append_source(source, source_start..i);
+                    self.quote = Some(character);
+                    next_pos = i;
                 }
-                let comment_start_end = source_end + 1;
-                self.output
-                    .append_source(source, source_start..comment_start_end);
-                self.block_comment = true;
-                next_pos = comment_start_end;
-            } else if character == '"' || character == '\'' {
+            } else if first_byte == b'{' || first_byte == b'[' {
                 self.output.append_source(source, source_start..source_end);
-                self.quote = Some(character);
+                self.depth += 1;
+                let closer = if first_byte == b'{' { b'}' } else { b']' };
+                // Inline whitespace lookahead within remaining budget (avoids PendingLookahead & double-scan).
+                let ws_budget = remaining.saturating_sub(2);
+                let ws_limit = source_end.saturating_add(ws_budget).min(len);
+                let mut scan = source_end;
+                let mut found: Option<Option<u8>> = None;
+                while scan < ws_limit {
+                    let b = bytes[scan];
+                    if b < 0x80 {
+                        if !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+                            found = Some(Some(b));
+                            break;
+                        }
+                        scan += 1;
+                    } else {
+                        let ch = source[scan..].chars().next().expect("valid utf8");
+                        if !ch.is_whitespace() {
+                            found = Some(Some(0x80)); // non-closer non-ws
+                            break;
+                        }
+                        scan += ch.len_utf8();
+                    }
+                }
+                if found.is_none() && scan >= len {
+                    found = Some(None);
+                }
+                if let Some(next_tok) = found {
+                    self.prev_was_whitespace = scan > source_end;
+                    if next_tok == Some(closer) {
+                        // Empty `{}` / `[]`: leave `next_pos = scan` so closer is emitted next (or emit now if budget permits).
+                        next_pos = scan;
+                    } else {
+                        self.output
+                            .push_newline_indent(self.depth, width, source_end);
+                        next_pos = scan;
+                    }
+                } else {
+                    self.pending_lookahead = Some(PendingLookahead::AfterOpenContainer {
+                        anchor: source_end,
+                        scan_pos: scan,
+                        closer: closer as char,
+                    });
+                    work += scan - source_end;
+                    next_pos = source_end;
+                }
+            } else if first_byte == b',' {
+                self.output.trim_trailing_space();
+                self.output.append_source(source, source_start..source_end);
+                let ws_budget = remaining.saturating_sub(2);
+                let ws_limit = source_end.saturating_add(ws_budget).min(len);
+                let mut scan = source_end;
+                let mut found: Option<Option<u8>> = None;
+                while scan < ws_limit {
+                    let b = bytes[scan];
+                    if b < 0x80 {
+                        if !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+                            found = Some(Some(b));
+                            break;
+                        }
+                        scan += 1;
+                    } else {
+                        let ch = source[scan..].chars().next().expect("valid utf8");
+                        if !ch.is_whitespace() {
+                            found = Some(Some(0x80));
+                            break;
+                        }
+                        scan += ch.len_utf8();
+                    }
+                }
+                if found.is_none() && scan >= len {
+                    found = Some(None);
+                }
+                if let Some(next_tok) = found {
+                    self.prev_was_whitespace = scan > source_end;
+                    if next_tok == Some(b'/') {
+                        self.output.push_virtual(' ', source_end);
+                    } else {
+                        self.output
+                            .push_newline_indent(self.depth, width, source_end);
+                    }
+                    next_pos = scan;
+                } else {
+                    self.pending_lookahead = Some(PendingLookahead::AfterComma {
+                        anchor: source_end,
+                        scan_pos: scan,
+                    });
+                    work += scan - source_end;
+                    next_pos = source_end;
+                }
+            } else if first_byte == b'}' || first_byte == b']' {
+                self.depth = self.depth.saturating_sub(1);
+                self.output.trim_trailing_space();
+                let out = self.output.output().as_bytes();
+                let last = out.last().copied();
+                if last == Some(b'\n') {
+                    self.output.push_indent(self.depth, width, source_start);
+                } else if let Some(last_b) = last
+                    && last_b != b'{'
+                    && last_b != b'['
+                {
+                    self.output
+                        .push_newline_indent(self.depth, width, source_start);
+                }
+                self.output.append_source(source, source_start..source_end);
+            } else if first_byte == b':' {
+                self.output.trim_trailing_space();
+                self.output.append_source(source, source_start..source_end);
+                self.output.push_virtual(' ', source_end);
             } else if first_byte < 0x80
                 && matches!(first_byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
             {
@@ -1415,43 +2829,34 @@ impl<O: FormatOutput> AutoIndentCore<O> {
                 }
                 self.prev_was_whitespace = true;
                 next_pos = i;
+            } else if first_byte == b'/' && next_byte == Some(b'/') {
+                self.output.trim_trailing_space();
+                if self.output.output().ends_with('\n') {
+                    self.output.push_indent(self.depth, width, source_start);
+                } else if !self.output.output().is_empty() {
+                    self.output.push_virtual(' ', source_start);
+                }
+                let comment_start_end = source_end + 1;
+                self.output
+                    .append_source(source, source_start..comment_start_end);
+                self.line_comment = true;
+                next_pos = comment_start_end;
+            } else if first_byte == b'/' && next_byte == Some(b'*') {
+                self.output.trim_trailing_space();
+                if self.output.output().ends_with('\n') {
+                    self.output.push_indent(self.depth, width, source_start);
+                } else if !self.output.output().is_empty() {
+                    self.output.push_virtual(' ', source_start);
+                }
+                let comment_start_end = source_end + 1;
+                self.output
+                    .append_source(source, source_start..comment_start_end);
+                self.block_comment = true;
+                next_pos = comment_start_end;
             } else if first_byte >= 0x80 && character.is_whitespace() {
                 // Whitespace outside strings and comments is supplied by the
                 // formatting rules below.
                 self.prev_was_whitespace = true;
-            } else if character == '{' || character == '[' {
-                self.output.append_source(source, source_start..source_end);
-                self.depth += 1;
-                self.pending_lookahead = Some(PendingLookahead::AfterOpenContainer {
-                    anchor: source_end,
-                    scan_pos: source_end,
-                    closer: if character == '{' { '}' } else { ']' },
-                });
-            } else if character == '}' || character == ']' {
-                self.depth = self.depth.saturating_sub(1);
-                self.output.trim_trailing_space();
-                let out = self.output.output();
-                if !out.ends_with('\n')
-                    && !out.is_empty()
-                    && !matches!(out.as_bytes().last(), Some(b'{' | b'['))
-                {
-                    self.output.push_virtual('\n', source_start);
-                }
-                if self.output.output().ends_with('\n') {
-                    self.output.push_indent(self.depth, width, source_start);
-                }
-                self.output.append_source(source, source_start..source_end);
-            } else if character == ',' {
-                self.output.trim_trailing_space();
-                self.output.append_source(source, source_start..source_end);
-                self.pending_lookahead = Some(PendingLookahead::AfterComma {
-                    anchor: source_end,
-                    scan_pos: source_end,
-                });
-            } else if character == ':' {
-                self.output.trim_trailing_space();
-                self.output.append_source(source, source_start..source_end);
-                self.output.push_virtual(' ', source_end);
             } else {
                 if was_whitespace
                     && self.output.output().chars().last().is_some_and(|previous| {
@@ -1672,6 +3077,7 @@ struct SelectionTrackingOutput {
     output: String,
     start: OffsetTracker,
     end: OffsetTracker,
+    both_mapped: bool,
 }
 
 #[allow(dead_code)]
@@ -1686,38 +3092,57 @@ impl SelectionTrackingOutput {
             (clamped_end, clamped_start)
         };
         Self {
-            output: String::with_capacity(len + len / 4),
+            output: String::with_capacity(estimate_indented_capacity(source)),
             start: OffsetTracker::new(start),
             end: OffsetTracker::new(end),
+            both_mapped: false,
         }
     }
 }
 
 impl FormatOutput for SelectionTrackingOutput {
+    #[inline]
     fn output(&self) -> &str {
         &self.output
     }
 
+    #[inline]
     fn append_source(&mut self, source: &str, range: std::ops::Range<usize>) {
-        let output_len = self.output.len();
-        self.start.on_append_source(source, &range, output_len);
-        self.end.on_append_source(source, &range, output_len);
+        if !self.both_mapped {
+            let output_len = self.output.len();
+            self.start.on_append_source(source, &range, output_len);
+            self.end.on_append_source(source, &range, output_len);
+            if self.start.mapped.is_some() && self.end.mapped.is_some() {
+                self.both_mapped = true;
+            }
+        }
         self.output.push_str(&source[range]);
     }
 
+    #[inline]
     fn push_virtual(&mut self, character: char, _source_anchor: usize) {
         self.output.push(character);
     }
 
+    #[inline]
     fn push_indent(&mut self, depth: usize, width: usize, _source_anchor: usize) {
         push_spaces(&mut self.output, depth.saturating_mul(width));
     }
 
+    #[inline]
+    fn push_newline_indent(&mut self, depth: usize, width: usize, _source_anchor: usize) {
+        push_newline_spaces(&mut self.output, depth.saturating_mul(width));
+    }
+
+    #[inline]
     fn trim_trailing_space(&mut self) {
-        let trimmed = self.output.trim_end_matches([' ', '\t']).len();
-        self.output.truncate(trimmed);
-        self.start.on_truncate(trimmed);
-        self.end.on_truncate(trimmed);
+        let before = self.output.len();
+        trim_trailing_space_string(&mut self.output, 0);
+        let trimmed = self.output.len();
+        if trimmed != before {
+            self.start.on_truncate(trimmed);
+            self.end.on_truncate(trimmed);
+        }
     }
 }
 
@@ -1727,6 +3152,17 @@ pub(super) fn auto_indent_with_selection(
     width: usize,
     selection: std::ops::Range<usize>,
 ) -> (String, std::ops::Range<usize>) {
+    if is_already_indented(source, width) {
+        let len = source.len();
+        let clamped_start = snap_char_boundary(source, selection.start.min(len));
+        let clamped_end = snap_char_boundary(source, selection.end.min(len));
+        let ordered = if clamped_start <= clamped_end {
+            clamped_start..clamped_end
+        } else {
+            clamped_end..clamped_start
+        };
+        return (source.to_owned(), ordered);
+    }
     let mut core = AutoIndentCore::new(
         SelectionTrackingOutput::with_source_capacity(source, selection),
         0,
@@ -2820,5 +4256,45 @@ b", hex: "\x41b" }"#;
             ),
             example_json.len()..example_json.len()
         );
+    }
+
+    #[test]
+    fn is_already_indented_matches_auto_indent_on_edge_cases() {
+        let cases = [
+            "",
+            "{}",
+            "[]",
+            "{\n}",
+            "{ }",
+            "{\"a\":1}",
+            "{\n  \"a\": 1\n}",
+            "{\n  \"a\": 1,\n  \"b\": [\n    1,\n    2\n  ]\n}",
+            "{\n  \"a\": 1,\n  \"b\": [\n    1,\n    2\n  ]\n}\n",
+            "{\n  \"a\": 1, // comment\n  \"b\": 2\n}",
+            "{\n  \"a\": 1, // comment   \n  \"b\": 2\n}",
+            "{\n  /*\n  a\n  */\n  b: 1,\n  /* inline */ c: 2,\n  d: [],\n  e: {\n    a: 1, // tail\n  },\n}",
+            "{\n  /* inline */   c: 2\n}",
+            "{\n  a: 1,\n  \"str\": \"a\\nb\\t\\\"c\\\"\"\n}",
+            "{\n  a: 1,\n  b:2\n}",
+            "{\n  a: 1,\n  b:  2\n}",
+            "}/ /",
+            "{\n  a: 1,\n}",
+            "{\n  a: 1,\n} ",
+            "{\n  a: 1,\n  b: {\n    c: [],\n    d: {}\n  }\n}",
+            "   ",
+            "{\r\n  \"a\": 1\r\n}",
+        ];
+        for case in cases {
+            let formatted = auto_indent(case, 2);
+            assert_eq!(
+                is_already_indented(case, 2),
+                formatted == case,
+                "is_already_indented mismatch for {case:?} (formatted={formatted:?})"
+            );
+            assert!(
+                is_already_indented(&formatted, 2),
+                "formatted output should satisfy is_already_indented: {formatted:?}"
+            );
+        }
     }
 }

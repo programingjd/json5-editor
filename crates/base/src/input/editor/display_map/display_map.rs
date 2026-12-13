@@ -32,6 +32,7 @@ struct PreparedReplacement {
     job: super::RewrapJob,
     reset_folds: bool,
     remaining_edits: usize,
+    trusted_text: bool,
 }
 
 pub struct DisplayMap {
@@ -103,6 +104,16 @@ impl DisplayMap {
         self.stage_prepared_wrap_after(job, reset_folds, 1);
     }
 
+    pub(crate) fn stage_prepared_wrap_trusted(&mut self, job: super::RewrapJob, reset_folds: bool) {
+        debug_assert!(job.is_complete());
+        self.prepared_replacement = Some(PreparedReplacement {
+            job,
+            reset_folds,
+            remaining_edits: 1,
+            trusted_text: true,
+        });
+    }
+
     pub(crate) fn stage_prepared_wrap_after(
         &mut self,
         job: super::RewrapJob,
@@ -114,6 +125,7 @@ impl DisplayMap {
             job,
             reset_folds,
             remaining_edits: edit_count,
+            trusted_text: false,
         });
     }
 
@@ -454,7 +466,7 @@ impl DisplayMap {
         let edit_end_line = old_text.offset_to_point(range.end.min(old_text.len())).row;
 
         let old_lines_in_range = edit_end_line.saturating_sub(edit_start_line);
-        let new_lines_in_range = new_text.chars().filter(|c| *c == '\n').count();
+        let new_lines_in_range = new_text.as_bytes().iter().filter(|&&b| b == b'\n').count();
         let line_delta = new_lines_in_range as isize - old_lines_in_range as isize;
 
         self.fold_map
@@ -492,7 +504,7 @@ impl DisplayMap {
         }
         if let Some(prepared) = self.prepared_replacement.take() {
             debug_assert_eq!(prepared.job.text(), changed_text);
-            if prepared.job.text() == changed_text {
+            if prepared.trusted_text || prepared.job.text() == changed_text {
                 let prev_version = self.rows_version();
                 self.wrap_map = WrapMap::from_prepared(prepared.job, prev_version);
                 if prepared.reset_folds {
@@ -504,6 +516,39 @@ impl DisplayMap {
         } else {
             self.wrap_map
                 .on_text_changed(changed_text, range, new_text, cx);
+        }
+        self.rebuild_fold_projection();
+    }
+
+    /// Like [`Self::on_text_changed`], but avoids building a temporary `Rope` from
+    /// `new_text` when a prepared replacement layout is already staged.
+    pub fn on_text_changed_str(
+        &mut self,
+        changed_text: &Rope,
+        range: &Range<usize>,
+        new_text: &str,
+        cx: &mut App,
+    ) {
+        if let Some(prepared) = self.prepared_replacement.as_mut()
+            && prepared.remaining_edits > 1
+        {
+            prepared.remaining_edits -= 1;
+            return;
+        }
+        if let Some(prepared) = self.prepared_replacement.take() {
+            debug_assert_eq!(prepared.job.text(), changed_text);
+            if prepared.trusted_text || prepared.job.text() == changed_text {
+                let prev_version = self.rows_version();
+                self.wrap_map = WrapMap::from_prepared(prepared.job, prev_version);
+                if prepared.reset_folds {
+                    self.fold_map = FoldMap::new();
+                }
+            } else {
+                self.wrap_map.set_text(changed_text, cx);
+            }
+        } else {
+            self.wrap_map
+                .on_text_changed(changed_text, range, &Rope::from(new_text), cx);
         }
         self.rebuild_fold_projection();
     }

@@ -174,7 +174,30 @@ async function process(message) {
     finishStream(id, document);
   } else if (type === 'edit') {
     if (message.fromRevision !== document.revision) throw new Error('Document worker edit revision mismatch');
-    const result = document.processor.apply_edits(JSON.stringify(message.edits));
+    let result;
+    const hasBinary = message.edits.some(edit => edit.replacementBytes instanceof Uint8Array);
+    if (hasBinary) {
+      const encoder = new TextEncoder();
+      for (const edit of message.edits) {
+        const bytes = edit.replacementBytes instanceof Uint8Array
+          ? edit.replacementBytes
+          : encoder.encode(edit.replacement ?? '');
+        document.processor.apply_edit_bytes(
+          edit.start,
+          edit.old_end,
+          bytes,
+          edit.start_row,
+          edit.start_column,
+          edit.old_end_row,
+          edit.old_end_column,
+          edit.new_end_row,
+          edit.new_end_column,
+        );
+      }
+      result = document.processor.analyze();
+    } else {
+      result = document.processor.apply_edits(JSON.stringify(message.edits));
+    }
     document.revision = message.revision;
     sendSyntax('syntax', id, document.revision, result);
   } else if (type === 'save') {

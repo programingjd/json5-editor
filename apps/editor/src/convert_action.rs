@@ -112,11 +112,12 @@ impl ConvertAction {
         }
         let (bytes, selection, reversed) = {
             let state = self.editor.read(cx);
-            (
-                state.text().to_string().into_bytes(),
-                state.selected_range(),
-                state.is_selection_reversed(),
-            )
+            let text = state.text();
+            let mut bytes = Vec::with_capacity(text.len());
+            for chunk in text.chunks() {
+                bytes.extend_from_slice(chunk.as_bytes());
+            }
+            (bytes, state.selected_range(), state.is_selection_reversed())
         };
         let revision = self.syntax.borrow().revision;
         self.active_action = Some(kind);

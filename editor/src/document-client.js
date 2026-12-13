@@ -16,6 +16,8 @@ export class DocumentClient {
     this.newWorker = options.createWorker ?? (() =>
       new Worker(new URL('./document-worker.js', import.meta.url), { type: 'module' }));
     this.worker = null;
+    this.actionWorker = null;
+    this.actionWorkerTimer = null;
     this.pendingLoad = null;
     this.pendingAction = null;
     this.originalDocument = null;
@@ -223,6 +225,37 @@ export class DocumentClient {
     this.onConverted(revision, content, error);
   }
 
+  acquireActionWorker() {
+    clearTimeout(this.actionWorkerTimer);
+    this.actionWorkerTimer = null;
+    if (this.actionWorker) return this.actionWorker;
+    this.actionWorker = this.newWorker();
+    return this.actionWorker;
+  }
+
+  releaseActionWorker(worker, { terminate = false } = {}) {
+    clearTimeout(this.actionWorkerTimer);
+    this.actionWorkerTimer = null;
+    if (terminate) {
+      if (this.actionWorker === worker) this.actionWorker = null;
+      worker.terminate();
+      return;
+    }
+    if (this.actionWorker !== worker) {
+      worker.terminate();
+      return;
+    }
+    worker.onmessage = null;
+    worker.onerror = null;
+    // Reclaim idle action worker memory after 15 seconds of inactivity.
+    this.actionWorkerTimer = setTimeout(() => {
+      if (this.actionWorker === worker && !this.pendingAction) {
+        this.actionWorker = null;
+        worker.terminate();
+      }
+    }, 15_000);
+  }
+
   runAction(request) {
     if (this.pendingAction || this.pendingLoad) {
       queueMicrotask(() => this.onActionDone({
@@ -235,7 +268,7 @@ export class DocumentClient {
       return;
     }
     const id = ++this.nextId;
-    const worker = this.newWorker();
+    const worker = this.acquireActionWorker();
     const action = {
       id,
       kind: request.kind,
@@ -248,7 +281,7 @@ export class DocumentClient {
     worker.onmessage = ({ data }) => this.receiveAction(data, action);
     worker.onerror = (event) => {
       if (this.pendingAction !== action) return;
-      this.finishAction(action, { error: `Document worker failed: ${event.message}` });
+      this.finishAction(action, { error: `Document worker failed: ${event.message}`, terminateWorker: true });
     };
     try {
       const raw = request.bytes instanceof Uint8Array
@@ -262,7 +295,7 @@ export class DocumentClient {
         [bytes.buffer],
       );
     } catch (error) {
-      this.finishAction(action, { error: error?.message ?? String(error) });
+      this.finishAction(action, { error: error?.message ?? String(error), terminateWorker: true });
     }
   }
 
@@ -270,7 +303,7 @@ export class DocumentClient {
     const action = this.pendingAction;
     if (!action) return false;
     this.pendingAction = null;
-    action.worker.terminate();
+    this.releaseActionWorker(action.worker, { terminate: true });
     if (action.preparing) {
       this.wasm.cancel_json5_file_preparation(action.id);
     }
@@ -293,10 +326,11 @@ export class DocumentClient {
     hasSelection = false,
     selectionStart = 0,
     selectionEnd = 0,
+    terminateWorker = false,
   } = {}) {
     if (this.pendingAction !== action) return;
     this.pendingAction = null;
-    action.worker.terminate();
+    this.releaseActionWorker(action.worker, { terminate: terminateWorker });
     if (action.preparing && !preparedId) {
       this.wasm.cancel_json5_file_preparation(action.id);
     }
@@ -316,12 +350,13 @@ export class DocumentClient {
 
   receiveAction(data, action) {
     if (this.pendingAction !== action || data.id !== action.id) return;
-    action.worker.terminate();
     if (data.type === 'error') {
-      this.finishAction(action, { error: data.message });
+      this.finishAction(action, { error: data.message, terminateWorker: true });
       return;
     }
     if (data.type !== 'action-result') return;
+    // Keep the action worker warm for subsequent actions (reclaimed after idle timeout).
+    this.releaseActionWorker(action.worker, { terminate: false });
     if (!data.changed) {
       this.finishAction(action, { changed: false });
       return;
@@ -381,8 +416,18 @@ export class DocumentClient {
       edits.push(next.edit);
       revision = next.revision;
     }
+    const transfer = [];
+    for (const edit of edits) {
+      if (edit.replacementBytes instanceof Uint8Array) {
+        if (edit.replacementBytes.byteOffset !== 0
+          || edit.replacementBytes.byteLength !== edit.replacementBytes.buffer.byteLength) {
+          edit.replacementBytes = new Uint8Array(edit.replacementBytes);
+        }
+        transfer.push(edit.replacementBytes.buffer);
+      }
+    }
     this.worker.postMessage({ type: 'edit', id: this.active,
-      fromRevision: this.sentRevision, revision, edits });
+      fromRevision: this.sentRevision, revision, edits }, transfer);
     this.sentRevision = revision;
   }
 

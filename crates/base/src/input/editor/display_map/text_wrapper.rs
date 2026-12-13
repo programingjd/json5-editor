@@ -829,14 +829,72 @@ impl RewrapJob {
         let cached = |text: &str| measurements.borrow_mut().measure(text, || shaped(text));
         let text = self.target.text.clone();
         let mut lines = LinesFrom::new(&text, self.next_row);
-        let mut batch = Vec::<LineItem>::with_capacity(2048);
+        let mut batch = Vec::<LineItem>::with_capacity(16384.min(rows - self.next_row));
         let mut scratch = std::mem::take(&mut self.target.scratch);
         let mut char_widths = std::mem::take(&mut self.target.char_widths);
         let mut row = self.next_row;
         let mut since_check = 0usize;
         let mut hit_incremental: Option<(usize, usize, usize)> = None;
 
+        // Precompute the ASCII monospace fitting length and exact `WidthRange` table once
+        // per batch so the common case (>95% of lines) scans bytes once and does one array
+        // lookup with zero `Cow`, `mono.width`, or `f32::next_up` calls per line.
+        let fast_ascii_table: Option<(usize, Vec<WidthRange>)> =
+            if let (Some(wrap_width), Some(mono)) = (wrap_width, monospace.as_ref()) {
+                let max_fit = mono.max_fitting_chars(wrap_width).min(INCREMENTAL_LINE_MIN_BYTES);
+                let mut table = Vec::with_capacity(max_fit + 1);
+                table.push(WidthRange::all());
+                for n in 1..=max_fit {
+                    let mut vr = WidthRange::all();
+                    if let Some(w) = mono.width(n) {
+                        vr.fits(w, wrap_width, px(0.));
+                    }
+                    table.push(vr);
+                }
+                Some((max_fit, table))
+            } else {
+                None
+            };
+
         while row < rows {
+            if let Some((max_fit, ref valid_widths_table)) = fast_ascii_table {
+                if let Some(line_len) = lines.next_fast_ascii_len(max_fit) {
+                    batch.push(LineItem {
+                        len: line_len,
+                        indent: 0,
+                        wrapped_lines: SmallVec::from_buf([0..line_len]),
+                        valid_widths: valid_widths_table[line_len],
+                    });
+                    row += 1;
+                    since_check += 1;
+                    if since_check >= 1024 {
+                        since_check = 0;
+                        if started.elapsed() >= budget {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            } else if wrap_width.is_none()
+                && let Some(line_len) = lines.next_fast_len()
+            {
+                batch.push(LineItem {
+                    len: line_len,
+                    indent: 0,
+                    wrapped_lines: SmallVec::from_buf([0..line_len]),
+                    valid_widths: WidthRange::empty(),
+                });
+                row += 1;
+                since_check += 1;
+                if since_check >= 1024 {
+                    since_check = 0;
+                    if started.elapsed() >= budget {
+                        break;
+                    }
+                }
+                continue;
+            }
+
             let (line_start, line_str) = lines
                 .next()
                 .unwrap_or((text.len(), Cow::Borrowed("")));
@@ -848,24 +906,16 @@ impl RewrapJob {
             }
 
             if let Some(wrap_width) = wrap_width {
-                // Fast path: printable ASCII line that fits on one row (common case: >95% of lines).
-                if let Some(mono) = &monospace
+                // Fast path: printable ASCII line that fits on one row (e.g. chunk-boundary or last line).
+                if let Some((max_fit, ref valid_widths_table)) = fast_ascii_table
+                    && line_len <= max_fit
                     && is_printable_ascii(&line_str)
-                    && (line_len == 0 || mono.width(line_len).is_some_and(|w| w <= wrap_width))
                 {
-                    let mut valid_widths = WidthRange::all();
-                    if line_len > 0
-                        && let Some(w) = mono.width(line_len)
-                    {
-                        valid_widths.fits(w, wrap_width, px(0.));
-                    }
-                    let mut wrapped_lines = SmallVec::<[Range<usize>; 1]>::new();
-                    wrapped_lines.push(0..line_len);
                     batch.push(LineItem {
                         len: line_len,
                         indent: 0,
-                        wrapped_lines,
-                        valid_widths,
+                        wrapped_lines: SmallVec::from_buf([0..line_len]),
+                        valid_widths: valid_widths_table[line_len],
                     });
                 } else {
                     let mut wrap_one = |slice: &str| {
@@ -2432,6 +2482,44 @@ impl<'a> Iterator for LinesFrom<'a> {
 }
 
 impl<'a> LinesFrom<'a> {
+    /// Single-pass fast path: if the next line lies completely within the current chunk,
+    /// contains only printable ASCII (`0x20..=0x7E`), ends with `\n`, and has byte length
+    /// `<= max_len`, consume it and return its length without allocating or building a `Cow`.
+    #[inline]
+    fn next_fast_ascii_len(&mut self, max_len: usize) -> Option<usize> {
+        if self.pending.is_some() || self.rest.is_empty() {
+            return None;
+        }
+        let bytes = self.rest.as_bytes();
+        let limit = bytes.len().min(max_len + 1);
+        let mut i = 0usize;
+        while i < limit {
+            let b = bytes[i];
+            if b.wrapping_sub(b' ') > (b'~' - b' ') {
+                if b == b'\n' {
+                    self.rest = &self.rest[i + 1..];
+                    self.offset += i + 1;
+                    return Some(i);
+                }
+                return None;
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Single-pass fast path for unwrapped lines completely within the current chunk.
+    #[inline]
+    fn next_fast_len(&mut self) -> Option<usize> {
+        if self.pending.is_some() || self.rest.is_empty() {
+            return None;
+        }
+        let newline = self.rest.find('\n')?;
+        self.rest = &self.rest[newline + 1..];
+        self.offset += newline + 1;
+        Some(newline)
+    }
+
     fn line(&mut self, piece: &'a str) -> (usize, Cow<'a, str>) {
         let line = match self.pending.take() {
             Some(mut pending) => {
