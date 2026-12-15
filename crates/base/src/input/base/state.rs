@@ -12,15 +12,14 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui::{Autocapitalize, TextInputAction, TextInputConfiguration};
-use instant::Duration;
 use ropey::{Rope, RopeSlice};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Duration;
 use sum_tree::Bias;
-use unicode_segmentation::*;
 
 use super::{
     DiagnosticSet, DisplayMap, FoldPlaceholderRenderer, GutterColumn, InputContextMenuCapabilities,
@@ -37,6 +36,7 @@ use super::{
     kind::InputModeKind,
     mask_pattern::normalize_number_input,
     mode::LayoutMode,
+    selection::SelectionUnit,
     undo_manager::{EditIntent, UndoManager},
 };
 use crate::ScrollbarPlacement;
@@ -44,7 +44,9 @@ use crate::Side;
 use crate::actions::{SelectDown, SelectLeft, SelectRight, SelectUp};
 use crate::input::blink_cursor::CURSOR_WIDTH;
 use crate::input::movement::MoveDirection;
-use crate::input::rope_ext::{next_grapheme_boundary, previous_grapheme_boundary};
+use crate::input::rope_ext::{
+    next_grapheme_boundary, next_word_end, previous_grapheme_boundary, previous_word_start,
+};
 use crate::input::{
     EditorLineNumberRenderer, InputEdit, InputExtras as _, Position, RopeExt as _,
     element::RIGHT_MARGIN,
@@ -427,8 +429,8 @@ pub struct InputBaseState<M: InputModeKind> {
     ///
     /// Always contains at least one selection where index 0 is the active cursor.
     pub(super) selections: Selections,
-    /// Range for save the selected word, use to keep word range when drag move.
-    pub(super) selected_word_range: Option<CursorSelection>,
+    /// The word or line a double or triple click selected, while a drag from it lasts.
+    pub(super) selected_unit: Option<SelectionUnit>,
     /// The marked range is the temporary insert text on IME typing.
     pub(super) ime_marked_range: Option<CursorSelection>,
     /// Text before an unannounced IME composition, until the next change.
@@ -461,6 +463,7 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) touch_selection: super::touch::TouchSelection,
     pub(crate) disabled: bool,
     pub(crate) readonly: bool,
+    pub(super) temporarily_readonly: bool,
     pub(crate) text_align: TextAlign,
     pub(super) masked: bool,
     pub(super) clean_on_escape: bool,
@@ -507,6 +510,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) gutter_order: [GutterColumn; 4],
     /// The widest measured unwrapped line width and what it was measured for.
     pub(super) longest_line_width: Cell<Option<(LongestLineKey, Pixels)>>,
+    /// Cell geometry of long visible lines, shaped one window at a time.
+    pub(super) long_lines: std::cell::RefCell<super::long_lines::LongLineCache>,
     pub(super) editor_paddings: Edges<Pixels>,
     /// The style this state paints with: what was projected onto it, with
     /// every colour left unset resolved from the palette that is current. It
@@ -599,6 +604,7 @@ pub struct InputAccessibility {
     label: Option<SharedString>,
     placeholder: Option<SharedString>,
     accessibility_id: Option<SharedString>,
+    expanded: Option<bool>,
     value_exposed: bool,
 }
 
@@ -609,6 +615,7 @@ impl InputAccessibility {
             label: None,
             placeholder: None,
             accessibility_id: None,
+            expanded: None,
             value_exposed: true,
         }
     }
@@ -625,6 +632,13 @@ impl InputAccessibility {
 
     pub fn with_accessibility_id(mut self, id: Option<SharedString>) -> Self {
         self.accessibility_id = id;
+        self
+    }
+
+    /// Whether the popup this editor controls is open, as for an editor with
+    /// the combo box role. `None` exposes no expanded state.
+    pub fn with_expanded(mut self, expanded: Option<bool>) -> Self {
+        self.expanded = expanded;
         self
     }
 
@@ -648,6 +662,10 @@ impl InputAccessibility {
 
     pub fn accessibility_id(&self) -> Option<&SharedString> {
         self.accessibility_id.as_ref()
+    }
+
+    pub fn expanded(&self) -> Option<bool> {
+        self.expanded
     }
 
     pub fn value_exposed(&self) -> bool {
@@ -1042,7 +1060,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             token_layout_cache: None,
             pressed_token: None,
             selections: Selections::default(),
-            selected_word_range: None,
+            selected_unit: None,
             ime_marked_range: None,
             ime_original_text: None,
             input_bounds: Bounds::default(),
@@ -1050,6 +1068,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             touch_selection: Default::default(),
             disabled: false,
             readonly: false,
+            temporarily_readonly: false,
             text_align: TextAlign::Left,
             masked: false,
             clean_on_escape: false,
@@ -1093,6 +1112,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             gutter_side: Side::Left,
             gutter_order: GutterColumn::DEFAULT_ORDER,
             longest_line_width: Cell::new(None),
+            long_lines: Default::default(),
             editor_paddings: Edges::default(),
             deferred_scroll_offset: None,
             center_cursor_on_next_layout: false,
@@ -1429,12 +1449,12 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
-    /// Replace the entire text content while preserving undo history.
+    /// Replace the entire text content.
     ///
-    /// Unlike [`set_value`](Self::set_value), this method records the
-    /// replacement in the undo stack, allowing the user to undo/redo
-    /// the change. The selection is placed at the end of the new text
-    /// for single-line inputs, or cleared (0..0) for multi-line inputs.
+    /// For editable inputs, this method records the replacement in the undo
+    /// stack, allowing the user to undo or redo the change. The selection is
+    /// placed at the end of the new text for single-line inputs, or cleared
+    /// (0..0) for multi-line inputs.
     ///
     /// Use this when programmatically replacing the full text but the
     /// user should still be able to undo the operation — e.g. formatting.
@@ -1457,12 +1477,15 @@ impl<M: InputModeKind> InputBaseState<M> {
     ///
     /// The `disabled` and `readonly` modes only reject the changes made by the
     /// user, the programmatic APIs must always be able to update the text.
+    /// The undo manager continues to respect the original editability.
     pub(super) fn with_edits_allowed(&mut self, f: impl FnOnce(&mut Self)) {
-        let (was_disabled, was_readonly) = (self.disabled, self.readonly);
+        let (was_disabled, was_readonly, was_temporarily_readonly) =
+            (self.disabled, self.readonly, self.temporarily_readonly);
         let rewrap = self.pending_rewrap.take();
-        (self.disabled, self.readonly) = (false, false);
+        (self.disabled, self.readonly, self.temporarily_readonly) = (false, false, false);
         f(self);
-        (self.disabled, self.readonly) = (was_disabled, was_readonly);
+        (self.disabled, self.readonly, self.temporarily_readonly) =
+            (was_disabled, was_readonly, was_temporarily_readonly);
         self.pending_rewrap = rewrap;
     }
 
@@ -1590,15 +1613,20 @@ impl<M: InputModeKind> InputBaseState<M> {
     #[allow(unused)]
     pub(crate) fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self.undo_manager
+            .set_enabled(!self.disabled && !self.readonly);
         self
     }
 
+    /// Set disabled mode. Disabling the input clears its undo and redo history.
     pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
         if self.disabled == disabled {
             return;
         }
 
         self.disabled = disabled;
+        self.undo_manager
+            .set_enabled(!self.disabled && !self.readonly);
         if disabled {
             self.cancel_pending_paste(cx);
             self.cancel_pending_history(cx);
@@ -1618,15 +1646,20 @@ impl<M: InputModeKind> InputBaseState<M> {
     #[allow(unused)]
     pub(crate) fn readonly(mut self, readonly: bool) -> Self {
         self.readonly = readonly;
+        self.undo_manager
+            .set_enabled(!self.disabled && !self.readonly);
         self
     }
 
+    /// Set read-only mode. Making the input read-only clears its undo and redo history.
     pub fn set_readonly(&mut self, readonly: bool, cx: &mut Context<Self>) {
         if self.readonly == readonly {
             return;
         }
 
         self.readonly = readonly;
+        self.undo_manager
+            .set_enabled(!self.disabled && !self.readonly);
         if readonly {
             self.cancel_pending_paste(cx);
             self.cancel_pending_history(cx);
@@ -1637,12 +1670,30 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
+    /// Temporarily block user edits without clearing undo/redo history or
+    /// exiting replace mode (for example while an asynchronous document action
+    /// computes a replacement).
+    pub fn set_temporarily_readonly(&mut self, readonly: bool, cx: &mut Context<Self>) {
+        if self.temporarily_readonly == readonly {
+            return;
+        }
+
+        self.temporarily_readonly = readonly;
+        if readonly {
+            self.cancel_pending_paste(cx);
+            self.cancel_pending_history(cx);
+            M::hide_context_menu(self, cx);
+            M::clear_inline_completion(self, cx);
+        }
+        cx.notify();
+    }
+
     /// Returns true if the user is allowed to change the text.
     ///
     /// This is false when the input is `disabled` or `readonly`, the programmatic
     /// APIs (e.g.: [`Self::set_value`], [`Self::insert`]) are not limited by this.
     pub(super) fn is_temporarily_readonly(&self) -> bool {
-        self.is_rewrapping() || self.is_replaying_history_async()
+        self.temporarily_readonly || self.is_rewrapping() || self.is_replaying_history_async()
     }
 
     pub fn is_editable(&self) -> bool {
@@ -2099,7 +2150,6 @@ impl<M: InputModeKind> InputBaseState<M> {
         );
     }
 
-    /// Return the start offset of the previous word.
     /// Return the previous start offset of the word before `offset`.
     pub(super) fn previous_start_of_word_at(&self, offset: usize) -> usize {
         if self.masked {
@@ -2109,14 +2159,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             return 0;
         }
 
-        let offset = self.offset_from_utf16(self.offset_to_utf16(offset));
-        // FIXME: Avoid to_string
-        let left_part = self.text.slice(0..offset).to_string();
-
-        let target = UnicodeSegmentation::split_word_bound_indices(left_part.as_str())
-            .rfind(|(_, s)| !s.trim_start().is_empty())
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+        let target = previous_word_start(&self.text, offset);
         let target = self.token_boundary(target, Bias::Left);
         let line = self.text.offset_to_point(target).row;
         if let Some(fold) = self.display_map.fold_covering_line(line) {
@@ -2135,13 +2178,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             return self.text.len();
         }
 
-        let offset = self.offset_from_utf16(self.offset_to_utf16(offset));
-        let right_part = self.text.slice(offset..self.text.len()).to_string();
-
-        let target = UnicodeSegmentation::split_word_bound_indices(right_part.as_str())
-            .find(|(_, s)| !s.trim_start().is_empty())
-            .map(|(i, s)| offset + i + s.len())
-            .unwrap_or(self.text.len());
+        let target = next_word_end(&self.text, offset);
         let target = self.token_boundary(target, Bias::Right);
         let line = self.text.offset_to_point(target).row;
         if let Some(fold) = self.display_map.fold_covering_line(line) {
@@ -2239,9 +2276,17 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         let mut current_indent = String::new();
         let mut next_indent = String::new();
-        let line_end_affinity = self.line_end_affinity_at(offset);
-        let current_line_start_pos = self.start_of_line_at(offset, line_end_affinity);
-        let next_line_start_pos = self.end_of_line_at(offset, line_end_affinity);
+        let row = self.text.offset_to_point(offset).row;
+        let current_line_start_pos = self.text.line_start_offset(row);
+        let line_end_pos = self.text.line_end_offset(row);
+        // The next line starts after this line's ending.
+        let mut next_line_start_pos = line_end_pos;
+        if self.text.char_at(next_line_start_pos) == Some('\r') {
+            next_line_start_pos += 1;
+        }
+        if self.text.char_at(next_line_start_pos) == Some('\n') {
+            next_line_start_pos += 1;
+        }
         for c in self.text.slice(current_line_start_pos..).chars() {
             if !c.is_whitespace() {
                 break;
@@ -2262,7 +2307,17 @@ impl<M: InputModeKind> InputBaseState<M> {
             next_indent.push(c);
         }
 
-        if next_indent.len() > current_indent.len() {
+        // Compare by width: a tab is one byte but reaches the next tab stop.
+        let tab = self.mode.tab_size();
+        let indent_width = |start: usize, indent: &str| {
+            if indent.is_empty() {
+                return 0;
+            }
+            tab.indent_count(&self.text.slice(start..start + indent.len()))
+        };
+        if indent_width(next_line_start_pos, &next_indent)
+            > indent_width(current_line_start_pos, &current_indent)
+        {
             return next_indent;
         }
 
@@ -2287,7 +2342,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                         }
                     }
                 } else {
-                    let line_after = self.text.slice(offset..next_line_start_pos).to_string();
+                    let line_after = self.text.slice(offset..line_end_pos).to_string();
                     if rules.closes_indent(&line_after) {
                         let tab = self.mode.tab_size();
                         if current_indent.ends_with('\t') {
@@ -2550,7 +2605,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             |s, offset| {
                 let mut start = s.start_of_line_at(offset, s.line_end_affinity_at(offset));
                 if start == offset {
-                    start = start.saturating_sub(1);
+                    // Keep a CRLF line break whole: take both of its bytes.
+                    start = s.cursor_boundary(start.saturating_sub(1), Bias::Left);
                 }
                 start..offset
             },
@@ -2570,8 +2626,22 @@ impl<M: InputModeKind> InputBaseState<M> {
             EditIntent::Atomic,
             |s, offset| {
                 let mut end = s.end_of_line_at(offset, s.line_end_affinity_at(offset));
+                // A CRLF line ends after its `\r`. Stop before the pair so a
+                // delete at the line edge takes the whole break, not half.
+                if end > offset
+                    && s.text.char_at(end) == Some('\n')
+                    && s.text.char_at(end - 1) == Some('\r')
+                {
+                    end -= 1;
+                }
                 if end == offset {
-                    end = (end + 1).clamp(0, s.text.len());
+                    end = if s.text.char_at(offset) == Some('\r')
+                        && s.text.char_at(offset + 1) == Some('\n')
+                    {
+                        offset + 2
+                    } else {
+                        (offset + 1).min(s.text.len())
+                    };
                 }
                 offset..end
             },
@@ -2807,7 +2877,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         // Android delivers its back button as escape, and back leaves a field's
         // text alone: it closes what is open or navigates.
-        if self.clean_on_escape && !cfg!(target_os = "android") {
+        if self.clean_on_escape && !cfg!(target_os = "android") && self.text.len() > 0 {
             return self.clean(window, cx);
         }
 
@@ -3144,7 +3214,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         crate::global_state::GlobalState::suppress_text_selection(cx);
         M::clear_inline_completion(self, cx);
         self.dismiss_touch_selection(cx);
-        self.selected_word_range = None;
+        self.selected_unit = None;
         self.column_select_start = None;
         self.selecting = true;
 
@@ -3177,7 +3247,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.active_selection_mut().reversed = false;
         }
         self.selecting = false;
-        self.selected_word_range = None;
+        self.selected_unit = None;
         self.column_select_start = None;
         self.auto_scroll.stop();
     }
@@ -3252,7 +3322,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         // input; text that fits leaves the scroll to that region.
         if self.scroll_handle.offset() != old_offset
             || (self.scroll_y_f64 - old_y_f64).abs() > f64::EPSILON
-            || self.overflows_along(delta)
+            || self.takes_scroll(delta)
         {
             cx.stop_propagation();
         }
@@ -3273,20 +3343,29 @@ impl<M: InputModeKind> InputBaseState<M> {
     #[allow(dead_code)]
     pub(super) fn takes_scroll(&self, delta: Point<Pixels>) -> bool {
         if delta.y.abs() >= delta.x.abs() {
-            self.overflows_vertically()
+            // A packet that moves on neither axis, such as a gesture's start
+            // or end, goes to text that can scroll, which tracks the gesture.
+            if !self.overflows_vertically() {
+                return false;
+            }
+            if delta.y == px(0.) {
+                return true;
+            }
+            let y = self.effective_scroll_y_f64();
+            let next = super::element::clamp_vertical_scroll_offset_f64(
+                y + f64::from(f32::from(delta.y)),
+                self.content_height_f64(),
+                f64::from(f32::from(self.input_bounds.size.height)),
+            );
+            (next - y).abs() > f64::EPSILON
         } else {
-            self.scroll_size.width > self.input_bounds.size.width
-        }
-    }
-
-    /// Whether the text has room to scroll along the axis `delta` mostly
-    /// moves on. A trackpad swipe drifts a little off its axis, so the drift
-    /// alone does not claim the scroll.
-    fn overflows_along(&self, delta: Point<Pixels>) -> bool {
-        if delta.y.abs() >= delta.x.abs() {
-            delta.y != px(0.) && self.overflows_vertically()
-        } else {
-            self.scroll_size.width > self.input_bounds.size.width
+            let x = self.scroll_handle.offset().x;
+            super::element::clamp_horizontal_scroll_offset(
+                x + delta.x,
+                self.scroll_size.width,
+                self.input_bounds.size.width,
+                self.text_align,
+            ) != x
         }
     }
 
@@ -3989,7 +4068,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         let (anchor, head) = if reversed { (end, start) } else { (start, end) };
         self.move_to(anchor, None, cx);
         self.active_selection_mut().reversed = false;
-        self.selected_word_range = None;
+        self.selected_unit = None;
         self.select_to(head, cx);
     }
 
@@ -4018,7 +4097,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
 
         self.undo_manager.break_transaction_coalescing();
-        self.selected_word_range = None;
+        self.selected_unit = None;
         self.pause_blink_cursor(cx);
         M::hide_context_menu(self, cx);
         M::clear_inline_completion(self, cx);
@@ -4255,8 +4334,9 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         self.cursor_line_end_affinity = line_end_affinity;
         let offset = self.cursor_boundary(offset, Bias::Left);
-        let word_range = self.selected_word_range;
-        Self::extend_selection(self.active_selection_mut(), offset, word_range);
+        let offset = self.snap_to_selected_unit(offset);
+        let unit_range = self.selected_unit.map(|selected| selected.range);
+        Self::extend_selection(self.active_selection_mut(), offset, unit_range);
         let range = self.normalize_token_range(self.selected_range());
         self.set_selection(range.start, range.end);
 
@@ -4985,6 +5065,13 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.undo_manager.begin_transaction();
         }
 
+        let initial_text = self.text.clone();
+        let ascending_edits: Vec<(Range<usize>, usize)> = sorted
+            .iter()
+            .rev()
+            .map(|(range, text)| (range.clone(), text.len()))
+            .collect();
+
         let auto_closed_pairs_before = self.mode.auto_closed_pairs().clone();
         let mut recorded = false;
         // Several edits reach the highlighter as one batch, so it reparses
@@ -5006,7 +5093,6 @@ impl<M: InputModeKind> InputBaseState<M> {
                 self.text.replace(range.clone(), new_text);
             }
 
-            M::adjust_annotations(self, range, new_text.len());
             recorded |= self.push_history(
                 &old_text,
                 range,
@@ -5016,57 +5102,65 @@ impl<M: InputModeKind> InputBaseState<M> {
                 None,
             );
 
-            // Incremental, single-range updates must run per edit.
-            self.display_map
-                .adjust_folds_for_edit(&old_text, range, new_text);
-            if *range == (0..old_text.len()) {
-                self.adopt_gutter_wrap_width(&old_text, window);
-            }
-            self.display_map
-                .on_text_changed_str(&self.text, range, new_text, cx);
-
             let edit = super::mode::replacement_input_edit(&old_text, &self.text, range, new_text);
             if self.emit_events || self.replaying_history || self.committing_history {
                 self.last_input_edits.push((edit, self.text.clone()));
             }
-
-            if group {
-                if self.is_code_editor() {
-                    highlighter_edits.push((edit, self.text.clone()));
-                }
-            } else {
-                self.mode.update_highlighter(
-                    super::mode::HighlighterUpdate {
-                        selected_range: range,
-                        old_text: &old_text,
-                        new_text: &self.text,
-                        change_text: new_text,
-                        force: true,
-                        input_edit: Some(edit),
-                    },
-                    window,
-                    cx,
-                );
-
-                self.update_fold_candidates_incremental(range, new_text);
+            if self.is_code_editor() {
+                highlighter_edits.push((edit, self.text.clone()));
             }
         }
+
+        // One batched update for annotations, folds, and wrap layout instead of one per edit.
+        M::adjust_annotations_batch(self, &ascending_edits);
+        if sorted.len() == 1 {
+            let (range, new_text) = &sorted[0];
+            self.display_map
+                .adjust_folds_for_edit(&initial_text, range, new_text);
+        } else {
+            self.display_map
+                .adjust_folds_for_edits(&initial_text, &self.text, &ascending_edits);
+        }
+        if ascending_edits.len() == 1 && ascending_edits[0].0 == (0..initial_text.len()) {
+            self.adopt_gutter_wrap_width(&initial_text, window);
+        }
+        self.display_map
+            .on_text_changed_batch(&initial_text, &self.text, &ascending_edits, cx);
 
         if group {
             self.mode
                 .update_highlighter_batch::<M>(&highlighter_edits, window, cx);
 
-            // Fold candidates are read from the reparsed document, so each
-            // edit is located where it ended up once every edit was applied.
-            // `sorted` runs from the highest offset down.
-            let mut shift = 0isize;
-            for (range, new_text) in sorted.iter().rev() {
-                let start = (range.start as isize + shift) as usize;
-                self.update_fold_candidates_incremental(&(start..start), new_text);
-                shift += new_text.len() as isize - range.len() as isize;
+            if self.mode.is_folding() {
+                // Fold candidates are read from the reparsed document, so each
+                // edit is located where it ended up once every edit was applied.
+                let mut post_ranges = Vec::with_capacity(ascending_edits.len());
+                let mut shift = 0isize;
+                for (range, inserted_len) in &ascending_edits {
+                    let start = range.start.saturating_add_signed(shift);
+                    post_ranges.push(start..start + *inserted_len);
+                    shift += *inserted_len as isize - range.len() as isize;
+                }
+                self.update_fold_candidates_batch(&post_ranges);
             }
 
             self.undo_manager.commit_transaction();
+        } else {
+            let (range, new_text) = &sorted[0];
+            self.mode.update_highlighter(
+                super::mode::HighlighterUpdate {
+                    selected_range: range,
+                    old_text: &initial_text,
+                    new_text: &self.text,
+                    change_text: new_text,
+                    force: true,
+                    input_edit: highlighter_edits.pop().map(|(edit, _)| edit),
+                },
+                window,
+                cx,
+            );
+
+            self.update_fold_candidates_incremental(range, new_text);
         }
 
         // One observable update per batch instead of one per edit.
@@ -5078,19 +5172,17 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         // Compute the resulting cursors.
         // One collapsed cursor per edit, at the end of its inserted text.
-        let mut ascending: Vec<(Range<usize>, &str)> = sorted.clone();
-        ascending.sort_by_key(|edit| edit.0.start);
         let text_len = self.text.len();
         let mut delta: isize = 0;
-        let mut edit_results = Vec::with_capacity(ascending.len());
-        for (range, new_text) in &ascending {
-            let offset = ((range.start as isize + delta) as usize + new_text.len()).min(text_len);
+        let mut edit_results = Vec::with_capacity(ascending_edits.len());
+        for (range, inserted_len) in &ascending_edits {
+            let offset = (range.start.saturating_add_signed(delta) + *inserted_len).min(text_len);
             edit_results.push((range.clone(), offset));
-            delta += new_text.len() as isize - (range.end as isize - range.start as isize);
+            delta += *inserted_len as isize - (range.end as isize - range.start as isize);
         }
 
         let mut used = vec![false; edit_results.len()];
-        let mut new_selections: Vec<CursorSelection> = Vec::with_capacity(ascending.len());
+        let mut new_selections: Vec<CursorSelection> = Vec::with_capacity(ascending_edits.len());
         for selection in original_selections {
             if let Ok(index) = edit_results
                 .binary_search_by_key(&(selection.start, selection.end), |(range, _)| {
@@ -5213,6 +5305,28 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.display_map.update_fold_candidates_for_edit(
             |range, text| highlighter.fold_ranges_for_edit(range, text),
             edit_range.start..new_end,
+            &self.text,
+        );
+    }
+
+    /// Incrementally update fold candidates after a batch of post-edit byte ranges.
+    fn update_fold_candidates_batch(&mut self, edit_ranges: &[Range<usize>]) {
+        if !self.mode.is_folding() || edit_ranges.is_empty() {
+            return;
+        }
+
+        let Some(highlighter_rc) = self.mode.highlighter() else {
+            return;
+        };
+
+        let highlighter = highlighter_rc.borrow();
+        let Some(highlighter) = highlighter.as_ref() else {
+            return;
+        };
+
+        self.display_map.update_fold_candidates_for_edits(
+            |range, text| highlighter.fold_ranges_for_edit(range, text),
+            edit_ranges,
             &self.text,
         );
     }
@@ -5614,8 +5728,10 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         }
         let selection_before = *self.active_selection();
 
-        let starts_composition = self.ime_marked_range.is_none();
-        if starts_composition {
+        // A change in editability can discard the transaction for a live preedit.
+        let opens_transaction =
+            self.ime_marked_range.is_none() || !self.undo_manager.has_open_transaction();
+        if opens_transaction {
             // Even a canceled preedit separates the typing gestures on either
             // side; its no-op transaction must not reconnect those gestures.
             self.undo_manager.break_transaction_coalescing();
@@ -5662,7 +5778,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 && self.is_valid_input(&old_text.to_string(), cx)
             {
                 self.text = old_text;
-                if starts_composition {
+                if opens_transaction {
                     self.undo_manager.commit_transaction();
                 }
                 return;
@@ -5925,6 +6041,9 @@ impl<M: InputModeKind> InputBaseState<M> {
                     })
                     .when_some(accessibility.accessibility_id.clone(), |this, id| {
                         this.accessibility_id(id)
+                    })
+                    .when_some(accessibility.expanded, |this, expanded| {
+                        this.aria_expanded(expanded)
                     })
                     .when_some(exposed_text, |this, text| this.aria_value(text))
                     .when_some(text_runs, |this, runs| {

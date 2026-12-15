@@ -146,6 +146,19 @@ impl InputModeKind for EditorMode {
             .adjust_for_edit(range, new_len);
     }
 
+    fn adjust_annotations_batch(
+        state: &mut InputBaseState<Self>,
+        edits: &[(std::ops::Range<usize>, usize)],
+    ) {
+        state.extras.decorations.adjust_for_edits(edits);
+        state.extras.range_decorations.adjust_for_edits(edits);
+        state.extras.gutter_decorations.adjust_for_edits(edits);
+        state
+            .extras
+            .overview_ruler_decorations
+            .adjust_for_edits(edits);
+    }
+
     fn refresh_language_features(
         state: &mut InputBaseState<Self>,
         window: &mut Window,

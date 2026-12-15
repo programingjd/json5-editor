@@ -7,12 +7,50 @@ use crate::{
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, DispatchPhase, Entity, GlobalElementId,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, Styled, Window, canvas, div,
+    ParentElement, Pixels, Render, Styled, Subscription, WeakEntity, Window, canvas, div,
 };
 use gpui_base::{TextSelection, TextSelectionScopeId};
 
 pub(crate) fn init(cx: &mut App) {
-    gpui_base::Root::register_plugin::<WindowState>(cx, WindowState::new);
+    gpui_base::Root::register_plugin::<WindowStateHost>(cx, WindowStateHost::new);
+}
+
+struct WindowStateHost {
+    state: Entity<WindowState>,
+    _observe: Subscription,
+    _release: Subscription,
+}
+
+impl WindowStateHost {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let state = cx.new(|cx| WindowState::new(window, cx));
+        let _observe = cx.observe(&state, |_, _, cx| cx.notify());
+        let window_id = window.window_handle().window_id();
+        cx.default_global::<WindowStates>()
+            .0
+            .insert(window_id, state.downgrade());
+        let _release = cx.on_release(move |_, cx| {
+            if cx.has_global::<WindowStates>() {
+                cx.global_mut::<WindowStates>().0.remove(&window_id);
+            }
+        });
+        Self {
+            state,
+            _observe,
+            _release,
+        }
+    }
+}
+
+#[derive(Default)]
+struct WindowStates(std::collections::HashMap<gpui::WindowId, WeakEntity<WindowState>>);
+
+impl gpui::Global for WindowStates {}
+
+impl Render for WindowStateHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.state.clone()
+    }
 }
 #[derive(Default)]
 struct ContextMenuClaim {
@@ -44,8 +82,11 @@ impl WindowState {
             touch_selection_overlay: cx.new(|cx| WindowTouchSelectionOverlay::new(window, cx)),
         }
     }
-    fn entity(window: &Window, cx: &App) -> Option<Entity<Self>> {
-        window.root::<gpui_base::Root>()??.read(cx).plugin::<Self>()
+    pub(crate) fn entity(window: &Window, cx: &App) -> Option<Entity<Self>> {
+        cx.try_global::<WindowStates>()?
+            .0
+            .get(&window.window_handle().window_id())?
+            .upgrade()
     }
     pub(crate) fn active_text_selection_scope(&self) -> TextSelectionScopeId {
         TextSelectionScopeId::default()
@@ -90,20 +131,26 @@ impl WindowState {
         })
     }
 
-    fn dismiss_removed_tooltip(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(trigger) = self.tooltip_hovered_trigger.clone() else {
+    fn dismiss_removed_tooltip(state: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        let Some(trigger) = state.read(cx).tooltip_hovered_trigger.clone() else {
             return;
         };
-        let state = cx.weak_entity();
+        let state = state.downgrade();
         // Defer until GPUI has retained this frame's element states and dropped
         // absent ones. A reused cached subtree keeps its trigger alive.
         window.defer(cx, move |_, cx| {
-            _ = state.update(cx, |state, cx| {
-                if state.tooltip_hovered_trigger.as_ref() != Some(&trigger)
-                    || state.tooltip_trigger_lifetime.upgrade().is_some()
-                {
-                    return;
-                }
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            let removed = {
+                let state = state.read(cx);
+                state.tooltip_hovered_trigger.as_ref() == Some(&trigger)
+                    && state.tooltip_trigger_lifetime.upgrade().is_none()
+            };
+            if !removed {
+                return;
+            }
+            state.update(cx, |state, cx| {
                 state.tooltip_hovered_trigger = None;
                 state.tooltip_trigger_lifetime = std::rc::Weak::new();
                 state
@@ -114,9 +161,8 @@ impl WindowState {
     }
 
     pub(crate) fn press_tooltip_trigger(bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-        Self::try_update(window, cx, |state, _, cx| {
+        Self::try_update(window, cx, |state, _, _| {
             state.tooltip_pressed_trigger = Some(bounds);
-            cx.notify();
         });
     }
 
@@ -129,25 +175,39 @@ impl WindowState {
             .is_some_and(|state| state.tooltip_pressed_trigger == Some(bounds))
     }
 
-    fn tooltip_press_listener(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
-        let bounds = self.tooltip_pressed_trigger?;
+    fn tooltip_press_listener(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let state = cx.entity().downgrade();
-        Some(canvas(
+        let press_state = state.clone();
+        canvas(
             |_, _, _| {},
             move |_, _, window, _| {
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                    if phase != DispatchPhase::Capture || bounds.contains(&event.position) {
+                    if phase != DispatchPhase::Capture {
                         return;
                     }
-                    _ = state.update(cx, |state, cx| {
-                        if state.tooltip_pressed_trigger == Some(bounds) {
-                            state.tooltip_pressed_trigger = None;
-                            cx.notify();
-                        }
-                    });
+                    let Some(state) = state.upgrade() else {
+                        return;
+                    };
+                    let pressed_elsewhere = state
+                        .read(cx)
+                        .tooltip_pressed_trigger
+                        .is_some_and(|bounds| !bounds.contains(&event.position));
+                    if pressed_elsewhere {
+                        state.update(cx, |state, _| state.tooltip_pressed_trigger = None);
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let Some(state) = press_state.upgrade() else {
+                        return;
+                    };
+                    let overlay = state.read(cx).tooltip_overlay.clone();
+                    overlay.update(cx, |overlay, cx| overlay.hide(cx));
                 });
             },
-        ))
+        )
     }
 
     pub(crate) fn context_menu_overlay(
@@ -206,11 +266,12 @@ impl WindowState {
         .unwrap_or(false)
     }
 }
-impl gpui_base::RootPlugin for WindowState {
+impl gpui_base::RootPlugin for WindowStateHost {
     fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dismiss_removed_tooltip(window, cx);
+        WindowState::dismiss_removed_tooltip(&self.state, window, cx);
         window.set_rem_size(cx.theme().font_size);
-        TextSelection::activate_scope(self.active_text_selection_scope(), window, cx);
+        let scope = self.state.read(cx).active_text_selection_scope();
+        TextSelection::activate_scope(scope, window, cx);
     }
     fn style(&self, surface: &mut gpui::Stateful<gpui::Div>, _: &mut Window, cx: &mut App) {
         use gpui::Refineable as _;
@@ -237,19 +298,19 @@ impl gpui_base::RootPlugin for WindowState {
             .relative()
             .size_full()
             .capture_key_down(|_, window, cx| {
-                Self::reset_context_menu_claim(window, cx);
+                WindowState::reset_context_menu_claim(window, cx);
             })
             .child(div().absolute().size_0().child(canvas(
                 |_, _, _| {},
                 |_, _, window, _| {
                     window.on_mouse_event(|_: &MouseDownEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
-                            Self::reset_context_menu_claim(window, cx);
+                            WindowState::reset_context_menu_claim(window, cx);
                         }
                     });
                     window.on_mouse_event(|event: &MouseUpEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture && event.button == MouseButton::Right {
-                            Self::disarm_context_menu_claim(window, cx);
+                            WindowState::disarm_context_menu_claim(window, cx);
                         }
                     });
                 },
@@ -268,7 +329,7 @@ impl Render for WindowState {
             .inset_0()
             .child(self.touch_selection_overlay.clone())
             .child(self.tooltip_overlay.clone())
-            .children(self.tooltip_press_listener(cx))
+            .child(self.tooltip_press_listener(cx))
             .child(self.context_menu_overlay.clone())
     }
 }

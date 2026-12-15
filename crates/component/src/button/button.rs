@@ -193,6 +193,7 @@ pub struct Button {
     open: bool,
     toggled: Option<bool>,
     expanded: Option<bool>,
+    aria_selected: Option<bool>,
     role: RoleOverride,
     variant: ButtonVariant,
     rounded: ButtonRounded,
@@ -202,6 +203,7 @@ pub struct Button {
     dropdown_caret: bool,
     hover_group: Option<SharedString>,
     hover_group_held: bool,
+    active_style: Option<StyleRefinement>,
     size: Size,
     content_style: StyleRefinement,
     icon_size: Option<Size>,
@@ -245,6 +247,7 @@ impl Button {
             open: false,
             toggled: None,
             expanded: None,
+            aria_selected: None,
             role: RoleOverride::default(),
             variant: ButtonVariant::default(),
             rounded: ButtonRounded::Medium,
@@ -272,6 +275,7 @@ impl Button {
             dropdown_caret: false,
             hover_group: None,
             hover_group_held: false,
+            active_style: None,
             tab_index: 0,
             tab_stop: true,
         }
@@ -411,6 +415,20 @@ impl Button {
         self
     }
 
+    /// Expose whether this button is the selected item of a set, such as the
+    /// current page of a pagination control.
+    ///
+    /// When unset, the button does not expose a selected state. This is
+    /// separate from [`Selectable::selected`], which controls the button's
+    /// visual selected style.
+    pub fn aria_selected(mut self, selected: bool) -> Self {
+        self.aria_selected = Some(selected);
+        self
+    }
+
+    /// Set the tab index of the button, it will be used to focus the button by tab key.
+    ///
+    /// Default is 0.
     pub fn tab_index(mut self, tab_index: isize) -> Self {
         self.tab_index = tab_index;
         self
@@ -421,6 +439,20 @@ impl Button {
         self
     }
 
+    /// Set the style applied while the button is pressed, extending the variant's
+    /// pressed colors. For example, `.active(|this| this.shadow(pressed_shadow))`
+    /// can give a tactile button a sunken edge.
+    ///
+    /// Also applies to selected buttons and open popup triggers, preserving their
+    /// selected colors unless the refinement overrides them. Never applies while
+    /// disabled or loading. By default, no additional pressed style is applied.
+    /// Calling this again replaces the previous custom pressed style.
+    pub fn active(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        self.active_style = Some(f(StyleRefinement::default()));
+        self
+    }
+
+    /// Set to show a dropdown caret icon at the end of the button.
     pub fn dropdown_caret(mut self, dropdown_caret: bool) -> Self {
         self.dropdown_caret = dropdown_caret;
         self
@@ -638,19 +670,32 @@ impl RenderOnce for Button {
                     // A loading button keeps its normal colors, but must not react
                     // to the pointer, it is not waiting for another click.
                     .when(interactive, |this| {
-                        this.active(|this| {
-                            let active_style = style.active(self.outline, cx);
-                            this.bg(active_style.bg)
-                                .border_color(active_style.border)
-                                .text_color(active_style.fg)
-                        })
-                        .when_some(hover_group, |this, group| {
+                        this.when_some(hover_group, |this, group| {
                             let idle_bg = style.hovered(self.outline, cx).bg.opacity(0.5);
                             this.when(hover_group_held, |this| this.bg(idle_bg))
                                 .group_hover(group, |this| this.bg(idle_bg))
                         })
                     })
             })
+            .when(
+                interactive && (!selected || self.active_style.is_some()),
+                |this| {
+                    this.active(|this| {
+                        let this = if selected {
+                            this
+                        } else {
+                            let active_style = style.active(self.outline, cx);
+                            this.bg(active_style.bg)
+                                .border_color(active_style.border)
+                                .text_color(active_style.fg)
+                        };
+                        match &self.active_style {
+                            Some(caller_style) => this.refine_style(caller_style),
+                            None => this,
+                        }
+                    })
+                },
+            )
             .hover(|this| {
                 // GPUI refreshes its cached hover state only while a hover style
                 // is registered, including while selected or disabled.
@@ -665,12 +710,19 @@ impl RenderOnce for Button {
             .line_height(relative(1.25))
             .refine_style(&instance_style);
 
-        // The explicit name wins: it exists precisely for the cases where the
-        // visible content is not what a listener needs to hear.
-        let accessibility_label = self
+        // The explicit name wins, then the visible label. An icon-only button
+        // has neither, so its tooltip becomes the name, as it does for Toggle
+        // and as an HTML `title` is the last-resort name; a named button keeps
+        // the tooltip as its description.
+        let tooltip = self.tooltip.as_ref().map(|(tooltip, _)| tooltip.clone());
+        let (accessibility_label, _description) = match self
             .accessibility_label
             .clone()
-            .or_else(|| self.label.clone());
+            .or_else(|| self.label.clone())
+        {
+            Some(label) => (Some(label), tooltip),
+            None => (tooltip, None),
+        };
         // A loading button with no icon shows the spinner where an icon would sit.
         let icon = self.icon.or_else(|| {
             self.loading.then(|| {
@@ -758,6 +810,9 @@ impl RenderOnce for Button {
             })
         })
         .when_some(self.expanded, |this, expanded| this.aria_expanded(expanded))
+        .when_some(self.aria_selected, |this, selected| {
+            this.aria_selected(selected)
+        })
         .track_focus(&focus_handle)
         .tab_index(self.tab_index)
         .tab_stop(self.tab_stop)

@@ -218,9 +218,9 @@ impl Colorize for Hsla {
 
         Hsla {
             h: lerp_hue(self.h * 360., other.h * 360., factor) / 360.,
-            s: self.s * factor + other.s * inv,
-            l: self.l * factor + other.l * inv,
-            a: self.a * factor + other.a * inv,
+            s: self.s * inv + other.s * factor,
+            l: self.l * inv + other.l * factor,
+            a: self.a * inv + other.a * factor,
         }
     }
 
@@ -574,7 +574,7 @@ fn from_hsl_channel<'de, D>(deserializer: D) -> Result<Hsla, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let s: String = Deserialize::deserialize(deserializer).unwrap();
+    let s: String = Deserialize::deserialize(deserializer)?;
 
     let mut parts = s.split_whitespace();
     if parts.clone().count() != 3 {
@@ -583,19 +583,23 @@ where
         ));
     }
 
-    fn parse_number(s: &str) -> f32 {
+    fn parse_number(s: &str) -> Option<f32> {
         s.trim_end_matches('%')
-            .parse()
-            .expect("failed to parse number")
+            .parse::<f32>()
+            .ok()
+            .filter(|value| value.is_finite())
     }
 
-    let (h, s, l) = (
+    match (
         parse_number(parts.next().unwrap()),
         parse_number(parts.next().unwrap()),
         parse_number(parts.next().unwrap()),
-    );
-
-    Ok(hsl(h, s, l))
+    ) {
+        (Some(h), Some(s), Some(l)) => Ok(hsl(h, s, l)),
+        _ => Err(D::Error::custom(
+            "expected numeric hslChannel values, e.g: '210 40% 98%'",
+        )),
+    }
 }
 
 macro_rules! color_method {

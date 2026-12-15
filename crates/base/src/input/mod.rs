@@ -34,6 +34,8 @@ mod highlighting;
 mod history;
 #[path = "editor/indent.rs"]
 mod indent;
+#[path = "editor/indent_guides.rs"]
+mod indent_guides;
 #[path = "base/inline_tokens.rs"]
 mod inline_tokens;
 mod input;
@@ -57,6 +59,8 @@ pub mod language_config;
 mod layout;
 #[path = "editor/line_decorations.rs"]
 mod line_decorations;
+#[path = "base/long_lines.rs"]
+mod long_lines;
 #[path = "editor/lsp/mod.rs"]
 mod lsp;
 #[path = "base/mask_pattern.rs"]

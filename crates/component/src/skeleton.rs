@@ -3,7 +3,7 @@ use gpui::{
     Animation, AnimationExt, IntoElement, RenderOnce, StyleRefinement, Styled, bounce, div,
     ease_in_out,
 };
-use instant::Duration;
+use std::time::Duration;
 
 #[derive(IntoElement)]
 pub struct Skeleton {
@@ -33,6 +33,7 @@ impl Styled for Skeleton {
 
 impl RenderOnce for Skeleton {
     fn render(self, _: &mut gpui::Window, cx: &mut gpui::App) -> impl IntoElement {
+        let base_opacity = self.style.opacity.unwrap_or(1.);
         div()
             .w_full()
             .h_4()
@@ -48,8 +49,8 @@ impl RenderOnce for Skeleton {
                     .repeat()
                     .with_easing(bounce(ease_in_out)),
                 move |this, delta| {
-                    let v = 1.0 - delta * 0.5;
-                    this.opacity(v)
+                    let pulse = 1.0 - delta * 0.5;
+                    this.opacity(base_opacity * pulse)
                 },
             )
     }

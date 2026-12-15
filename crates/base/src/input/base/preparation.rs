@@ -222,6 +222,8 @@ impl InputBaseState<EditorMode> {
         }
         let selection_after = *self.active_selection();
 
+        self.undo_manager.commit_all_transactions();
+        self.undo_manager.begin_transaction_with(EditIntent::Atomic);
         let selection_before = selections_before
             .first()
             .copied()
@@ -241,6 +243,7 @@ impl InputBaseState<EditorMode> {
                 self.mode.auto_closed_pairs().clone(),
             );
         }
+        self.undo_manager.commit_transaction();
 
         self.reset_lsp_state();
         if !has_selection {

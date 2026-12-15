@@ -1,4 +1,5 @@
-use instant::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 #[derive(Debug)]
 pub struct UndoHistory<T> {
@@ -52,7 +53,14 @@ impl<T> UndoHistory<T> {
     }
 
     pub fn push(&mut self, item: T) {
-        if self.ignoring || self.max_undos == 0 {
+        if self.ignoring {
+            return;
+        }
+
+        // A new change invalidates the redo branch even when history is
+        // capped to zero and the change itself is not recorded.
+        self.redos.clear();
+        if self.max_undos == 0 {
             return;
         }
 
@@ -70,7 +78,6 @@ impl<T> UndoHistory<T> {
         }
 
         self.last_changed_at = Some(Instant::now());
-        self.redos.clear();
     }
 
     pub fn undo(&mut self) -> Option<Vec<T>>

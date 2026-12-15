@@ -1,4 +1,4 @@
-use instant::Duration;
+use std::time::Duration;
 use std::{cell::Cell, ops::Range, rc::Rc};
 
 use crate::actions::{Cancel, Confirm, SelectDown, SelectUp};
@@ -21,6 +21,7 @@ use gpui::{
     AppContext, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
     Length, MouseButton, ParentElement, Render, Styled, Task, Window, div, prelude::FluentBuilder,
 };
+use gpui_base::TestSupportExt as _;
 use rust_i18n::t;
 
 pub(crate) fn init(cx: &mut App) {
@@ -240,6 +241,11 @@ where
     ) {
         if ix.section == 0 && ix.row == 0 {
             // If the item is the first item, scroll to the top.
+            //
+            // The top is applied to the offset right away, so an earlier
+            // deferred target must be dropped: the next frame would resolve it
+            // and scroll away from the top again.
+            self.deferred_scroll_to_index = None;
             let mut offset = self.scroll_handle.base_handle().offset();
             offset.y = px(0.);
             self.scroll_handle.base_handle().set_offset(offset);
@@ -351,8 +357,15 @@ where
         self.set_searching(true, window, cx);
         let search = self.delegate.perform_search(&query, window, cx);
 
-        if highlight_first && self.rows_cache.len() > 0 {
-            self._set_selected_index(Some(IndexPath::default()), window, cx);
+        if highlight_first {
+            // The row cache is a frame behind the delegate: a search may have
+            // emptied or refilled the list since the last render. Ask the
+            // delegate which row exists now, rather than the cache, so that
+            // Enter confirms the first match instead of a row that is gone.
+            let first = (0..self.delegate.sections_count(cx).max(1))
+                .find(|section| self.delegate.items_count(*section, cx) > 0)
+                .map(|section| IndexPath::default().section(section));
+            self._set_selected_index(first, window, cx);
         } else {
             self._set_selected_index(None, window, cx);
         }
@@ -500,6 +513,9 @@ where
                 .find(|section| self.delegate.items_count(*section, cx) > 0)
                 .map(|section| IndexPath::default().section(section))
         };
+        // Empty sections are skipped, so section 0 may render no header or
+        // footer. Measure the section the sample row comes from instead.
+        let section_to_measure = item_to_measure.map(|ix| ix.section).unwrap_or(0);
         if let Some(index) = item_to_measure {
             measured_size.item_size = self
                 .render_list_item(index, window, cx)
@@ -509,14 +525,14 @@ where
 
         if let Some(mut el) = self
             .delegate
-            .render_section_header(0, window, cx)
+            .render_section_header(section_to_measure, window, cx)
             .map(|r| r.into_any_element())
         {
             measured_size.section_header_size = el.layout_as_root(available_space, window, cx);
         }
         if let Some(mut el) = self
             .delegate
-            .render_section_footer(0, window, cx)
+            .render_section_footer(section_to_measure, window, cx)
             .map(|r| r.into_any_element())
         {
             measured_size.section_footer_size = el.layout_as_root(available_space, window, cx);
@@ -543,11 +559,15 @@ where
         let id = SharedString::from(format!("list-item-{}", ix));
 
         let total_items = self.rows_cache.items_count();
+        let position_in_set = self.rows_cache.item_position_of(&ix).unwrap_or(ix.row + 1);
+        let accessibility_label = self.delegate.item_accessibility_label(ix, cx);
 
         div()
             .id(id)
+            .test_support()
             .role(Role::ListItem)
-            .aria_position_in_set(ix.row + 1)
+            .when_some(accessibility_label, |this, label| this.aria_label(label))
+            .aria_position_in_set(position_in_set)
             .aria_size_of_set(total_items)
             .aria_selected(selected)
             .w_full()

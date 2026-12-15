@@ -1,6 +1,6 @@
 use crate::root::WindowState;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::{Rc, Weak},
     time::Duration,
 };
@@ -303,7 +303,12 @@ impl ComponentTooltip {
 // ── Internal managed tooltip trait ──────────────────────────────────────────
 
 #[derive(Default)]
-struct TooltipLifetime(Rc<()>);
+struct TooltipLifetime {
+    keep_alive: Rc<()>,
+    /// The trigger's bounds on the last frame it was painted, so a move
+    /// under a resting pointer is visible without a hover change.
+    last_bounds: Cell<Option<Bounds<Pixels>>>,
+}
 
 #[derive(Default)]
 struct TooltipTrigger {
@@ -325,14 +330,30 @@ pub(crate) trait ManagedTooltipExt:
         let trigger = Rc::new(RefCell::new(TooltipTrigger::default()));
         let trigger_writer = trigger.clone();
 
-        self.on_prepaint(move |bounds, window, _| {
+        self.on_prepaint(move |bounds, window, cx| {
             let id = window.with_global_id("managed-tooltip-trigger".into(), |id, _| id.clone());
             // GPUI retains keyed element state for cached subtrees too, and
             // drops it after a frame that no longer contains the trigger.
-            let lifetime = window.with_element_state(&id, |state: Option<TooltipLifetime>, _| {
-                let state = state.unwrap_or_default();
-                (Rc::downgrade(&state.0), state)
-            });
+            let pointer = window.mouse_position();
+            let (lifetime, moved) =
+                window.with_element_state(&id, |state: Option<TooltipLifetime>, _| {
+                    let state = state.unwrap_or_default();
+                    // The tooltip is anchored to the bounds the pointer
+                    // entered, so a trigger that moved away from under it
+                    // contains the pointer before the move, not after.
+                    let moved = state.last_bounds.get().is_some_and(|last| {
+                        last != bounds && (last.contains(&pointer) || bounds.contains(&pointer))
+                    });
+                    state.last_bounds.set(Some(bounds));
+                    ((Rc::downgrade(&state.keep_alive), moved), state)
+                });
+            // A trigger that moves under a resting pointer (a scroll, a
+            // reflow) would leave its tooltip behind, so dismiss it instead.
+            if moved {
+                if let Some(overlay) = WindowState::tooltip_overlay(window, cx) {
+                    overlay.update(cx, |overlay, cx| overlay.hide(cx));
+                }
+            }
             *trigger_writer.borrow_mut() = TooltipTrigger {
                 id: Some(id),
                 lifetime,

@@ -2386,6 +2386,8 @@ impl HttpClient {
         let body = self.body_mut(response);
         body.active_action = None;
         body.pending_action = None;
+        body.editor
+            .update(cx, |editor, cx| editor.set_temporarily_readonly(false, cx));
         let Some((_, preparation)) = body.preparation.take() else {
             return false;
         };
@@ -2611,7 +2613,7 @@ impl HttpClient {
         });
         self.request
             .editor
-            .update(cx, |editor, cx| editor.set_readonly(true, cx));
+            .update(cx, |editor, cx| editor.set_temporarily_readonly(true, cx));
         if self
             .body_action
             .call3(
@@ -2695,6 +2697,9 @@ impl HttpClient {
             return;
         };
         self.request.pending_action = None;
+        self.request
+            .editor
+            .update(cx, |editor, cx| editor.set_temporarily_readonly(false, cx));
         let next_error = if cancelled {
             if prepared_id != 0 {
                 self.cancel_body_preparation(false, prepared_id);
@@ -2743,9 +2748,6 @@ impl HttpClient {
         } else {
             None
         };
-        self.request
-            .editor
-            .update(cx, |editor, cx| editor.set_readonly(self.request_loading, cx));
         if action == BodyRunningAction::ReplaceAll {
             self.request.search.update(cx, |search, cx| {
                 if next_error.is_none() && !cancelled && changed {
@@ -2777,7 +2779,7 @@ impl HttpClient {
         {
             body.active_action = None;
             body.editor
-                .update(cx, |editor, cx| editor.set_readonly(false, cx));
+                .update(cx, |editor, cx| editor.set_temporarily_readonly(false, cx));
             if error.is_empty() {
                 if body.syntax.borrow().revision == revision {
                     body.editor.update(cx, |editor, cx| {

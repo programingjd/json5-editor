@@ -3,8 +3,8 @@
 //! Wrapping a line measures many of its prefixes. Shaping each one dominates the cost of loading
 //! a large document, while in a monospace font a shaped width depends only on how many
 //! characters there are. The width of every count is read once from the glyph positions of one
-//! shaped run. A lookup must reproduce the shaped widths bit for bit, or a break could move, so a
-//! font is only used here after its shaped widths have been checked against the table.
+//! shaped run. A lookup must reproduce the shaped widths up to `f32` rounding, or a break could
+//! move, so a font is only used here after its shaped widths have been checked against the table.
 
 use std::{collections::HashMap, rc::Rc};
 

@@ -10,7 +10,7 @@ use gpui::{
     App, Edges, Entity, Focusable, InteractiveElement, IntoElement, KeyBinding, ParentElement,
     Pixels, RenderOnce, Styled, Window, div, prelude::FluentBuilder,
 };
-use gpui_base::TestSupportExt as _;
+use gpui_base::{A11yDisabledExt as _, TestSupportExt as _};
 
 const CONTEXT: &'static str = "DataTable";
 pub(super) fn init(cx: &mut App) {
@@ -168,7 +168,6 @@ where
             .test_support()
             .size_full()
             .key_context(CONTEXT)
-            .track_focus(&focus_handle)
             .on_action(window.listener_for(&self.state, TableState::action_cancel))
             .on_action(window.listener_for(&self.state, TableState::action_select_next))
             .on_action(window.listener_for(&self.state, TableState::action_select_prev))
@@ -191,5 +190,6 @@ where
                 focus_handle.is_focused(window) && window.last_input_was_keyboard(),
                 |this| this.focus_ring_style(window, cx),
             )
+            .track_control_focus(&focus_handle)
     }
 }

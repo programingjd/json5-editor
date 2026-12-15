@@ -12,6 +12,7 @@ use gpui::{
 use gpui_base::{DeferredPopover, GlobalState};
 
 use super::{Enter, Escape, InputEvent, InputState, MoveDown, MoveUp};
+use crate::beyond_window::ExtendBeyondWindow as _;
 use crate::{
     ElementExt as _, Sizable as _, Size, StyledExt as _, ThemeStyled as _,
     list::{List, ListDelegate, ListEvent, ListState},
@@ -300,6 +301,11 @@ impl ListPopup {
         }
     }
 
+    /// Whether the popup shows in this frame.
+    pub(super) fn is_visible(&self) -> bool {
+        self.visible
+    }
+
     /// Add the keys, bounds observer and popup to the input's root.
     ///
     /// The keys are captured, so they reach the list before the input's own
@@ -429,5 +435,6 @@ fn popup(
         cx,
     ))
     .with_priority(gpui_base::POPUP_PRIORITY)
+    .extend_beyond_window(cx)
     .into_any_element()
 }

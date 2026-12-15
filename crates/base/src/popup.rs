@@ -235,7 +235,7 @@ impl RenderOnce for Popup {
                     .child(content),
             )
             .with_priority(POPUP_PRIORITY)
-            .extend_beyond_window(),
+            .extend_beyond_window(cx),
         )
     }
 }

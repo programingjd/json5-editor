@@ -1,8 +1,8 @@
 //! Fades streamed text in: the rendered characters an update adds start
 //! transparent and reach full color over [`TextViewMotion::stream_fade`],
 //! as one chunk, or word by word (character by character for CJK) when
-//! [`TextViewMotion::stream_fade_stagger`] separates them. An update too
-//! large to light up within one fade goes back to fading as one chunk -- see
+//! [`TextViewMotion::stream_fade_stagger`] separates them. A long update
+//! compresses its stagger so the last word still starts within one fade -- see
 //! [`TextViewMotion::stagger_step`].
 //!
 //! The tracker compares rendered text, not source, so `**bo` completing into
@@ -71,24 +71,24 @@ impl TextViewMotion {
         &self.stream_fade_easing
     }
 
-    /// The start offset between consecutive words of an update `words` long: the stagger as
-    /// asked, or nothing.
-    ///
-    /// Staggering only reads as words arriving one after another while the whole update lights
-    /// up well within one [`Self::stream_fade`]. Once the last word would start later than
-    /// that, what is left is a sweep drawn across text that appeared at once -- and an update
-    /// that large (`stream_fade / stream_fade_stagger` words and up) was not typed anyway.
-    /// Squeezing the step to fit only makes the sweep faster, so drop it instead and let the
-    /// update fade as one chunk.
+    /// The start offset between consecutive words of an update `words` long:
+    /// the configured stagger, compressed to `stream_fade / (words - 1)` when
+    /// a long update would otherwise push the last word past
+    /// [`Self::stream_fade`].
     fn stagger_step(&self, words: usize) -> Duration {
+        const NANOS_PER_SEC: u128 = 1_000_000_000;
+
         if words < 2 {
             return Duration::ZERO;
         }
-        let span = self.stream_fade_stagger.as_nanos() * (words as u128 - 1);
-        if span > self.stream_fade.as_nanos() {
-            return Duration::ZERO;
+        let step_nanos = self.stream_fade.as_nanos() / (words as u128 - 1);
+        if step_nanos >= self.stream_fade_stagger.as_nanos() {
+            return self.stream_fade_stagger;
         }
-        self.stream_fade_stagger
+        Duration::new(
+            (step_nanos / NANOS_PER_SEC) as u64,
+            (step_nanos % NANOS_PER_SEC) as u32,
+        )
     }
 }
 
@@ -303,6 +303,13 @@ impl StreamFadeTracker {
             }
             let words = fade_units(leaf.chunks(), prefix, len);
             let step = self.motion.stagger_step(words.len());
+            if step.is_zero() {
+                segments.push(FadeSegment {
+                    range: prefix..len,
+                    started_at: now,
+                });
+                continue;
+            }
             for (ix, range) in words.into_iter().enumerate() {
                 segments.push(FadeSegment {
                     range,

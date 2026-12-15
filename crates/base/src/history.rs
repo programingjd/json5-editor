@@ -49,7 +49,7 @@ impl<T> History<T> {
     }
 
     pub fn can_forward(&self) -> bool {
-        !self.forward_entries.is_empty()
+        self.max_entries > 0 && !self.forward_entries.is_empty()
     }
 
     pub fn back(&mut self) -> Option<T>

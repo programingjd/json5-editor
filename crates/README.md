@@ -4,9 +4,9 @@ These private, unpublished crates belong to the JSON5 Editor. Build them through
 the workspace in `../Cargo.toml`; no GPUI Kit checkout or Git dependency is required.
 They are a subset for the web editor, not a general replacement for GPUI Kit.
 
-The local crates use version `0.13.0` for the editor-specific subset.
+The local crates use version `1.0.0` for the editor-specific subset.
 The source originated from GPUI Kit 0.7.1,
-with upstream changes merged through 0.13.0 for search anchoring, diagnostic hover,
+with upstream changes merged through 1.0.0 for search anchoring, diagnostic hover,
 caret visibility and blinking, tooltips, button states, scrollbar hit testing,
 focus traps, element bounds, layout direction, fast soft wrap, accessibility,
 spacer rows, line decorations and gutter icons, configurable gutter side and order,
@@ -17,15 +17,25 @@ The 0.13.0 merge adds opt-in undo grouping, Tab-inserts-tab mode, number mask
 and RTL word fixes, keyboard-only focus rings, Markdown/HTML text fixes (footnotes, sup/sub, aligned
 blocks, broken images, wrap panics), anchored submenus, context menu `occlude`,
 the tooltip move-transition option and default-font probing by resolution.
+The 1.0.0 merge migrates to official standalone GPUI `0.3.0` (`gpui`, `gpui_platform_web`,
+`gpui_sum_tree`), replaces `instant` with `web-time`, and adds windowed shaping for
+long monospace lines, batched multi-edit wrap/fold updates, active block indent guides
+across blank/wrapped lines, keyboard focus scrolling (`reveal_tab_focus`), `WindowStateHost`
+render decoupling, whole-word search support in `gpui-base`, `VirtualList` overdraw and
+device-pixel snapping fixes, single-line space paste / multi-cursor trailing-newline paste,
+and `DataTable` selectable-column guards while keeping all local large-file loading,
+wrapping, folding, and paste optimizations intact.
 Upstream features that need code this subset removed are skipped: TextView
 source hit testing, LSP inlay hints, go-to-definition modifiers, the input
-list popup's shortening, dialog IDs, wheel-claiming lists and table
-multi-sort, frozen rows and per-column header backgrounds. Undo/redo with
+list popup's shortening, dialog IDs, wheel-claiming lists and overscroll bounce,
+native desktop driver, and table multi-sort, frozen rows and per-column header
+backgrounds. Undo/redo with
 nothing to replay stays consumed by the input instead of propagating: no view
 here handles it further up, and on the web it would fall through to the
 browser's native undo on GPUI's hidden text field.
 Measured wrapping reuse is integrated into the editor's cancellable layout jobs.
-The GPUI engine is gpui-pre 0.3.16, the version upstream 0.13.0 pins. Windows
+The GPUI engine is official `gpui` 0.3.0 (with `gpui-pre-macros` 0.3.16 re-exported
+through `gpui-kit` for facade-aware derive paths), matching upstream 1.0.0. Windows
 open asynchronously: `kit::open_window` returns a task that resolves once the
 window exists. `beyond_window.rs` in `base` and `component` is a no-op stand-in
 for upstream's GPUI Fast-only popup layers, so their call sites stay unchanged.

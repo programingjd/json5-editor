@@ -21,6 +21,12 @@ use std::rc::Rc;
 const CONTEXT: &str = "PopupMenu";
 const SCROLL_TO_CHECKED_FRAMES: u8 = 4;
 
+/// Menus with more items than this scroll instead of growing past the window.
+///
+/// The height cap and the scroll container are only applied to scrollable
+/// menus, so this is the point at which a menu has to become one.
+const SCROLLABLE_ITEM_COUNT: usize = 20;
+
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", Confirm { secondary: false }, Some(CONTEXT)),
@@ -265,6 +271,13 @@ impl PopupMenuItem {
         matches!(self, PopupMenuItem::Separator)
     }
 
+    /// Whether the row is a menu item for accessibility. Separators and group
+    /// labels are presentational, so they are not counted in the item set.
+    #[inline]
+    fn is_menu_item(&self) -> bool {
+        !matches!(self, PopupMenuItem::Separator | PopupMenuItem::Label(_))
+    }
+
     fn has_left_icon(&self, check_side: Side) -> bool {
         match self {
             PopupMenuItem::Item { icon, checked, .. } => {
@@ -336,8 +349,13 @@ pub struct PopupMenu {
 
 impl PopupMenu {
     pub(crate) fn new(cx: &mut App) -> Self {
+        Self::with_focus_handle(cx.focus_handle())
+    }
+
+    /// A menu focused through `focus_handle` rather than a handle of its own.
+    pub(crate) fn with_focus_handle(focus_handle: FocusHandle) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             action_context: None,
             previous_focus_handle: None,
             trigger_focus_handle: None,
@@ -716,6 +734,9 @@ impl PopupMenu {
         let mut menu = std::mem::replace(self, Self::new(cx));
         menu.menu_items.clear();
         menu.selected_index = None;
+        // The measurements went with the items: let a checked item in the new
+        // content be scrolled to, even if the old content spent the frames.
+        menu.scroll_to_checked_frames = SCROLL_TO_CHECKED_FRAMES;
         *self = f(menu, window, cx);
         cx.notify();
     }
@@ -1145,6 +1166,7 @@ impl PopupMenu {
         const INNER_PADDING: Rems = rems(0.5);
 
         let is_submenu = matches!(item, PopupMenuItem::Submenu { .. });
+        let clickable = item.is_clickable();
 
         let (item_height, radius) = match self.size {
             Size::Small => (rems(1.25), options.radius.half()),
@@ -1163,7 +1185,9 @@ impl PopupMenu {
             .items_center()
             .selected(selected)
             .on_hover(cx.listener(move |this, hovered, window, cx| {
-                if *hovered {
+                // A disabled row is not an interaction target: selecting it
+                // would open its submenu and let the arrow keys enter it.
+                if *hovered && clickable {
                     // Pointing elsewhere closes the open submenu; take back
                     // the focus the keyboard may have moved into it.
                     if this.selected_index != Some(ix)
@@ -1174,6 +1198,16 @@ impl PopupMenu {
                         this.focus_handle.focus(window, cx);
                     }
                     this.selected_index = Some(ix);
+                } else if *hovered {
+                    // Pointing at a row that cannot be chosen leaves no row
+                    // selected, so Enter cannot activate a row the pointer
+                    // has left.
+                    if this.active_submenu().is_some_and(|submenu| {
+                        submenu.focus_handle(cx).contains_focused(window, cx)
+                    }) {
+                        this.focus_handle.focus(window, cx);
+                    }
+                    this.selected_index = None;
                 } else if !is_submenu
                     && this.selected_index == Some(ix)
                     // A key press ends hover under a still pointer; keep the
@@ -1198,11 +1232,12 @@ impl PopupMenu {
                 .border_b(px(2.))
                 .border_color(cx.theme().border)
                 .disabled(true),
-            PopupMenuItem::Label(label) => this
-                .disabled(true)
-                .text_color(cx.theme().muted_foreground)
-                .cursor_default()
-                .child(
+            PopupMenuItem::Label(label) => {
+                this.presentational()
+                    .disabled(true)
+                    .text_color(cx.theme().muted_foreground)
+                    .cursor_default()
+                    .child(
                     h_flex()
                         .flex_row_dir(cx)
                         .cursor_default()
@@ -1210,17 +1245,23 @@ impl PopupMenu {
                         .gap_x_1()
                         .children(Self::render_icon(has_left_icon, false, None, window, cx))
                         .child(div().flex_1().child(label.clone())),
-                ),
+                )
+            }
             PopupMenuItem::ElementItem {
                 render,
                 icon,
                 disabled,
+                action,
                 ..
-            } => this
-                .when(!disabled, |this| {
-                    this.on_click(
-                        cx.listener(move |this, _, window, cx| this.on_click(ix, window, cx)),
-                    )
+            } => {
+                // The custom element is the item content; the row around it is
+                // still a menu item, so it shows its action shortcut like one.
+                let action = action.as_ref().map(|action| action.boxed_clone());
+                let key = self.render_key_binding(action, window, cx);
+                this.when(!disabled, |this| {
+                    this.on_click(cx.listener(move |this, _, window, cx| {
+                        this.on_click(ix, window, cx)
+                    }))
                 })
                 .disabled(*disabled)
                 .when(*disabled, |this| this.opacity(0.5))
@@ -1240,7 +1281,9 @@ impl PopupMenu {
                         ))
                         .child((render)(window, cx))
                         .children(right_check_icon.map(|icon| icon.ms(rems(0.75), cx))),
-                ),
+                )
+                .children(key)
+            }
             PopupMenuItem::Item {
                 icon,
                 label,
@@ -1404,7 +1447,7 @@ impl PopupMenu {
                                         ),
                                 )
                                 .with_priority(priority)
-                                .extend_beyond_window()
+                                .extend_beyond_window(cx)
                                 .into_any_element();
                                 submenu.prepaint_as_root(
                                     item.origin,
@@ -1453,6 +1496,15 @@ fn danger_text_color(danger: bool, disabled: bool, theme: &crate::Theme) -> Opti
 
 impl Render for PopupMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Menus assembled item by item (a dropdown's, say) never pass through
+        // `with_menu_items`, so they stayed non-scrollable however long they
+        // grew: no height cap, no scroll container, and trailing items ran off
+        // the window with no way to reach them. Decided here, on every render,
+        // so every way of filling a menu is covered.
+        if self.menu_items.len() > SCROLLABLE_ITEM_COUNT {
+            self.scrollable = true;
+        }
+
         // Submenus attached via the public `item()` + `PopupMenuItem::submenu()`
         // path (from contexts that only have the menu value, e.g. a table
         // delegate's `context_menu`) have no parent wired at construction time.
@@ -1478,12 +1530,12 @@ impl Render for PopupMenu {
 
         let view = cx.entity().clone();
         let items_count = self.menu_items.len();
-        // Separators stay out of the accessibility tree, so the items are
-        // numbered without them.
+        // Separators and group labels stay out of the accessibility tree, so
+        // the items are numbered without them.
         let set_size = self
             .menu_items
             .iter()
-            .filter(|item| !item.is_separator())
+            .filter(|item| item.is_menu_item())
             .count();
         let mut position = 0;
 
@@ -1544,16 +1596,14 @@ impl Render for PopupMenu {
                             // Ignore last separator
                             .filter(|(ix, item)| !(*ix + 1 == items_count && item.is_separator()))
                             .map(|(ix, item)| {
-                                let is_separator = item.is_separator();
-                                if !is_separator {
+                                let is_menu_item = item.is_menu_item();
+                                if is_menu_item {
                                     position += 1;
                                 }
-                                let element = self.render_item(ix, item, options, window, cx);
-                                if is_separator {
-                                    element
-                                } else {
-                                    element.position_in_set(position, set_size)
-                                }
+                                self.render_item(ix, item, options, window, cx)
+                                    .when(is_menu_item, |this| {
+                                        this.position_in_set(position, set_size)
+                                    })
                             }),
                     ),
             )

@@ -177,6 +177,20 @@ impl<M: crate::input::overlay::OverlayMode> SearchPanel<M> {
         cx.notify();
     }
 
+    /// Toggle whole-word matching in the editor and mirror its recomputed
+    /// session back into the panel.
+    fn toggle_whole_word(&mut self, cx: &mut Context<Self>) {
+        let whole_word = !self.session.is_whole_word();
+        let editor = self.editor.clone();
+        let _ = editor.update(cx, |state, cx| {
+            state.set_search_whole_word(whole_word, cx);
+        });
+        if let Ok(session) = editor.read_with(cx, |state, _| state.search_session().clone()) {
+            self.session = session;
+        }
+        cx.notify();
+    }
+
     fn replaceable(&self, cx: &App) -> bool {
         self.editor
             .read_with(cx, |editor, _| editor.is_replaceable())

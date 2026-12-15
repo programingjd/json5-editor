@@ -16,10 +16,12 @@ pub trait ScrollableElement: InteractiveElement + Styled + ParentElement + Eleme
         scroll_handle: &H,
         axis: impl Into<ScrollbarAxis>,
     ) -> Self {
-        self.child(ScrollbarLayer {
+        let axis = axis.into();
+        let scroll_handle = Rc::new(scroll_handle.clone());
+        Scrollbar::bind_scroll_parent(self, scroll_handle.clone(), axis).child(ScrollbarLayer {
             id: caller_id(),
-            axis: axis.into(),
-            scroll_handle: Rc::new(scroll_handle.clone()),
+            axis,
+            scroll_handle,
         })
     }
 

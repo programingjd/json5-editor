@@ -17,6 +17,7 @@ pub struct SearchMatcher {
     matched_ranges: Rc<Vec<Range<usize>>>,
     current_match_ix: usize,
     replacing: bool,
+    whole_word: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +71,12 @@ impl SearchSession {
 
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Whether matches must be whole words. Set through the input state's
+    /// [`InputBaseState::set_search_whole_word`] or the panel's toggle.
+    pub fn is_whole_word(&self) -> bool {
+        self.matcher.is_whole_word()
     }
 
     pub(crate) fn update_query(&mut self, query: impl Into<String>, case_insensitive: bool) {
@@ -220,6 +227,37 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
+    /// Require search matches to be whole words.
+    ///
+    /// A match is a whole word when the character immediately before it and
+    /// the character immediately after it are not word characters
+    /// (`char::is_alphanumeric()` or `_`). The bounds are evaluated on whole
+    /// Unicode characters, so a match adjacent to an accented letter or a CJK
+    /// character is not a whole word.
+    ///
+    /// The option is off by default and stays in effect across query and case
+    /// changes, like [`InputBaseState::set_search_query`]'s case mode. The
+    /// built-in search panel toggles it with
+    /// [`InputBaseState::search_session`]'s current value, and a custom search
+    /// UI can set it through this method.
+    pub fn set_search_whole_word(&mut self, whole_word: bool, cx: &mut Context<Self>) {
+        if self.search_session.is_whole_word() == whole_word {
+            return;
+        }
+        self.search_session.anchor_offset = self
+            .last_layout
+            .as_ref()
+            .map(|layout| layout.visible_range_offset.start);
+        self.search_session.matcher.set_whole_word(whole_word);
+        self.sync_search_matcher();
+        if let Some(anchor) = self.search_session.anchor_offset {
+            self.search_session.matcher.update_cursor_by_offset(anchor);
+        }
+        cx.notify();
+    }
+
+    /// End the search: hide the built-in panel and the match highlights. The
+    /// query is kept so the next [`InputBaseState::open_search`] resumes it.
     pub fn close_search(&mut self, cx: &mut Context<Self>) {
         self.search_session.close();
         cx.notify();
@@ -373,6 +411,7 @@ impl SearchMatcher {
             matched_ranges: Rc::new(Vec::new()),
             current_match_ix: 0,
             replacing: false,
+            whole_word: false,
         }
     }
 
@@ -394,6 +433,26 @@ impl SearchMatcher {
                 .expect("failed to build input search query")
         });
         self.update_matches();
+    }
+
+    /// Require matches to be whole words, filtering the current text again.
+    ///
+    /// The setting is off by default and stays in effect when
+    /// [`SearchMatcher::update_query`] changes the query, so a search UI only
+    /// sets it when the user toggles the option. A match is kept when the
+    /// characters around it on both sides are not word characters
+    /// (`char::is_alphanumeric()` or `_`).
+    pub fn set_whole_word(&mut self, whole_word: bool) {
+        if self.whole_word == whole_word {
+            return;
+        }
+        self.whole_word = whole_word;
+        self.update_matches();
+    }
+
+    /// Whether matches must be whole words.
+    pub fn is_whole_word(&self) -> bool {
+        self.whole_word
     }
 
     pub fn matched_ranges(&self) -> Rc<Vec<Range<usize>>> {
@@ -466,11 +525,26 @@ impl SearchMatcher {
             ranges.extend(query.find_iter(&text).map(|matched| matched.range()));
         } else if let Some(query) = &self.query {
             let text = self.text.to_string();
-            ranges.extend(
-                query
-                    .stream_find_iter(text.as_bytes())
-                    .map(|result| result.expect("input search match").range()),
-            );
+            if self.whole_word {
+                // Filter overlapping matches before enforcing non-overlap, so an
+                // earlier match that fails the boundary check cannot consume a
+                // later match that passes it.
+                let mut previous_end = 0;
+                for found in query.find_overlapping_iter(text.as_bytes()) {
+                    let range = found.range();
+                    if range.start < previous_end || !has_whole_word_boundaries(&text, &range) {
+                        continue;
+                    }
+                    previous_end = range.end;
+                    ranges.push(range);
+                }
+            } else {
+                ranges.extend(
+                    query
+                        .stream_find_iter(text.as_bytes())
+                        .map(|result| result.expect("input search match").range()),
+                );
+            }
         }
         self.matched_ranges = Rc::new(ranges);
         if !self.replacing || self.is_empty() {
@@ -530,6 +604,16 @@ fn preserve_match_case(matched: &str, replacement: String) -> String {
     } else {
         replacement
     }
+}
+
+fn has_whole_word_boundaries(text: &str, range: &Range<usize>) -> bool {
+    let before = text[..range.start].chars().next_back();
+    let after = text[range.end..].chars().next();
+    !before.is_some_and(is_word_character) && !after.is_some_and(is_word_character)
+}
+
+fn is_word_character(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
 }
 
 impl Iterator for SearchMatcher {

@@ -6,8 +6,8 @@ use gpui::Corners;
 use gpui::Half;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Bounds, ContentMask, Edges, Element, ElementId, ElementInputHandler, Entity,
-    GlobalElementId,
+    AnyElement, App, AvailableSpace, Bounds, ContentMask, Edges, Element, ElementId,
+    ElementInputHandler, Entity, GlobalElementId,
 };
 use gpui::{
     HighlightStyle, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement, LayoutId,
@@ -25,7 +25,8 @@ use crate::{
     input::{
         RopeExt as _,
         blink_cursor::CURSOR_WIDTH,
-        display_map::{FontSpan, LineLayout},
+        display_map::{FontSpan, LineLayout, WINDOWED_LINE_MIN_BYTES},
+        long_lines::window_columns,
     },
 };
 
@@ -1488,7 +1489,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         }
 
         let line_height_f64 = f64::from(f32::from(line_height));
-        let total_wrapped_lines = state.display_map.display_row_count();
+        let display_rows = state.display_map.display_row_count();
         let empty_bottom = empty_bottom_height(
             state.is_code_editor(),
             state.scroll_beyond_last_line,
@@ -1496,7 +1497,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             line_height,
         );
         let scroll_height_f64 = fit_content_height_f64(
-            total_wrapped_lines as f64 * line_height_f64 + f64::from(f32::from(empty_bottom)),
+            display_rows as f64 * line_height_f64 + f64::from(f32::from(empty_bottom)),
             f64::from(f32::from(bounds_size.height)),
             window.scale_factor(),
         );
@@ -2391,6 +2392,39 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             .extras
             .gutter_decorations_width()
             .map_or(px(0.), |width| width + GUTTER_DECORATION_GAP)
+    }
+
+    /// Where the text and the gutter start, and the width the gutter and a
+    /// left scrollbar's clearance take from a field `width` wide:
+    /// `(text_origin_x, gutter_origin_x, reserved_width)`.
+    fn text_columns(
+        state: &InputBaseState<M>,
+        line_number_width: Pixels,
+        width: Pixels,
+        cx: &App,
+    ) -> (Pixels, Pixels, Pixels) {
+        let (mut text_origin_x, gutter_origin_x) = if state.gutter_side.is_left() {
+            (line_number_width, px(0.))
+        } else {
+            (px(0.), width - line_number_width)
+        };
+        let mut reserved_width = line_number_width;
+        if state.scrollbar_placement.is_left() {
+            let clearance = (Scrollbar::vertical(&state.scroll_handle).full_width(cx)
+                - state.editor_paddings.left)
+                .max(RIGHT_MARGIN);
+            if text_origin_x < clearance {
+                reserved_width += clearance - text_origin_x;
+                text_origin_x = clearance;
+            }
+        }
+        (text_origin_x, gutter_origin_x, reserved_width)
+    }
+
+    /// The width the text wraps at in a text column `text_width` wide; `None`
+    /// when it doesn't wrap.
+    fn wrap_width(state: &InputBaseState<M>, text_width: Pixels) -> Option<Pixels> {
+        (state.is_multi_line() && state.soft_wrap).then(|| text_width - RIGHT_MARGIN)
     }
 
     /// Layout shaped lines for whitespace indicators (space and tab).
@@ -3996,6 +4030,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                                 x,
                                 width,
                                 text: Some(shaped),
+                                cells: None,
+                                caret_before: false,
                             });
                             x += width;
                         }
@@ -4005,6 +4041,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                             x,
                             width,
                             text: None,
+                            cells: None,
+                            caret_before: false,
                         });
                         x += width;
                         offset = local.end;
@@ -4023,6 +4061,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                             x,
                             width,
                             text: Some(shaped),
+                            cells: None,
+                            caret_before: false,
                         });
                     }
                     lines.push(InputLine::inline(text[range].to_owned().into(), fragments));
@@ -4191,6 +4231,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         display_text: &Rope,
         last_layout: &LastLayout,
         shaped_display_rows: Range<usize>,
+        text_window: Option<&Range<Pixels>>,
         font_size: Pixels,
         runs: &[TextRun],
         bg_segments: &[(Range<usize>, Hsla)],
@@ -4260,6 +4301,30 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         let run_index = RunIndex::new(runs);
 
         for (vi, &buffer_line) in last_layout.visible_buffer_lines.iter().enumerate() {
+            // Shape only the visible window of a long monospace line.
+            if let Some(visible) = text_window
+                && let Some(line) = Self::layout_windowed_line(
+                    state,
+                    display_text,
+                    last_layout,
+                    WindowedLine {
+                        visible_index: vi,
+                        buffer_line,
+                        visible,
+                        run_offset,
+                    },
+                    &run_index,
+                    font_size,
+                    bg_segments,
+                    whitespace_indicators.clone(),
+                    window,
+                )
+            {
+                // +1 for the `\n`
+                run_offset += line.len() + 1;
+                lines.push(line);
+                continue;
+            }
             let line_text: String = display_text.slice_line(buffer_line).into();
             let line_item = state
                 .display_map
@@ -4333,6 +4398,93 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         }
 
         lines
+    }
+
+    /// Lay out a long line whose characters are all one monospace cell by shaping
+    /// only the columns around the visible text x range. Returns `None` (full shaping) for short,
+    /// wrapped, or ineligible lines.
+    #[allow(clippy::too_many_arguments)]
+    fn layout_windowed_line(
+        state: &InputBaseState<M>,
+        display_text: &Rope,
+        last_layout: &LastLayout,
+        line: WindowedLine<'_>,
+        run_index: &RunIndex<'_>,
+        font_size: Pixels,
+        bg_segments: &[(Range<usize>, Hsla)],
+        whitespace_indicators: Option<WhitespaceIndicators>,
+        window: &mut Window,
+    ) -> Option<LineLayout> {
+        use crate::input::display_map::InputLine;
+
+        let slice = display_text.slice_line(line.buffer_line);
+        if slice.len() < WINDOWED_LINE_MIN_BYTES {
+            return None;
+        }
+        let line_item = state.display_map.line(line.buffer_line)?;
+        if line_item.wrapped_lines.len() != 1 {
+            return None;
+        }
+        let cells = state.long_lines.borrow_mut().index(
+            line.buffer_line,
+            slice,
+            state.document_revision,
+            window,
+        )?;
+        let advance = cells.x_for_column(1);
+        let columns = window_columns(line.visible, advance, cells.columns());
+        let range = cells.byte_for_column(columns.start)..cells.byte_for_column(columns.end);
+
+        let line_runs = run_index.runs_for_range(line.run_offset, &range);
+        let line_runs = if bg_segments.is_empty() {
+            line_runs
+        } else {
+            split_runs_by_bg_segments(
+                last_layout.visible_line_byte_offsets[line.visible_index] + range.start,
+                &line_runs,
+                bg_segments,
+            )
+        };
+        let sub_line: SharedString = cells.text()[range.clone()].to_string().into();
+        let line_runs = align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
+        let shaped = window
+            .text_system()
+            .shape_line(sub_line, font_size, &line_runs, None);
+        if !state.long_lines.borrow_mut().check_window(
+            line.buffer_line,
+            &cells,
+            range.clone(),
+            &shaped,
+        ) {
+            return None;
+        }
+        let has_background = has_background(&line_runs);
+        Some(
+            LineLayout::new()
+                .inline_lines(smallvec::smallvec![InputLine::windowed(
+                    cells, range, shaped
+                )])
+                .with_background(has_background)
+                .with_whitespaces(whitespace_indicators),
+        )
+    }
+
+    /// The text x range visible at horizontal scroll offset `scroll_x`, when
+    /// long lines may be shaped one window at a time.
+    fn text_window(
+        state: &InputBaseState<M>,
+        scroll_x: Pixels,
+        text_width: Pixels,
+        window: &Window,
+    ) -> Option<Range<Pixels>> {
+        let eligible = state.is_multi_line()
+            && !state.soft_wrap
+            && !state.masked
+            && !state.tokens_visible()
+            && state.text_align == TextAlign::Left
+            && state.text.len() > 0;
+        (eligible && state.long_lines.borrow_mut().advance(window).is_some())
+            .then(|| -scroll_x..(-scroll_x + text_width.max(px(0.))))
     }
 
     /// First usize is the offset of skipped.
@@ -4520,7 +4672,7 @@ pub(super) struct PrepaintState {
     range_decoration_fills: Vec<(Path, Hsla)>,
     range_decoration_frames: Vec<(Path, Hsla)>,
     gutter_decorations: Vec<PaintQuad>,
-    indent_guides_path: Option<Path>,
+    indent_guides_path: Option<crate::input::indent::IndentGuidePaths>,
     gutter_hitbox: Option<Hitbox>,
     gutter_hover: Option<AnyElement>,
     /// The whole input, for deciding whether a long press started in it.
@@ -4746,7 +4898,42 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             style.size.height = line_height.into();
         };
 
-        (window.request_layout(style, [], cx), ())
+        if !(state.mode.is_auto_grow() && state.soft_wrap) {
+            return (window.request_layout(style, [], cx), ());
+        }
+        // Auto grow: the rows are only known once the text is wrapped at the
+        // width layout gives the field, which a plain node would first learn
+        // in prepaint, a frame late. Measured, the field wraps at the offered
+        // width and takes its rows in the same layout pass, so it is drawn at
+        // its full height in the first frame it is drawn.
+        let field = self.state.clone();
+        let scale_factor = window.scale_factor();
+        let layout_id = window.request_measured_layout(
+            style,
+            move |known_dimensions, available_space, _, cx| {
+                let width = known_dimensions.width.or(match available_space.width {
+                    AvailableSpace::Definite(width) => Some(width),
+                    _ => None,
+                });
+                let rows = field.update(cx, |state, cx| {
+                    if let Some(width) = width {
+                        state.display_map.ensure_text_prepared(&state.text, cx);
+                        // No gutter in auto grow; only a left scrollbar's
+                        // clearance comes off the width, as in prepaint.
+                        let (_, _, reserved) = Self::text_columns(state, px(0.), width, cx);
+                        let wrap_width = Self::wrap_width(state, width - reserved);
+                        state.display_map.on_layout_changed(wrap_width, cx);
+                        state.mode.update_auto_grow(&state.display_map);
+                    }
+                    state.mode.max_rows().min(state.mode.rows())
+                });
+                size(
+                    width.unwrap_or_default(),
+                    ceil_to_device_pixel(rows * line_height, scale_factor),
+                )
+            },
+        );
+        (layout_id, ())
     }
 
     fn prepaint(
@@ -4780,7 +4967,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         });
 
         let state = self.state.read(cx);
-        let multi_line = state.is_multi_line();
         let text = state.text.clone();
         let is_empty = text.len() == 0;
         let placeholder = self.placeholder.clone();
@@ -4820,29 +5006,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         let effective_gutter_gap = gutter_gap + code_left_padding;
 
         let gutter_side = state.gutter_side;
-        let (mut text_origin_x, gutter_origin_x) = if gutter_side.is_left() {
-            (line_number_width, px(0.))
-        } else {
-            (px(0.), bounds.size.width - line_number_width)
-        };
-        let mut reserved_width = line_number_width;
-        if state.scrollbar_placement.is_left() {
-            let clearance = (Scrollbar::vertical(&state.scroll_handle).full_width(cx)
-                - state.editor_paddings.left)
-                .max(RIGHT_MARGIN);
-            if text_origin_x < clearance {
-                reserved_width += clearance - text_origin_x;
-                text_origin_x = clearance;
-            }
-        }
+        let (text_origin_x, gutter_origin_x, reserved_width) =
+            Self::text_columns(&state, line_number_width, bounds.size.width, cx);
         let text_width = bounds.size.width - reserved_width;
 
         let mut bounds = bounds;
-        let wrap_width = if multi_line && state.soft_wrap {
-            Some(text_width - RIGHT_MARGIN)
-        } else {
-            None
-        };
+        let wrap_width = Self::wrap_width(&state, text_width);
 
         let wrapping_indent = state.wrapping_indent;
         self.state.update(cx, |state, cx| {
@@ -5049,15 +5218,26 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         let margin = visible_display_rows.len();
         let shaped_display_rows = visible_display_rows.start.saturating_sub(margin)
             ..visible_display_rows.end.saturating_add(margin);
+        // Long monospace lines are shaped only around the visible x range.
+        state
+            .long_lines
+            .borrow_mut()
+            .begin_frame(&style.font(), text_size);
+        let text_width = bounds.size.width - line_number_width;
+        let scroll_x = state
+            .deferred_scroll_offset
+            .map_or_else(|| state.scroll_handle.offset().x, |offset| offset.x);
+        let text_window = Self::text_window(&state, scroll_x, text_width, window);
         let mut lines = Self::layout_lines(
             &state,
             &display_text,
             &last_layout,
-            shaped_display_rows,
+            shaped_display_rows.clone(),
+            text_window.as_ref(),
             text_size,
             &runs,
             &document_colors,
-            whitespace_indicators,
+            whitespace_indicators.clone(),
             window,
         );
         // A text area starts each paragraph at the edge it reads from, the way
@@ -5108,6 +5288,18 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 .filter(|(cached_key, _)| *cached_key == key);
             longest_line_width = match cached {
                 Some((_, width)) => width.max(widest_laid_out_line),
+                None if text_window.is_some()
+                    && longest_line.len() >= WINDOWED_LINE_MIN_BYTES
+                    && let Some(cells) = state.long_lines.borrow_mut().index(
+                        longest_row,
+                        longest_line,
+                        state.document_revision,
+                        window,
+                    ) =>
+                {
+                    // A cell-indexed line is measured without shaping it.
+                    cells.width().max(widest_laid_out_line)
+                }
                 None => {
                     let longest_line: SharedString = longest_line.to_string().into();
                     let tab_stop =
@@ -5154,7 +5346,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         let ghost_line_count = ghost_lines.len();
         let ghost_lines_height = ghost_line_count as f32 * line_height;
 
-        let total_wrapped_lines = state.display_map.display_row_count();
+        let display_rows = state.display_map.display_row_count();
         let empty_bottom_height = empty_bottom_height(
             state.is_code_editor(),
             state.scroll_beyond_last_line,
@@ -5166,7 +5358,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         // last content row, so take the max rather than summing — summing
         // left a band of empty space the cursor could never reach.
         let scroll_height_f64 = fit_content_height_f64(
-            total_wrapped_lines as f64 * f64::from(f32::from(line_height))
+            display_rows as f64 * f64::from(f32::from(line_height))
                 + f64::from(f32::from(empty_bottom_height.max(ghost_lines_height))),
             f64::from(f32::from(bounds.size.height)),
             window.scale_factor(),
@@ -5243,6 +5435,39 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 cx,
             );
         cursor_scroll_offset.y = px(final_scroll_y_f64 as f32);
+        // When following the caret scrolled past the shaped window band, lay the lines out
+        // again for the final offset so this frame never paints unshaped text.
+        if let Some(previous) = text_window.as_ref() {
+            let visible =
+                -cursor_scroll_offset.x..(-cursor_scroll_offset.x + text_width.max(px(0.)));
+            let state = self.state.read(cx);
+            let advance = state.long_lines.borrow_mut().advance(window);
+            if let Some(advance) = advance
+                && window_columns(previous, advance, usize::MAX)
+                    != window_columns(&visible, advance, usize::MAX)
+            {
+                let mut lines = Self::layout_lines(
+                    state,
+                    &display_text,
+                    &last_layout,
+                    shaped_display_rows,
+                    Some(&visible),
+                    text_size,
+                    &runs,
+                    &document_colors,
+                    whitespace_indicators,
+                    window,
+                );
+                for line in &mut lines {
+                    line.align = if state.is_single_line() || state.is_code_editor() {
+                        state.text_align
+                    } else {
+                        line.start_align()
+                    };
+                }
+                last_layout.lines = Rc::new(lines);
+            }
+        }
         last_layout.ghost_lines = current_row
             .filter(|_| ghost_line_count > 0)
             .map(|row| (row, ghost_lines_height));
@@ -5726,12 +5951,17 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             }
 
             // Paint indent guides
-            if let Some(path) = prepaint.indent_guides_path.take() {
-                let color = editor_style
-                    .editor_invisible
-                    .unwrap_or_else(|| editor_style.border.opacity(0.85))
-                    .opacity(0.5);
-                window.paint_path(path, color);
+            if let Some(guides) = prepaint.indent_guides_path.take() {
+                if let Some(path) = guides.normal {
+                    let color = editor_style
+                        .editor_invisible
+                        .unwrap_or_else(|| editor_style.border.opacity(0.85))
+                        .opacity(0.5);
+                    window.paint_path(path, color);
+                }
+                if let Some(path) = guides.active {
+                    window.paint_path(path, editor_style.muted_foreground.opacity(0.6));
+                }
             }
 
             // Application decorations sit below the user's selection.
@@ -6080,6 +6310,14 @@ pub(super) fn runs_for_range(
     }
 
     result
+}
+
+/// Where a windowed line sits in the current layout.
+struct WindowedLine<'a> {
+    visible_index: usize,
+    buffer_line: usize,
+    visible: &'a Range<Pixels>,
+    run_offset: usize,
 }
 
 /// Start offsets of `runs`, so a row deep into a long line finds its runs without rescanning

@@ -1,9 +1,11 @@
 use gpui::{
     AnyElement, ClickEvent, ElementId, InteractiveElement, IntoElement, MouseButton, ParentElement,
     RenderOnce, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, div,
+    prelude::FluentBuilder as _,
 };
 
 use crate::{ActiveTheme as _, StyledExt};
+use gpui_base::A11yDisabledExt as _;
 
 #[derive(IntoElement)]
 pub struct Link {
@@ -40,6 +42,10 @@ impl Link {
         self
     }
 
+    /// Set the disabled state, default false.
+    ///
+    /// A disabled link ignores pointer activation and is reported as disabled
+    /// to assistive technology.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -62,37 +68,42 @@ impl RenderOnce for Link {
     fn render(self, _: &mut gpui::Window, cx: &mut gpui::App) -> impl IntoElement {
         let href = self.href.clone();
         let on_click = self.on_click;
+        let disabled = self.disabled;
 
         div()
             .id(self.id)
             .text_color(cx.theme().link)
             .text_decoration_1()
             .text_decoration_color(cx.theme().link.opacity(0.5))
-            .hover(|this| {
-                this.text_color(cx.theme().link.opacity(0.8))
-                    .text_decoration_1()
-                    .text_decoration_color(cx.theme().link)
+            .when(disabled, |this| this.opacity(0.5).cursor_not_allowed())
+            .when(!disabled, |this| {
+                this.hover(|this| {
+                    this.text_color(cx.theme().link.opacity(0.8))
+                        .text_decoration_1()
+                        .text_decoration_color(cx.theme().link)
+                })
+                .active(|this| {
+                    this.text_color(cx.theme().link.opacity(0.6))
+                        .text_decoration_1()
+                        .text_decoration_color(cx.theme().link)
+                })
+                .cursor_pointer()
             })
-            .active(|this| {
-                this.text_color(cx.theme().link.opacity(0.6))
-                    .text_decoration_1()
-                    .text_decoration_color(cx.theme().link)
-            })
-            .cursor_pointer()
             .refine_style(&self.style)
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .on_click({
-                move |e, window, cx| {
+            .when(!disabled, |this| {
+                this.on_click(move |e, window, cx| {
                     if let Some(href) = &href {
                         cx.open_url(&href.clone());
                     }
                     if let Some(on_click) = &on_click {
                         on_click(e, window, cx);
                     }
-                }
+                })
             })
             .children(self.children)
+            .a11y_disabled(disabled)
     }
 }

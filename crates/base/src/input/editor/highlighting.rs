@@ -154,12 +154,10 @@ impl InputEditorStyle {
         let or = |value: Hsla, fallback: Hsla| if unset(value) { fallback } else { value };
 
         let foreground = or(self.foreground, colors.foreground);
-        let mut selection = self.selection;
-        if unset(selection) {
-            selection = colors.accent;
-            // A selection must not hide the glyphs it selects.
-            selection.a = 0.4;
-        }
+        // The palette's selection token, the same one text views and
+        // selectable text paint with. Not the accent: that is a hover wash,
+        // often the surface itself, so a selected range looked unselected.
+        let selection = or(self.selection, colors.selection);
 
         Self {
             foreground,

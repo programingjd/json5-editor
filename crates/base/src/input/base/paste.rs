@@ -393,7 +393,15 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager.set_pending_intent(EditIntent::Atomic);
 
         if !self.is_multi_line() {
-            new_text = new_text.replace('\n', "");
+            // Each line break in pasted text becomes one space, as browsers do
+            // for a one-line field, so `12\n34` stays two words. A number field
+            // keeps dropping them: a space is not a digit. Tabs are still
+            // dropped by `normalize_input`.
+            if !matches!(self.mask_pattern, super::mask_pattern::MaskPattern::Number { .. }) {
+                new_text = new_text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+            } else {
+                new_text = new_text.replace('\n', "");
+            }
             self.replace_text_in_range_silent(None, &new_text, window, cx);
             return;
         }
@@ -405,7 +413,10 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         let count = self.selections.len();
         if count > 1 {
-            let lines: Vec<&str> = new_text.split('\n').collect();
+            let lines: Vec<&str> = new_text
+                .split_terminator('\n')
+                .map(|line| line.strip_suffix('\r').unwrap_or(line))
+                .collect();
             if lines.len() == count {
                 let mut selections: Vec<CursorSelection> = self.selections.iter().copied().collect();
                 selections.sort_by_key(|sel| sel.start);

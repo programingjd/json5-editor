@@ -1,4 +1,7 @@
-use gpui::{AnyElement, App, Context, IntoElement, ParentElement as _, Styled as _, Task, Window};
+use gpui::{
+    AnyElement, App, Context, IntoElement, ParentElement as _, SharedString, Styled as _, Task,
+    Window,
+};
 
 use crate::{
     ActiveTheme as _, Icon, IconName, IndexPath, Selectable, h_flex,
@@ -31,6 +34,17 @@ pub trait ListDelegate: Sized + 'static {
         cx: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item>;
 
+    /// Return the accessible name of the item at the given index, default is None.
+    ///
+    /// The name goes on the row that carries the list item role, so assistive
+    /// technology reads it instead of an unnamed row.
+    fn item_accessibility_label(&self, ix: IndexPath, cx: &App) -> Option<SharedString> {
+        None
+    }
+
+    /// Render the section header at the given index, default is None.
+    ///
+    /// NOTE: Every header should have same height.
     fn render_section_header(
         &mut self,
         section: usize,

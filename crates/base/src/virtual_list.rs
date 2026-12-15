@@ -33,6 +33,8 @@ struct VirtualListScrollHandleState {
     /// Content bounds size (excluding padding and border) from the last frame.
     last_content_size: Option<Size<Pixels>>,
     pub deferred_scroll_to_item: Option<DeferredScrollToItem>,
+    /// Set by `scroll_to_bottom`, resolved against the item count of the next prepaint.
+    deferred_scroll_to_bottom: bool,
 }
 
 /// A scroll handle for [`VirtualList`].
@@ -93,6 +95,7 @@ impl VirtualListScrollHandle {
                 items_count: 0,
                 last_content_size: None,
                 deferred_scroll_to_item: None,
+                deferred_scroll_to_bottom: false,
             })),
             base_handle: ScrollHandle::default(),
         }
@@ -111,6 +114,7 @@ impl VirtualListScrollHandle {
     /// Scroll to the item at the given index, with an additional offset items.
     fn scroll_to_item_with_offset(&self, ix: usize, strategy: ScrollStrategy, offset: usize) {
         let mut state = self.state.borrow_mut();
+        state.deferred_scroll_to_bottom = false;
         state.deferred_scroll_to_item = Some(DeferredScrollToItem {
             item_index: ix,
             strategy,
@@ -120,9 +124,13 @@ impl VirtualListScrollHandle {
     }
 
     /// Scrolls to the bottom of the list.
+    ///
+    /// The last item is resolved when the list is next drawn, so calling this right
+    /// after appending items (or before the first frame) lands on the new last item.
     pub fn scroll_to_bottom(&self) {
-        let items_count = self.state.borrow().items_count;
-        self.scroll_to_item(items_count.saturating_sub(1), ScrollStrategy::Top);
+        let mut state = self.state.borrow_mut();
+        state.deferred_scroll_to_item = None;
+        state.deferred_scroll_to_bottom = true;
     }
 }
 
@@ -360,10 +368,14 @@ pub struct VirtualListFrameState {
 #[derive(Default, Clone)]
 pub struct ItemSizeLayout {
     items_sizes: Rc<Vec<Size<Pixels>>>,
-    axis_and_gap: Option<(Axis, Pixels)>,
+    /// The axis, gap and scale factor the cached `sizes` and `origins` were built for.
+    geometry_key: Option<(Axis, Pixels, f32)>,
     content_size: Size<Pixels>,
     sizes: Rc<[Pixels]>,
     origins: Rc<[Pixels]>,
+    /// The snapped gap between items, included in every `sizes` entry but
+    /// the last.
+    gap: Pixels,
     last_layout_bounds: Bounds<Pixels>,
 }
 
@@ -377,7 +389,13 @@ impl ItemSizeLayout {
         content_bounds: &Bounds<Pixels>,
     ) -> Option<Bounds<Pixels>> {
         let origin = *self.origins.get(ix)?;
-        let item_size = self.sizes[ix];
+        // A size carries the gap that follows its item, but the gap is not
+        // part of the item.
+        let item_size = if ix + 1 < self.sizes.len() {
+            self.sizes[ix] - self.gap
+        } else {
+            self.sizes[ix]
+        };
         Some(match axis {
             Axis::Horizontal => Bounds {
                 origin: point(content_bounds.left() + origin, px(0.)),
@@ -416,6 +434,10 @@ fn visible_range(origins: &[Pixels], sizes: &[Pixels], viewport: Range<Pixels>) 
     let past_end = ends_before(viewport.end);
     let last = if past_end == count {
         count
+    } else if origins[past_end] >= viewport.end {
+        // The item at `past_end` starts at or past the viewport end, so it is
+        // the one item of overdraw; adding another would prepare two.
+        (past_end + 1).min(count)
     } else {
         (past_end + 2).min(count)
     };
@@ -468,7 +490,7 @@ impl Element for VirtualList {
             |style, window, cx| {
                 size_layout = window.with_element_state(
                     global_id.unwrap(),
-                    |state: Option<ItemSizeLayout>, _window| {
+                    |state: Option<ItemSizeLayout>, window| {
                         let mut state = state.unwrap_or(ItemSizeLayout::default());
 
                         // Including the gap between items for calculate the item size
@@ -477,18 +499,23 @@ impl Element for VirtualList {
                             .along(self.axis)
                             .to_pixels(font_size.into(), rem_size);
 
+                        let geometry_key = Some((self.axis, gap, window.scale_factor()));
                         if state.items_sizes != self.item_sizes
-                            || state.axis_and_gap != Some((self.axis, gap))
+                            || state.geometry_key != geometry_key
                         {
                             state.items_sizes = self.item_sizes.clone();
-                            state.axis_and_gap = Some((self.axis, gap));
+                            state.geometry_key = geometry_key;
+                            // Snap to device pixels so fractional sizes do not
+                            // accumulate into misaligned origins and seams.
+                            let gap = window.pixel_snap(gap);
+                            state.gap = gap;
                             // Prepare each item's size by axis
                             state.sizes = self
                                 .item_sizes
                                 .iter()
                                 .enumerate()
                                 .map(|(i, size)| {
-                                    let size = size.along(self.axis);
+                                    let size = window.pixel_snap(size.along(self.axis));
                                     if i + 1 == self.items_count {
                                         size
                                     } else {
@@ -643,6 +670,15 @@ impl Element for VirtualList {
         scroll_state.items_count = self.items_count;
         scroll_state.last_content_size = Some(content_bounds.size);
 
+        if std::mem::take(&mut scroll_state.deferred_scroll_to_bottom) && self.items_count > 0 {
+            scroll_state.deferred_scroll_to_item = Some(DeferredScrollToItem {
+                item_index: self.items_count - 1,
+                strategy: ScrollStrategy::Top,
+                offset: 0,
+                scroll_strict: false,
+            });
+        }
+
         let mut scroll_offset = self.scroll_handle.offset();
         if let Some(scroll_to_item) = scroll_state.deferred_scroll_to_item.take() {
             scroll_offset = self.scroll_to_deferred_item(
@@ -754,6 +790,13 @@ impl Element for VirtualList {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if hitbox.is_some() {
+            crate::reveal_tab_focus::viewport(
+                window,
+                Rc::new(self.scroll_handle.clone()),
+                self.axis.into(),
+            );
+        }
         self.base.interactivity().paint(
             global_id,
             inspector_id,

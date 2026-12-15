@@ -73,6 +73,8 @@ impl ConvertAction {
 
     pub(super) fn reset_busy(&mut self, cx: &mut Context<Self>) {
         if self.active_action.take().is_some() {
+            self.editor
+                .update(cx, |editor, cx| editor.set_temporarily_readonly(false, cx));
             cx.notify();
         }
     }
@@ -125,7 +127,7 @@ impl ConvertAction {
         self.error = None;
         self._dismiss_task = None;
         self.editor
-            .update(cx, |editor, cx| editor.set_readonly(true, cx));
+            .update(cx, |editor, cx| editor.set_temporarily_readonly(true, cx));
         let (query, replacement, case_insensitive, regex_mode, preserve_case) = match replace {
             Some(req) => (
                 req.query,
@@ -188,6 +190,8 @@ impl ConvertAction {
             }
             return;
         };
+        self.editor
+            .update(cx, |editor, cx| editor.set_temporarily_readonly(false, cx));
         let next_error = if cancelled {
             if prepared_id != 0 {
                 prepared_document::cancel_json5_file_preparation(prepared_id);
@@ -238,8 +242,6 @@ impl ConvertAction {
         } else {
             None
         };
-        self.editor
-            .update(cx, |editor, cx| editor.set_readonly(false, cx));
         if action == DocumentActionKind::ReplaceAll {
             search_panel.update(cx, |search, cx| {
                 if next_error.is_none() && !cancelled && changed {
@@ -271,6 +273,8 @@ impl ConvertAction {
         if self.active_action.take().is_none() {
             return;
         }
+        self.editor
+            .update(cx, |editor, cx| editor.set_temporarily_readonly(false, cx));
         let next_error = if !error.is_empty() {
             Some(error.into())
         } else if self.syntax.borrow().revision != revision {
@@ -282,8 +286,6 @@ impl ConvertAction {
             });
             None
         };
-        self.editor
-            .update(cx, |editor, cx| editor.set_readonly(false, cx));
         if let Some(message) = next_error {
             self.show_error(message, cx);
         } else {

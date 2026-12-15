@@ -191,6 +191,17 @@ impl Kbd {
     fn key_labels(key: &Keystroke) -> Vec<SharedString> {
         let mut parts = vec![];
 
+        // `fn` is a modifier like the others. macOS writes it as the word
+        // printed on the key rather than a glyph, and GPUI spells it first in
+        // `Keystroke::unparse`, so it leads here too.
+        if key.modifiers.function {
+            #[cfg(target_os = "macos")]
+            parts.push("fn");
+
+            #[cfg(not(target_os = "macos"))]
+            parts.push("Fn");
+        }
+
         // The key map order in macOS is: ⌃⌥⇧⌘
         // And in Windows is: Ctrl+Alt+Shift+Win
 

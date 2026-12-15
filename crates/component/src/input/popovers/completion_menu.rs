@@ -12,7 +12,7 @@ use lsp_types::CompletionItem;
 const MAX_MENU_HEIGHT: Pixels = px(240.);
 const POPOVER_GAP: Pixels = px(4.);
 
-use crate::beyond_window::beyond_window_area;
+use crate::beyond_window::{ExtendBeyondWindow as _, beyond_window_area};
 use crate::{
     ActiveTheme, IndexPath, Selectable, actions, h_flex,
     input::{
@@ -247,7 +247,6 @@ impl CompletionMenu {
             return false;
         }
 
-        cx.propagate();
         if input::Enter::is_primary(&*action) {
             self.on_action_enter(window, cx);
         } else if action.partial_eq(&input::Escape) {
@@ -257,6 +256,7 @@ impl CompletionMenu {
         } else if action.partial_eq(&input::MoveDown) {
             self.on_action_down(window, cx);
         } else {
+            cx.propagate();
             return false;
         }
 
@@ -301,10 +301,16 @@ impl CompletionMenu {
         .detach();
     }
 
+    /// Records the query and the offset its replacement starts at.
+    ///
+    /// The state is the source of truth for the trigger offset: it moves when
+    /// a menu is opened for another word, and keeping the first offset would
+    /// make accepting the new item replace from the previous word. The
+    /// overlay may never see the menu in between close and reopen, because a
+    /// fast provider answers within the same update as the keystroke that
+    /// closed it, so the offset is assigned rather than latched.
     pub(crate) fn update_query(&mut self, start_offset: usize, query: impl Into<SharedString>) {
-        if self.trigger_start_offset.is_none() {
-            self.trigger_start_offset = Some(start_offset);
-        }
+        self.trigger_start_offset = Some(start_offset);
         self.query = query.into();
     }
 
@@ -416,6 +422,8 @@ impl Render for CompletionMenu {
                     .into_any_element()
             },
         ))
+        .with_priority(gpui_base::POPUP_PRIORITY)
+        .extend_beyond_window(cx)
         .into_any_element()
     }
 }

@@ -214,6 +214,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                         }
                         if state.disabled
                             || state.readonly
+                            || state.temporarily_readonly
                             || state.document_revision != expected_revision
                             || state.undo_manager.history_generation()
                                 != expected_history_generation
@@ -303,6 +304,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.history_task = None;
         if !self.disabled
             && !self.readonly
+            && !self.temporarily_readonly
             && self.document_revision == expected_revision
             && self.undo_manager.history_generation() == expected_history_generation
         {

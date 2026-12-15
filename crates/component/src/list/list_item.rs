@@ -4,8 +4,8 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, RenderOnce, SharedString, Stateful,
     StatefulInteractiveElement, StyleRefinement, Styled, Window, div, prelude::FluentBuilder as _,
 };
-use gpui_base::LogicalStyledExt as _;
 use gpui_base::TestSupportExt as _;
+use gpui_base::{A11yDisabledExt as _, LogicalStyledExt as _};
 use smallvec::SmallVec;
 use std::collections::HashMap;
 
@@ -275,5 +275,6 @@ impl RenderOnce for ListItem {
                         .refine_style(&outline_style),
                 )
             })
+            .a11y_disabled(self.disabled)
     }
 }

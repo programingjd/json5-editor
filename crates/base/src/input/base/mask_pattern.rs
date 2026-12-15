@@ -337,6 +337,25 @@ impl MaskPattern {
                 let chars_before = chars_before(&|_| true);
                 let mut masked_cursor = (chars_before == 0).then_some(0);
                 for (pos, token) in tokens.iter().enumerate() {
+                    // A separator already in the text is redundant where the
+                    // pattern has not reached its own separator yet, e.g. after
+                    // a character was inserted just before it. Skip it instead
+                    // of stopping the mask there and dropping the text after it.
+                    while text_index < text_chars.len()
+                        && !token.is_match(text_chars[text_index])
+                        && matches!(
+                            token,
+                            MaskToken::Digit | MaskToken::Letter | MaskToken::LetterOrDigit
+                        )
+                        && tokens
+                            .iter()
+                            .any(|t| matches!(t, MaskToken::Sep(c) if *c == text_chars[text_index]))
+                    {
+                        text_index += 1;
+                        if text_index == chars_before {
+                            masked_cursor = Some(result.len());
+                        }
+                    }
                     if text_index >= text_chars.len() {
                         break;
                     }
@@ -374,8 +393,23 @@ impl MaskPattern {
                         result.push(ch);
                     }
 
-                    if result.contains('.') {
-                        result = result.trim_end_matches('0').to_string();
+                    // Drop the fraction's insignificant zeros. A fraction of
+                    // only zeros leaves no digit after the point, and a lone
+                    // point is not part of the value: "1,000.00" is "1000".
+                    // A leading-dot number keeps one digit (".0"), so it still
+                    // reads as a number.
+                    if let Some(dot) = result.find('.') {
+                        let fraction_len = result[dot + 1..].trim_end_matches('0').len();
+                        if fraction_len < result.len() - dot - 1 {
+                            result.truncate(dot + 1 + fraction_len);
+                            if fraction_len == 0 {
+                                if result[..dot].chars().any(|ch| ch.is_ascii_digit()) {
+                                    result.pop();
+                                } else {
+                                    result.push('0');
+                                }
+                            }
+                        }
                     }
                     return result;
                 }
@@ -385,15 +419,23 @@ impl MaskPattern {
             Self::Pattern { tokens, .. } => {
                 let mut result = String::new();
                 let mask_text_chars: Vec<char> = mask_text.chars().collect();
-                for (text_index, token) in tokens.iter().enumerate() {
+                let mut text_index = 0;
+                for token in tokens {
                     if text_index >= mask_text_chars.len() {
                         break;
                     }
                     let ch = mask_text_chars[text_index];
-                    let unmask_ch = token.unmask_char(ch);
-                    if let Some(ch) = unmask_ch {
+                    // Walk the pattern the same way `is_valid` does: a
+                    // separator the text leaves out is skipped, so the
+                    // characters after it keep their tokens instead of being
+                    // shifted onto it and dropped.
+                    if !token.is_match(ch) {
+                        continue;
+                    }
+                    if let Some(ch) = token.unmask_char(ch) {
                         result.push(ch);
                     }
+                    text_index += 1;
                 }
                 result
             }

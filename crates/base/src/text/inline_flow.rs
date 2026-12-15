@@ -15,6 +15,7 @@ use gpui::{
     prelude::FluentBuilder as _, px, relative, size,
 };
 
+use super::node::VerticalAlign;
 use super::state::ParagraphRows;
 use crate::text::text_view::{LinkClickHandlerFn, linked_image};
 
@@ -75,6 +76,7 @@ pub(super) enum InlineFlowItem {
         alt: SharedString,
         width: Option<DefiniteLength>,
         height: Option<DefiniteLength>,
+        vertical_align: VerticalAlign,
     },
 }
 
@@ -281,6 +283,7 @@ enum MeasureItem {
         alt: SharedString,
         width: Option<DefiniteLength>,
         height: Option<DefiniteLength>,
+        vertical_align: VerticalAlign,
     },
 }
 
@@ -410,6 +413,7 @@ impl Element for InlineFlow {
                     alt,
                     width,
                     height,
+                    ..
                 } => Some(measure_image_size(
                     ix,
                     source,
@@ -826,12 +830,14 @@ impl From<&InlineFlowItem> for MeasureItem {
                 alt,
                 width,
                 height,
+                vertical_align,
                 ..
             } => MeasureItem::Image {
                 source: source.clone(),
                 alt: alt.clone(),
                 width: *width,
                 height: *height,
+                vertical_align: *vertical_align,
             },
         }
     }
@@ -871,15 +877,25 @@ impl MeasureItem {
             }
             (
                 MeasureItem::Image {
-                    alt, width, height, ..
+                    alt,
+                    width,
+                    height,
+                    vertical_align,
+                    ..
                 },
                 MeasureItem::Image {
                     alt: other_alt,
                     width: other_width,
                     height: other_height,
+                    vertical_align: other_vertical_align,
                     ..
                 },
-            ) => alt == other_alt && width == other_width && height == other_height,
+            ) => {
+                alt == other_alt
+                    && width == other_width
+                    && height == other_height
+                    && vertical_align == other_vertical_align
+            }
             _ => false,
         }
     }
@@ -904,6 +920,7 @@ pub(super) fn intrinsic_width(
                 alt,
                 width,
                 height,
+                ..
             } => Some(measure_image_size(
                 ix,
                 source,
@@ -1060,6 +1077,9 @@ fn layout_measured_flow(
         let mut line_width = Pixels::ZERO;
         let mut line_ascent = body_baseline;
         let mut line_descent = line_height - body_baseline;
+        // `top` and `bottom` images align with the whole line box, which is
+        // known only once every other fragment of the line is placed.
+        let mut line_aligned = Vec::new();
 
         for (item_ix, item, item_range) in flow.over(&line_range) {
             let (item_start, item_end) = (item_range.start, item_range.end);
@@ -1159,16 +1179,30 @@ fn layout_measured_flow(
                         baseline: metrics.baseline,
                     });
                 }
-                MeasureItem::Image { .. } => {
+                MeasureItem::Image { vertical_align, .. } => {
                     if line_range.start <= item_start && item_end <= line_range.end {
                         let size = image_sizes[item_ix]
                             .expect("image size should be measured before layout");
                         line_width += size.width;
-                        let baseline = (size.height / 2. + body_baseline - line_height / 2.)
-                            .max(Pixels::ZERO)
-                            .min(size.height);
-                        line_ascent = line_ascent.max(baseline);
-                        line_descent = line_descent.max(size.height - baseline);
+                        // The distance from the image top to the line's
+                        // baseline, which places the image in the line.
+                        let baseline = match vertical_align {
+                            VerticalAlign::Baseline => size.height,
+                            VerticalAlign::Middle => (size.height / 2. + body_baseline
+                                - line_height / 2.)
+                                .max(Pixels::ZERO),
+                            // A short image may end above the baseline.
+                            VerticalAlign::TextTop => body_line.ascent.min(body_baseline),
+                            // Placed against the line box below.
+                            VerticalAlign::Top | VerticalAlign::Bottom => {
+                                line_aligned.push((line_fragments.len(), *vertical_align));
+                                Pixels::ZERO
+                            }
+                        };
+                        if !matches!(vertical_align, VerticalAlign::Top | VerticalAlign::Bottom) {
+                            line_ascent = line_ascent.max(baseline);
+                            line_descent = line_descent.max(size.height - baseline);
+                        }
                         line_fragments.push(LineFragmentLayout {
                             item_ix,
                             kind: LineFragmentKind::Image,
@@ -1179,6 +1213,25 @@ fn layout_measured_flow(
                     }
                 }
             }
+        }
+
+        // As CSS `vertical-align: top` / `bottom`: a taller image grows the
+        // line box away from its aligned edge, then each one takes the edge.
+        for &(ix, align) in &line_aligned {
+            let overflow = line_fragments[ix].size.height - (line_ascent + line_descent);
+            if overflow > Pixels::ZERO {
+                match align {
+                    VerticalAlign::Top => line_descent += overflow,
+                    _ => line_ascent += overflow,
+                }
+            }
+        }
+        for (ix, align) in line_aligned {
+            let fragment = &mut line_fragments[ix];
+            fragment.baseline = match align {
+                VerticalAlign::Top => line_ascent,
+                _ => fragment.size.height - line_descent,
+            };
         }
 
         if line_range.is_empty() {

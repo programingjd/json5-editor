@@ -43,7 +43,15 @@ fn open_from_keyboard(
         return false;
     };
     let bounds = trigger.hitbox.bounds;
-    let at = point(bounds.left(), (bounds.bottom() - px(1.)).max(bounds.top()));
+    // The menu's anchor corner is logical (`TopLeft` in LTR, `TopRight` in
+    // RTL), so open it from the trigger's start corner and the menu grows in
+    // the reading direction. The right edge is exclusive: stay a pixel inside.
+    let x = if gpui_base::LayoutDirection::global(cx).is_rtl() {
+        (bounds.right() - px(1.)).max(bounds.left())
+    } else {
+        bounds.left()
+    };
+    let at = point(x, (bounds.bottom() - px(1.)).max(bounds.top()));
     open_menu(&trigger, at, window, cx);
     true
 }
@@ -206,7 +214,7 @@ struct DeferredMenu {
 }
 
 impl DeferredMenu {
-    fn build_menu(&self, window: &mut Window) -> AnyElement {
+    fn build_menu(&self, window: &mut Window, _: &App) -> AnyElement {
         deferred(anchored().child(self.scroll_blocker(window).child(self.menu())))
             .with_priority(gpui_base::POPUP_PRIORITY)
             .into_any()
@@ -273,7 +281,7 @@ impl Element for DeferredMenu {
         if !self.draws.get() {
             return;
         }
-        let mut menu = self.build_menu(window);
+        let mut menu = self.build_menu(window, cx);
         menu.prepaint_as_root(bounds.origin, window.viewport_size().into(), window, cx);
         self.menu = Some(menu);
     }

@@ -36,6 +36,7 @@ pub struct RadioGroup {
     base: Stateful<Div>,
     style: StyleRefinement,
     axis: Axis,
+    synthetic_children: Option<Box<dyn FnOnce(&mut gpui::A11ySubtreeBuilder)>>,
     children: SmallVec<[AnyElement; 4]>,
 }
 
@@ -47,6 +48,7 @@ impl RadioGroup {
             id,
             style: StyleRefinement::default(),
             axis: Axis::Vertical,
+            synthetic_children: None,
             children: SmallVec::new(),
         }
     }
@@ -67,6 +69,7 @@ pub(crate) struct RadioEntry {
     pub(crate) checked: bool,
     pub(crate) disabled: bool,
     pub(crate) on_change: Option<ChangeHandler>,
+    pub(crate) size_of_set: Option<usize>,
 }
 
 #[derive(Default)]
@@ -141,7 +144,11 @@ impl Element for RadioGroupScope {
         window: &mut Window,
         cx: &mut App,
     ) {
-        sync_tab_stop(&self.registry, window);
+        if sync_tab_stop(&self.registry, window) {
+            // `window.refresh()` is ignored while drawing, so schedule the
+            // follow-up refresh on the next frame for radios to pick up the stop.
+            window.on_next_frame(|window, _| window.refresh());
+        }
         self.inner.prepaint(window, cx);
     }
 
@@ -161,7 +168,8 @@ impl Element for RadioGroupScope {
 
 /// Make exactly one enabled radio the group's tab stop: the focused radio
 /// while the group has focus, otherwise the checked radio, otherwise the first.
-fn sync_tab_stop(registry: &RadioRegistryRef, window: &mut Window) {
+/// Returns `true` when the chosen stop changed and radios need another render.
+fn sync_tab_stop(registry: &RadioRegistryRef, window: &Window) -> bool {
     let mut registry = registry.borrow_mut();
     let enabled = |entry: &&RadioEntry| !entry.disabled;
     let stop = registry
@@ -175,8 +183,9 @@ fn sync_tab_stop(registry: &RadioRegistryRef, window: &mut Window) {
 
     if registry.stop != stop {
         registry.stop = stop;
-        // Radios pick up the new stop when they next render.
-        window.refresh();
+        true
+    } else {
+        false
     }
 }
 
@@ -242,7 +251,9 @@ fn handle_key_down(
     cx.stop_propagation();
     window.prevent_default();
     window.focus(&target, cx);
-    sync_tab_stop(registry, window);
+    if sync_tab_stop(registry, window) {
+        window.refresh();
+    }
     // Selection follows focus in a radio group. The handler runs after the
     // registry borrow ends, because it usually rerenders the group.
     if let Some(on_change) = on_change {
@@ -269,7 +280,15 @@ impl InteractiveElement for RadioGroup {
     }
 }
 
-impl StatefulInteractiveElement for RadioGroup {}
+impl StatefulInteractiveElement for RadioGroup {
+    fn a11y_synthetic_children(
+        mut self,
+        f: impl FnOnce(&mut gpui::A11ySubtreeBuilder) + 'static,
+    ) -> Self {
+        self.synthetic_children = Some(Box::new(f));
+        self
+    }
+}
 
 impl RenderOnce for RadioGroup {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -278,6 +297,7 @@ impl RenderOnce for RadioGroup {
             base,
             style,
             axis,
+            synthetic_children,
             children,
         } = self;
 
@@ -295,9 +315,20 @@ impl RenderOnce for RadioGroup {
         };
 
         RadioGroupScope {
-            registry,
+            registry: registry.clone(),
             inner: radio_group(base, axis)
                 .on_key_down(key_handler)
+                // The items register during layout. Use their declared total
+                // since the group may render only part of the set.
+                .a11y_synthetic_children(move |builder| {
+                    let entries = &registry.borrow().entries;
+                    if let Some(size) = entries.iter().find_map(|entry| entry.size_of_set) {
+                        builder.parent_node().set_size_of_set(size);
+                    }
+                    if let Some(build) = synthetic_children {
+                        build(builder);
+                    }
+                })
                 .children(children)
                 .refine_style(&style)
                 .into_any_element(),

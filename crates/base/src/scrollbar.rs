@@ -1,6 +1,7 @@
 use std::{cell::Cell, ops::Deref, panic::Location, rc::Rc};
 
-use instant::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use crate::{
     AxisExt,
@@ -1454,11 +1455,16 @@ impl Element for Scrollbar {
         state.set(inner);
 
         let mut states = vec![];
-        let mut has_both = self.axis.is_both();
         let scroll_size = self
             .scroll_size
             .unwrap_or(self.scroll_handle.content_size());
         let scroll_viewport_size = self.scroll_viewport_size.unwrap_or(hitbox.size);
+        // The horizontal track ends before the vertical one only when the
+        // vertical scrollbar is actually shown. Reserving its width otherwise
+        // leaves a dead gap at the end of a horizontally overflowing area that
+        // has nothing to scroll vertically.
+        let shows_vertical =
+            self.axis.has_vertical() && scroll_size.height > scroll_viewport_size.height;
 
         for axis in self.axis.all().into_iter() {
             let is_vertical = axis.is_vertical();
@@ -1487,7 +1493,7 @@ impl Element for Scrollbar {
                 };
 
             // The horizontal scrollbar is set avoid overlapping with the vertical scrollbar, if the vertical scrollbar is visible.
-            let margin = if has_both && !is_vertical {
+            let margin = if shows_vertical && !is_vertical {
                 track_width
             } else {
                 px(0.)
@@ -1495,7 +1501,6 @@ impl Element for Scrollbar {
 
             // Hide scrollbar, if the scroll area is smaller than the container.
             if scroll_area_size <= scroll_viewport_size {
-                has_both = false;
                 continue;
             }
 

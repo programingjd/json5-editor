@@ -85,6 +85,18 @@ impl RowsCache {
         self.items_count
     }
 
+    /// Returns the 1-based position of the Entry at `path` among all items,
+    /// counting across sections and skipping section headers and footers.
+    pub(crate) fn item_position_of(&self, path: &IndexPath) -> Option<usize> {
+        let items_count = *self.sections.get(path.section)?;
+        if path.row >= items_count {
+            return None;
+        }
+
+        Some(self.sections.iter().take(path.section).sum::<usize>() + path.row + 1)
+    }
+
+    /// Returns the index of the  Entry with given path in the flattened rows.
     pub(crate) fn position_of(&self, path: &IndexPath) -> Option<usize> {
         self.entities
             .iter()
@@ -126,7 +138,12 @@ impl RowsCache {
 
     pub(crate) fn next(&self, path: Option<IndexPath>) -> IndexPath {
         let Some(mut path) = path else {
-            return IndexPath::default();
+            return self
+                .entities
+                .iter()
+                .find(|entry| entry.is_entry())
+                .map(|entry| entry.index())
+                .unwrap_or_default();
         };
 
         let Some(pos) = self.position_of(&path) else {

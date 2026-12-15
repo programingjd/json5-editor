@@ -8,12 +8,16 @@ use gpui::{
 };
 pub use gpui_kit_assets::IconNamed;
 
-// Preserve the original enum (including exhaustive matches and inherent view)
-// while the complete, shared catalog is owned by gpui-kit-assets.
+// Preserve the original enum (including its inherent view) while the
+// complete, shared catalog is owned by gpui-kit-assets. The enum is
+// `#[non_exhaustive]` because it grows with the default icon bundle:
+// downstream code can still construct every variant, but exhaustive
+// matches need a wildcard arm instead of breaking on each new icon.
 macro_rules! component_icon_names {
     ($($name:ident => $path:literal,)*) => {
 
         #[derive(Clone, IntoElement)]
+        #[non_exhaustive]
         pub enum IconName {
             $($name,)*
         }

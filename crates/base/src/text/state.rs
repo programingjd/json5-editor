@@ -127,6 +127,12 @@ pub struct TextViewState {
     pub(super) table_actions: Option<std::sync::Arc<TableActionsFn>>,
     pub(super) image_source: Option<std::sync::Arc<super::text_view::ImageSourceFn>>,
     pub(super) link_click_handler: Option<std::sync::Arc<LinkClickHandlerFn>>,
+    // Only views with a selection handler build reports.
+    reports_selection: bool,
+    /// A selection settled or was cleared since the last paint.
+    pub(super) selection_report_pending: bool,
+    /// Whether the last report was a selection, so clearing it is reported.
+    reported_selection: bool,
     pub(super) link_hook: Option<std::sync::Arc<LinkFn>>,
     pub(super) link_tooltip: Option<std::sync::Arc<super::text_view::LinkTooltipFn>>,
     pub(super) hovered_link_tooltip: Option<(SharedString, gpui::AnyView)>,
@@ -245,6 +251,9 @@ impl TextViewState {
             code_block_highlighter: None,
             table_actions: None,
             link_click_handler: None,
+            reports_selection: false,
+            selection_report_pending: false,
+            reported_selection: false,
             link_hook: None,
             link_tooltip: None,
             hovered_link_tooltip: None,
@@ -784,6 +793,23 @@ impl TextViewState {
         self.reveal_range(range.start..range.start, cx).is_ok()
     }
 
+    /// The revision of the document the view shows.
+    pub(super) fn committed_revision(&self) -> usize {
+        self.committed_revision
+    }
+
+    /// Whether the text was replaced and the background parse of the new text
+    /// has not landed yet: the view still lays out the previous document (an
+    /// empty one for a new state), so its height is not final.
+    ///
+    /// Only large full replacements are parsed in the background; small ones
+    /// and appends are parsed at once and never count. It is set as soon as
+    /// [`Self::set_text`] returns, so a host can check it in the same frame.
+    /// A failed parse does not count either: the view then shows the error,
+    /// and its height is final.
+    pub fn is_parsing(&self) -> bool {
+        self.committed_revision < self.full_update_revision && self.parsed_error.is_none()
+    }
     /// Remove all range highlights.
     pub fn clear_range_highlights(&mut self, cx: &mut Context<Self>) {
         if self.range_highlights.take().is_some() {
@@ -922,6 +948,10 @@ impl TextViewState {
     }
 
     pub(super) fn reset_selection(&mut self) {
+        // A programmatic reset clears any selection the handler saw.
+        if self.reported_selection {
+            self.mark_selection_for_report();
+        }
         self.preserve_inline_selection = false;
         self.multi_click_selection = None;
         self.selected_text_override = None;
@@ -959,6 +989,8 @@ impl TextViewState {
         self.selected_text_override = None;
         self.select_all = true;
         self.is_selecting = false;
+        // Select-all settles at once.
+        self.mark_selection_for_report();
         self.auto_scroll.stop();
         self.selection_adapter.set_local_selection(true, cx);
         cx.notify();
@@ -986,6 +1018,8 @@ impl TextViewState {
         self.selected_text_override = Some(selected_text);
         self.select_all = false;
         self.is_selecting = false;
+        // Report the word or paragraph once it has painted.
+        self.mark_selection_for_report();
         self.auto_scroll.stop();
         self.selection_adapter.set_local_selection(true, cx);
         let click_count = match kind {
@@ -1093,6 +1127,65 @@ impl TextViewState {
 
     pub(crate) fn is_all_selected(&self) -> bool {
         self.select_all
+    }
+
+    // Attach or detach selection reporting with the handler.
+    pub(super) fn set_selection_reporting(&mut self, enabled: bool) {
+        let attached = enabled && !self.reports_selection;
+        self.reports_selection = enabled;
+        if attached {
+            // Report a selection made before the handler was attached.
+            self.mark_selection_for_report();
+        } else if !enabled {
+            self.selection_report_pending = false;
+            self.reported_selection = false;
+        }
+    }
+
+    // Queue a report for this view's next paint.
+    pub(super) fn mark_selection_for_report(&mut self) {
+        self.selection_report_pending = self.reports_selection;
+    }
+
+    /// The settled selection to report, once painting has resolved it
+    /// (a double or triple click is only turned into a range while its text
+    /// paints). `None` when there is nothing new to report, `Some(None)` when
+    /// a reported selection was cleared.
+    pub(super) fn take_selection_report(
+        &mut self,
+        cx: &App,
+    ) -> Option<Option<super::text_view::TextViewSelection>> {
+        if !std::mem::take(&mut self.selection_report_pending) {
+            return None;
+        }
+        let selection = if self.selectable && !self.is_selecting {
+            let copied = self.selection_adapter.selected_text(self, cx);
+            let text = copied.trim();
+            (!text.is_empty()).then(|| super::text_view::TextViewSelection {
+                text: text.to_owned(),
+                // A large replacement can still be parsing while the old
+                // document is visible. Its offsets belong to the old source.
+                source_range: if self.committed_revision >= self.full_update_revision {
+                    self.selected_source_range()
+                } else {
+                    None
+                },
+                position: if self.select_all {
+                    None
+                } else {
+                    self.selection_points(cx)
+                        .map(|(_, cursor)| cursor)
+                        .or_else(|| self.multi_click_selection().map(|click| click.pos))
+                },
+            })
+        } else {
+            None
+        };
+        if selection.is_none() && !self.reported_selection {
+            return None;
+        }
+        self.reported_selection = selection.is_some();
+        Some(selection)
     }
 
     pub(crate) fn multi_click_selection(&self) -> Option<TextViewMultiClickSelection> {

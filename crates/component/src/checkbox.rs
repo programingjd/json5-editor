@@ -250,12 +250,20 @@ impl RenderOnce for Checkbox {
         };
         let filled = state != CheckboxState::Unchecked;
         let has_content = self.label.is_some() || !self.children.is_empty();
-        let indicator_size = rems(match self.size {
-            Size::XSmall => 0.75,
-            Size::Small => 0.875,
-            Size::Large => 1.125,
-            _ => 1.,
-        });
+        // The indicator and the label text come from different ladders: at
+        // Medium a 1rem indicator sits beside 0.875rem text. Center the
+        // indicator on the label's first 1.25em line from both sizes instead
+        // of assuming the indicator is one em of text.
+        let (indicator_rem, label_rem) = match self.size {
+            Size::XSmall => (0.75, 0.75),
+            Size::Small => (0.875, 0.875),
+            Size::Medium => (1., 0.875),
+            Size::Large => (1.125, 1.),
+            // A custom size sets no text size, so keep its previous gap.
+            Size::Size(_) => (1., 1.),
+        };
+        let indicator_size = rems(indicator_rem);
+        let indicator_offset = rems(((label_rem * 1.25 - indicator_rem) * 0.5).max(0.));
 
         let base = self.base;
         let children = self.children;
@@ -333,7 +341,7 @@ impl RenderOnce for Checkbox {
                     .size(indicator_size)
                     // Center on the first 1.25em line, including when the label wraps.
                     .when(has_content && !center_label, |this| {
-                        this.mt(indicator_size * 0.125)
+                        this.mt(indicator_offset)
                     })
                     .flex_shrink_0()
                     .border_1()

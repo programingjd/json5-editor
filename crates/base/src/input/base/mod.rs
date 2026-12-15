@@ -111,6 +111,7 @@ pub struct InputBase {
     children: Vec<AnyElement>,
     focused: bool,
     disabled: bool,
+    has_semantic_owner: bool,
     role: crate::RoleOverride,
 }
 
@@ -123,6 +124,7 @@ impl InputBase {
             children: Vec::new(),
             focused: false,
             disabled: false,
+            has_semantic_owner: false,
             role: crate::RoleOverride::Implicit,
         }
     }
@@ -141,22 +143,44 @@ impl InputBase {
         self
     }
 
-    /// Exposes an editor's native semantics through this frame's component ID.
+    /// Delegates input accessibility semantics to an inner editor and exposes
+    /// those semantics through this frame's component ID.
+    ///
+    /// Because the inner editor already owns the native text accessibility
+    /// node, setting a semantic owner downgrades an implicit role on this frame
+    /// to presentational (no native accessibility node) so assistive technology
+    /// does not see a duplicate outer `Role::TextInput`. An explicit
+    /// [`Self::role`] override still takes precedence regardless of call order.
     ///
     /// `editor` must identify the input, textarea or editor state rendered below
     /// this frame, without intervening element IDs. Anonymous layout wrappers
-    /// are allowed. ID queries retain the frame's path, bounds and visibility.
-    /// Role, label, value, checked/indeterminate, selected, expanded, disabled
-    /// and focus facts come from the editor's existing native node and observed
-    /// focus scope, not independently focusable addon controls. Native snapshot
-    /// enumeration is unchanged, so role/label queries do not duplicate editors.
+    /// are allowed. With `test-support`, ID queries retain the frame's path,
+    /// bounds and visibility, while role, label, value, checked/indeterminate,
+    /// selected, expanded, disabled and focus facts come from the editor's
+    /// existing native node and observed focus scope, not independently
+    /// focusable addon controls. Native snapshot enumeration is unchanged, so
+    /// role/label queries do not duplicate editors.
     ///
-    /// This only declares an observation relationship with `test-support`; it
-    /// never adds a native accessibility node or registers a focus handle. The
-    /// relationship follows the frame's GPUI element-state lifetime.
-    pub fn semantic_owner(self, editor: gpui::EntityId) -> Self {
-        let _ = editor;
-        self
+    /// Calling this method never adds a native accessibility node or registers
+    /// a focus handle. The `test-support` observation relationship follows the
+    /// frame's GPUI element-state lifetime.
+    pub fn semantic_owner(mut self, editor: gpui::EntityId) -> Self {
+        self.has_semantic_owner = true;
+        #[cfg(feature = "test-support")]
+        {
+            Self {
+                base: self.base.semantic_owner([
+                    ElementId::View(editor),
+                    super::state::EDITOR_ELEMENT_ID.into(),
+                ]),
+                ..self
+            }
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            let _ = editor;
+            self
+        }
     }
 
     pub fn styles(mut self, build: impl FnOnce(InputStyles) -> InputStyles) -> Self {
@@ -167,6 +191,13 @@ impl InputBase {
     pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
         self.base = self.base.aria_label(label.into());
         self
+    }
+
+    fn resolved_role(&self) -> Option<Role> {
+        match self.role {
+            crate::RoleOverride::Implicit if self.has_semantic_owner => None,
+            role => role.resolve(|| Role::TextInput),
+        }
     }
 
     fn resolved_style(&self) -> StyleRefinement {
@@ -230,10 +261,9 @@ impl StatefulInteractiveElement for InputBase {}
 impl RenderOnce for InputBase {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let style = self.resolved_style();
+        let role = self.resolved_role();
         self.base
-            .when_some(self.role.resolve(|| Role::TextInput), |this, role| {
-                this.role(role)
-            })
+            .when_some(role, |this, role| this.role(role))
             .children(self.children)
             .refine_style(&style)
             .a11y_disabled(self.disabled)

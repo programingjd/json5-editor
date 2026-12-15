@@ -1400,6 +1400,7 @@ fn install_prepared_document(
                     }
                     state.apply_highlighter_fold_candidates(snapshot.folds.clone(), cx);
                     state.set_readonly(false, cx);
+                    state.set_temporarily_readonly(false, cx);
                     installed = true;
                 });
                 if installed {

@@ -328,7 +328,6 @@ impl Element for Popover {
                 });
             }
         });
-
         // Mouse out of trigger + popover bounds
         let editor = self.editor.clone();
         let trigger_bounds = self.trigger_bounds(cx).unwrap_or(bounds);

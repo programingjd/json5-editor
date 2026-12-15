@@ -279,7 +279,21 @@ impl RenderOnce for NumberInput {
             })
         });
         self.state.update(cx, |state, _| state.ensure_number_mask());
-        let value = self.state.read(cx).value().parse::<f64>().ok();
+        // A step computed from the value has no single size to report, and a
+        // step that cannot move the value is not reported either.
+        let (value, min, max, step) = {
+            let state = self.state.read(cx);
+            let step = match &state.number_step {
+                Some(NumberStep::Fixed(step)) if step.is_finite() && *step > 0. => Some(*step),
+                _ => None,
+            };
+            (
+                state.value().parse::<f64>().ok(),
+                state.number_min,
+                state.number_max,
+                step,
+            )
+        };
         // A step button that cannot move the value is disabled, so it does not
         // look pressable at the `min`/`max` bound.
         let (decrement_disabled, increment_disabled) = {
@@ -384,6 +398,9 @@ impl RenderOnce for NumberInput {
                 this.aria_label(label)
             })
             .when_some(value, |this, value| this.aria_numeric_value(value))
+            .when_some(min, |this, min| this.aria_min_numeric_value(min))
+            .when_some(max, |this, max| this.aria_max_numeric_value(max))
+            .when_some(step, |this, step| this.aria_numeric_value_step(step))
             .key_context(CONTEXT)
             .on_action({
                 let on_step = on_step.clone();

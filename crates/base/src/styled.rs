@@ -31,10 +31,12 @@ impl From<Option<Role>> for RoleOverride {
     }
 }
 
+#[track_caller]
 pub fn h_flex() -> Div {
     div().h_flex()
 }
 
+#[track_caller]
 pub fn v_flex() -> Div {
     div().v_flex()
 }

@@ -6,6 +6,10 @@
 
 Fixed deleting collapsed sections
 
+Fixed Undo/Redo for Indent, Convert to JSON, and Repair actions
+
+Merged upstream GPUI Kit fixes and improvements from 0.13.0 to 1.0.0
+
 ## Version 0.1.5
 
 ### Fixes
