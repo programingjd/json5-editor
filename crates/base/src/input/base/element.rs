@@ -2849,10 +2849,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                                 if fold.end_line <= fold.start_line {
                                     return false;
                                 }
-                                let hidden_start = state.text.line_start_offset(fold.start_line + 1);
                                 let hidden_end = closing_delimiter_end
                                     .unwrap_or_else(|| state.text.line_end_offset(fold.end_line));
-                                let opening_line_end = state.text.line_end_offset(fold.start_line);
                                 let opening_body_start =
                                     state.fold_source_boundaries(fold).after_open;
                                 state.selections.iter().any(|selection| {
@@ -2860,11 +2858,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                                     let end = selection.start.max(selection.end);
                                     start < end
                                         && start < hidden_end
-                                        && (end >= hidden_start
-                                            || (start < opening_line_end
-                                                && end > opening_body_start)
-                                            || (start <= opening_line_end
-                                                && end >= opening_line_end))
+                                        && end > opening_body_start
                                 })
                             })
                         } else {
@@ -3046,25 +3040,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                                 ),
                                 editor_background,
                             ));
-
-                            if let Some(fold) = self
-                                .state
-                                .read(cx)
-                                .display_map
-                                .folded_range_at(info.buffer_line)
-                            {
-                                let boundaries = self.state.read(cx).fold_source_boundaries(fold);
-                                fold_selection_targets.push(super::state::FoldSelectionTarget {
-                                    bounds: Bounds::new(
-                                        point(placeholder_x, placeholder_y),
-                                        size(width, line_height),
-                                    ),
-                                    midpoint_x: placeholder_x + width.half(),
-                                    before_offset: boundaries.after_open,
-                                    after_offset: boundaries.after_close,
-                                });
-                            }
                         }
+                        let folded_range = self
+                            .state
+                            .read(cx)
+                            .display_map
+                            .folded_range_at(info.buffer_line);
+                        let fold_boundaries = folded_range
+                            .map(|fold| self.state.read(cx).fold_source_boundaries(fold));
+                        let fold_line_end = folded_range
+                            .map(|fold| self.state.read(cx).text.line_end_offset(fold.end_line));
                         let state = self.state.clone();
                         let buffer_line = info.buffer_line;
                         let styles = &self.state.read(cx).editor_style.highlight_styles;
@@ -3129,25 +3114,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         );
 
                         let closing_x = placeholder_x + summary_size.width;
-                        let text_style = window.text_style();
-                        let closing_font_size = text_style.font_size.to_pixels(window.rem_size());
-                        let closing_run = TextRun {
-                            len: info.closing_text.len(),
-                            font: text_style.font(),
-                            color: normal_placeholder_fg,
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        };
-                        let closing_width = window
-                            .text_system()
-                            .shape_line(
-                                info.closing_text.clone(),
-                                closing_font_size,
-                                &[closing_run],
-                                None,
-                            )
-                            .width;
                         let closing_decoration = info.closing_delimiter_start.and_then(|offset| {
                             let state = self.state.read(cx);
                             if state.masked {
@@ -3181,17 +3147,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                             .child(info.closing_text.clone())
                             .on_mouse_down(MouseButton::Left, {
                                 let state = state.clone();
-                                let before = info.closing_delimiter_start.unwrap_or(0);
-                                let after = before + 1;
-                                let midpoint = closing_x + closing_width.half();
+                                let after = fold_boundaries
+                                    .map(|b| b.after_close)
+                                    .unwrap_or_else(|| {
+                                        info.closing_delimiter_start.unwrap_or(0) + 1
+                                    });
                                 move |event, window, cx| {
-                                    let offset = if event.position.x < midpoint {
-                                        before
-                                    } else {
-                                        after
-                                    };
                                     state.update(cx, |state, cx| {
-                                        state.on_mouse_down_at_offset(&event, offset, window, cx);
+                                        state.on_mouse_down_at_offset(&event, after, window, cx);
                                     });
                                     window.prevent_default();
                                     cx.stop_propagation();
@@ -3235,15 +3198,21 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         icon_layout.placeholders.push(summary_element);
                         icon_layout.placeholders.push(closing_element);
 
-                        if let (Some(closing_start), Some(closing_end)) = (
-                            info.closing_delimiter_start,
-                            info.closing_delimiter_start.map(|s| s + 1),
-                        ) {
+                        if let Some(boundaries) = fold_boundaries {
+                            fold_selection_targets.push(super::state::FoldSelectionTarget {
+                                bounds: Bounds::new(
+                                    point(placeholder_x, placeholder_y),
+                                    size(summary_size.width, line_height),
+                                ),
+                                midpoint_x: placeholder_x + summary_size.width.half(),
+                                before_offset: boundaries.before_open,
+                                after_offset: boundaries.after_close,
+                            });
                             fold_selection_targets.push(super::state::FoldSelectionTarget {
                                 bounds: Bounds::new(point(closing_x, placeholder_y), closing_size),
-                                midpoint_x: closing_x + closing_size.width.half(),
-                                before_offset: closing_start,
-                                after_offset: closing_end,
+                                midpoint_x: closing_x,
+                                before_offset: boundaries.after_close,
+                                after_offset: boundaries.after_close,
                             });
                         }
 
@@ -3319,6 +3288,27 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                             });
                             suffix_hitbox.prepaint_at(point(suffix_x, placeholder_y), window, cx);
                             icon_layout.placeholders.push(suffix_hitbox);
+                        } else if let (Some(boundaries), Some(line_end)) =
+                            (fold_boundaries, fold_line_end)
+                        {
+                            let after_close_x = closing_x + closing_size.width;
+                            let text_right = if last_layout.gutter_side.is_right() {
+                                viewport_right
+                            } else {
+                                bounds.right()
+                            };
+                            let remaining_width = (text_right - after_close_x).max(px(0.));
+                            if remaining_width > px(0.) {
+                                fold_selection_targets.push(super::state::FoldSelectionTarget {
+                                    bounds: Bounds::new(
+                                        point(after_close_x, placeholder_y),
+                                        size(remaining_width, line_height),
+                                    ),
+                                    midpoint_x: after_close_x,
+                                    before_offset: boundaries.after_close,
+                                    after_offset: line_end,
+                                });
+                            }
                         }
 
                         if info.newline_is_selected {

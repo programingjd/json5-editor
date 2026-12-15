@@ -2117,7 +2117,15 @@ impl<M: InputModeKind> InputBaseState<M> {
             .rfind(|(_, s)| !s.trim_start().is_empty())
             .map(|(i, _)| i)
             .unwrap_or(0);
-        self.token_boundary(target, Bias::Left)
+        let target = self.token_boundary(target, Bias::Left);
+        let line = self.text.offset_to_point(target).row;
+        if let Some(fold) = self.display_map.fold_covering_line(line) {
+            let boundaries = self.fold_source_boundaries(fold);
+            if target > boundaries.before_open && target < boundaries.after_close {
+                return boundaries.before_open;
+            }
+        }
+        target
     }
 
     /// Return the next end offset of the word after `offset`.
@@ -2134,7 +2142,15 @@ impl<M: InputModeKind> InputBaseState<M> {
             .find(|(_, s)| !s.trim_start().is_empty())
             .map(|(i, s)| offset + i + s.len())
             .unwrap_or(self.text.len());
-        self.token_boundary(target, Bias::Right)
+        let target = self.token_boundary(target, Bias::Right);
+        let line = self.text.offset_to_point(target).row;
+        if let Some(fold) = self.display_map.fold_covering_line(line) {
+            let boundaries = self.fold_source_boundaries(fold);
+            if target > boundaries.before_open && target < boundaries.after_close {
+                return boundaries.after_close;
+            }
+        }
+        target
     }
 
     /// Get start of line byte offset for the given `offset`.
@@ -3054,7 +3070,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         self.selecting = true;
         let (offset, line_end_affinity, columns_past_line_end) =
-            self.resolve_mouse_position(event.position);
+            self.resolve_selection_mouse_position(event.position);
 
 
         // Triple click to select line
@@ -3131,6 +3147,12 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.selected_word_range = None;
         self.column_select_start = None;
         self.selecting = true;
+
+        if event.click_count >= 3 {
+            self.select_line(offset, window, cx);
+            self.focus(window, cx);
+            return;
+        }
 
         if event.modifiers.shift {
             self.select_to(offset, cx);
@@ -4122,9 +4144,20 @@ impl<M: InputModeKind> InputBaseState<M> {
             if let Some((local_index, line_end_affinity)) =
                 line_layout.closest_index_for_position(pos, last_layout)
             {
+                let mut offset = self.resolve_index(line_start_offset + local_index);
+                let mut affinity = line_end_affinity;
+                if !self.masked
+                    && let Some(fold) = self.display_map.folded_range_at(buffer_line)
+                {
+                    let boundaries = self.fold_source_boundaries(fold);
+                    if offset > boundaries.before_open {
+                        offset = boundaries.before_open;
+                        affinity = false;
+                    }
+                }
                 return (
-                    self.resolve_index(line_start_offset + local_index),
-                    line_end_affinity,
+                    offset,
+                    affinity,
                     line_layout.columns_past_line_end(pos, last_layout),
                 );
             } else if pos.y < px(0.) {
@@ -4609,10 +4642,21 @@ impl<M: InputModeKind> InputBaseState<M> {
             } else {
                 target.after_offset
             };
-            (offset, false, 0)
-        } else {
-            self.resolve_mouse_position(position)
+            return (offset, false, 0);
         }
+        if let Some(target) = self
+            .fold_selection_targets
+            .iter()
+            .filter(|target| {
+                position.y >= target.bounds.top()
+                    && position.y < target.bounds.bottom()
+                    && position.x >= target.bounds.right()
+            })
+            .max_by(|a, b| f32::from(a.bounds.right()).total_cmp(&f32::from(b.bounds.right())))
+        {
+            return (target.after_offset, false, 0);
+        }
+        self.resolve_mouse_position(position)
     }
 
     /// Normalize the inserted text before applying it to the input.

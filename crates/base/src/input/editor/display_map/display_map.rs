@@ -462,10 +462,20 @@ impl DisplayMap {
             return;
         }
 
-        let edit_start_line = old_text.offset_to_point(range.start).row;
-        let edit_end_line = old_text.offset_to_point(range.end.min(old_text.len())).row;
+        let start_point = old_text.offset_to_point(range.start);
+        let end_point = old_text.offset_to_point(range.end.min(old_text.len()));
+        let edit_start_line = start_point.row;
+        let edit_end_line = if start_point.column == 0
+            && end_point.column == 0
+            && end_point.row > start_point.row
+            && (new_text.is_empty() || new_text.ends_with('\n'))
+        {
+            end_point.row - 1
+        } else {
+            end_point.row
+        };
 
-        let old_lines_in_range = edit_end_line.saturating_sub(edit_start_line);
+        let old_lines_in_range = end_point.row.saturating_sub(edit_start_line);
         let new_lines_in_range = new_text.as_bytes().iter().filter(|&&b| b == b'\n').count();
         let line_delta = new_lines_in_range as isize - old_lines_in_range as isize;
 

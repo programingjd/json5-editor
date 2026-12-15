@@ -368,14 +368,18 @@ impl FoldMap {
             self.version = self.version.wrapping_add(1);
         }
         if line_delta != 0 {
-            for fold in &mut self.folded {
+            self.folded.retain_mut(|fold| {
                 if fold.start_line > edit_end_line {
                     fold.start_line = (fold.start_line as isize + line_delta).max(0) as usize;
                     fold.end_line = (fold.end_line as isize + line_delta).max(0) as usize;
+                    true
                 } else if fold.end_line >= edit_start_line {
                     fold.end_line = (fold.end_line as isize + line_delta).max(0) as usize;
+                    fold.end_line > fold.start_line
+                } else {
+                    true
                 }
-            }
+            });
         }
 
         // Adjust candidates the same way

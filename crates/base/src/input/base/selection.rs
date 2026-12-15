@@ -25,9 +25,16 @@ impl<M: InputModeKind> InputBaseState<M> {
         let range = if self.masked {
             0..self.text.len()
         } else {
-            let Some(range) = TextSelector::word_range(&self.text, offset) else {
+            let Some(mut range) = TextSelector::word_range(&self.text, offset) else {
                 return;
             };
+            let row = self.text.offset_to_point(range.start).row;
+            if let Some(fold) = self.display_map.fold_covering_line(row) {
+                let boundaries = self.fold_source_boundaries(fold);
+                if range.start == boundaries.before_open && range.end == boundaries.after_open {
+                    range.end = boundaries.after_close;
+                }
+            }
             range
         };
 
@@ -50,7 +57,16 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     pub(super) fn select_line(&mut self, offset: usize, _: &mut Window, cx: &mut Context<Self>) {
-        let range = TextSelector::line_range(&self.text, offset);
+        let range = {
+            let clipped = self.text.clip_offset(offset, Bias::Left);
+            let row = self.text.offset_to_point(clipped).row;
+            if let Some(fold) = self.display_map.fold_covering_line(row) {
+                self.text.line_start_offset(fold.start_line)
+                    ..self.text.line_end_offset(fold.end_line)
+            } else {
+                TextSelector::line_range(&self.text, clipped)
+            }
+        };
         self.undo_manager.break_transaction_coalescing();
         self.selections.remove_all_but_active();
         self.set_selection(range.start, range.end);

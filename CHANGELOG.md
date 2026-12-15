@@ -1,5 +1,11 @@
 # Changelog
 
+## Version 0.1.6
+
+### Fixes
+
+Fixed deleting collapsed sections
+
 ## Version 0.1.5
 
 ### Fixes
