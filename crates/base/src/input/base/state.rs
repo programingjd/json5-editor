@@ -194,7 +194,10 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("backspace", Backspace, Some(CONTEXT)),
         KeyBinding::new("shift-backspace", Backspace, Some(CONTEXT)),
         KeyBinding::new("delete", Delete, Some(CONTEXT)),
-        KeyBinding::new("shift-delete", Delete, Some(CONTEXT)),
+        // Windows/Linux convention: Shift+Delete cuts, Ctrl+Insert copies and Shift+Insert pastes.
+        KeyBinding::new("shift-delete", Cut, Some(CONTEXT)),
+        KeyBinding::new("ctrl-insert", Copy, Some(CONTEXT)),
+        KeyBinding::new("shift-insert", Paste, Some(CONTEXT)),
         KeyBinding::new("ctrl-backspace", DeleteToPreviousWordStart, Some(CONTEXT)),
         KeyBinding::new("ctrl-delete", DeleteToNextWordEnd, Some(CONTEXT)),
         KeyBinding::new(
@@ -416,9 +419,6 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) replaceable: bool,
     pub(super) soft_wrap: bool,
     pub(super) wrapping_indent: WrappingIndent,
-    pub(super) pending_rewrap: Option<(Option<Pixels>, WrappingIndent)>,
-    pub(super) rewrap_epoch: u64,
-    pub(super) rewrap_task: Option<gpui::Task<()>>,
     /// When false, Tab inserts a literal tab instead of indenting.
     pub(super) indent_with_tab: bool,
     pub(super) scroll_beyond_last_line: Option<usize>,
@@ -497,6 +497,8 @@ pub struct InputBaseState<M: InputModeKind> {
     /// Authoritative `f64` vertical scroll offset (`<= 0.0`) to preserve precision past `2^24` px.
     pub(crate) scroll_y_f64: f64,
     pub(crate) deferred_scroll_y_f64: Option<f64>,
+    /// The offset the deferred scroll brings into view, if it was made for one.
+    pub(super) deferred_reveal: Option<usize>,
     pub(crate) last_synced_handle_y: Cell<Pixels>,
     /// Authoritative `f64` scrollable height in pixels.
     pub(crate) scroll_height_f64: f64,
@@ -582,6 +584,8 @@ pub(super) struct FoldSelectionTarget {
     pub(super) midpoint_x: Pixels,
     pub(super) before_offset: usize,
     pub(super) after_offset: usize,
+    /// Where a caret at `after_offset` is drawn.
+    pub(super) after_x: Pixels,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -796,6 +800,12 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Text edits use the cached wrapping parameters. Layout refreshes the
     /// cache after width or font changes; consume that count on a subsequent
     /// render, or use [`Self::prewrap`] to prepare it before the first layout.
+    ///
+    /// After a wrap width change, layout wraps the lines on screen at once and
+    /// the others over the next frames. Until a line is wrapped, it keeps its
+    /// old rows, so the counts can change on the frames that follow, each
+    /// time with a new [`DisplayMap::version`]. An auto-grow input wraps every
+    /// line at once.
     ///
     /// The map covers the whole buffer, including lines outside the viewport,
     /// and the state owns all updates. Use [`DisplayMap::version`] to
@@ -1039,9 +1049,6 @@ impl<M: InputModeKind> InputBaseState<M> {
             replaceable: true,
             soft_wrap: true,
             wrapping_indent: WrappingIndent::default(),
-            pending_rewrap: None,
-            rewrap_epoch: 0,
-            rewrap_task: None,
             indent_with_tab: true,
             scroll_beyond_last_line: None,
             cursor_surrounding_lines: None,
@@ -1104,6 +1111,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             scroll_size: gpui::size(px(0.), px(0.)),
             scroll_y_f64: 0.0,
             deferred_scroll_y_f64: None,
+            deferred_reveal: None,
             last_synced_handle_y: Cell::new(px(0.)),
             scroll_height_f64: 0.0,
             editor_scrollbar_snapshot: Cell::new(None),
@@ -1177,6 +1185,27 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub fn undo_group_interval(mut self, interval: Duration) -> Self {
         self.undo_manager.set_group_interval(interval);
         self
+    }
+
+    /// Start an undo group: edits made until the matching [`end_undo_group`], typing and
+    /// IME commits included, undo and redo as one step.
+    ///
+    /// A group can stay open across key events and cursor moves, which is what a modal
+    /// editing layer needs for an insert session. Calls nest and only the outermost pair
+    /// makes the step. Undo restores the selections from when the group opened and redo
+    /// those from when it closed. Undo and redo close an open group first, and a later
+    /// `end_undo_group` with nothing open does nothing.
+    ///
+    /// [`end_undo_group`]: Self::end_undo_group
+    pub fn begin_undo_group(&mut self) {
+        let selections = self.selections.iter().copied().collect();
+        self.undo_manager.begin_group(selections);
+    }
+
+    /// End the group started by the matching [`begin_undo_group`](Self::begin_undo_group).
+    pub fn end_undo_group(&mut self) {
+        let selections = self.selections.iter().copied().collect();
+        self.undo_manager.end_group(selections);
     }
 
     /// Set placeholder
@@ -1412,7 +1441,14 @@ impl<M: InputModeKind> InputBaseState<M> {
 
             y_offset += line.size(line_height).height + spacer_below;
         }
-        (0, 0, None)
+        // The line may be hidden, with the offset drawn after a collapsed range.
+        let position = self
+            .fold_selection_targets
+            .iter()
+            .find(|target| target.after_offset == offset)
+            .zip(self.last_bounds)
+            .map(|(target, bounds)| point(target.after_x, target.bounds.top()) - bounds.origin);
+        (0, 0, position)
     }
 
     /// Set the value of the input field: plain text, or [`InputContent`] to
@@ -1481,12 +1517,10 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub(super) fn with_edits_allowed(&mut self, f: impl FnOnce(&mut Self)) {
         let (was_disabled, was_readonly, was_temporarily_readonly) =
             (self.disabled, self.readonly, self.temporarily_readonly);
-        let rewrap = self.pending_rewrap.take();
         (self.disabled, self.readonly, self.temporarily_readonly) = (false, false, false);
         f(self);
         (self.disabled, self.readonly, self.temporarily_readonly) =
             (was_disabled, was_readonly, was_temporarily_readonly);
-        self.pending_rewrap = rewrap;
     }
 
     pub fn append_text(
@@ -1601,10 +1635,9 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.scroll_handle.set_offset(point(px(0.), px(0.)));
         self.scroll_y_f64 = 0.0;
         self.last_synced_handle_y.set(px(0.));
-        if self.is_single_line() {
-            self.deferred_scroll_offset = Some(point(px(0.), px(0.)));
-            self.deferred_scroll_y_f64 = Some(0.0);
-        }
+        self.deferred_scroll_offset = self.is_single_line().then(Point::default);
+        self.deferred_scroll_y_f64 = self.is_single_line().then_some(0.0);
+        self.deferred_reveal = None;
     }
 
     /// Set with disabled mode.
@@ -1693,7 +1726,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// This is false when the input is `disabled` or `readonly`, the programmatic
     /// APIs (e.g.: [`Self::set_value`], [`Self::insert`]) are not limited by this.
     pub(super) fn is_temporarily_readonly(&self) -> bool {
-        self.temporarily_readonly || self.is_rewrapping() || self.is_replaying_history_async()
+        self.temporarily_readonly || self.is_replaying_history_async()
     }
 
     pub fn is_editable(&self) -> bool {
@@ -3140,7 +3173,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         self.selecting = true;
         let (offset, line_end_affinity, columns_past_line_end) =
-            self.resolve_selection_mouse_position(event.position);
+            self.resolve_mouse_position(event.position);
 
 
         // Triple click to select line
@@ -3553,6 +3586,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         scroll_offset.y = px(target_y_f64 as f32);
         self.deferred_scroll_offset = Some(scroll_offset);
         self.deferred_scroll_y_f64 = Some(target_y_f64);
+        self.deferred_reveal = Some(offset);
         cx.notify();
     }
 
@@ -3594,21 +3628,10 @@ impl<M: InputModeKind> InputBaseState<M> {
                         continue;
                     }
 
-                    let closing_line_start = self.text.line_start_offset(fold.end_line);
-                    let closing_line = self.text.slice_line(fold.end_line).to_string();
-                    let leading_len = closing_line.len() - closing_line.trim_start().len();
-                    let trimmed = &closing_line[leading_len..];
-                    let delimiter_len = trimmed
-                        .chars()
-                        .next()
-                        .filter(|ch| matches!(ch, '}' | ']'))
-                        .map(char::len_utf8)
-                        .unwrap_or(trimmed.len());
-                    let delimiter_end = closing_line_start + leading_len + delimiter_len;
                     let represented_end = if sel.reversed {
                         self.text.line_end_offset(fold.end_line)
                     } else {
-                        delimiter_end
+                        self.fold_source_boundaries(*fold).after_close
                     };
                     copy_end = copy_end.max(represented_end);
                 }
@@ -3617,9 +3640,17 @@ impl<M: InputModeKind> InputBaseState<M> {
             })
             .collect()
     }
-    pub(super) fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selections.iter().all(|sel| sel.is_empty()) {
-            // Nothing selected here: let Root copy the window's text selection.
+    /// Whether text is selected in the diagnostic popover, which leaves the focus here.
+    fn popover_text_selected(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.diagnostic_popover.is_some() && crate::TextSelection::has_selection(window, cx)
+    }
+
+    pub(super) fn copy(&mut self, _: &Copy, window: &mut Window, cx: &mut Context<Self>) {
+        if self.popover_text_selected(window, cx)
+            || self.selections.iter().all(|sel| sel.is_empty())
+        {
+            // Nothing selected here, or the selection is in the diagnostic
+            // popover: let Root copy the window's text selection.
             cx.propagate();
             return;
         }
@@ -3633,11 +3664,20 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     pub(super) fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.popover_text_selected(window, cx) {
+            // Read-only text: only copy it, and keep the selection in the editor.
+            let text = crate::TextSelection::selected_text(window, cx);
+            cx.write_to_clipboard(ClipboardItem::new_string(text.trim().to_owned()));
+            return;
+        }
         if !self.is_copyable() {
             return;
         }
 
         let texts = self.selected_texts();
+        if texts.is_empty() {
+            return;
+        }
 
         cx.write_to_clipboard(ClipboardItem::new_string(texts.join("\n")));
 
@@ -3663,7 +3703,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         let epoch = self.begin_paste_request();
         cx.spawn_in(window, async move |this, cx| match read.await {
             Ok(Some(clipboard)) => {
-                this.update_in(cx, |this, window, cx| {
+                crate::input::update_in_task_window(&this, cx, |this, window, cx| {
                     // The read can sit behind a permission prompt for as
                     // long as the user likes. If they edited, moved the
                     // caret, started a newer paste or left the input
@@ -3912,6 +3952,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.center_cursor_on_next_layout = false;
         self.deferred_scroll_offset = Some(offset);
         self.deferred_scroll_y_f64 = Some(f64::from(f32::from(offset.y)));
+        self.deferred_reveal = None;
         cx.notify();
     }
 
@@ -3933,6 +3974,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             .map_or_else(|| self.scroll_handle.offset().x, |offset| offset.x);
         self.deferred_scroll_offset = Some(point(x, px(y as f32)));
         self.deferred_scroll_y_f64 = Some(y);
+        self.deferred_reveal = None;
         cx.notify();
     }
 
@@ -4143,6 +4185,26 @@ impl<M: InputModeKind> InputBaseState<M> {
         (offset, line_end_affinity)
     }
 
+    /// The targets of the collapsed range on the row at `position` that start at or before it,
+    /// from left to right: its summary, its closing delimiter and the text after that.
+    fn fold_targets_before(
+        &self,
+        position: Point<Pixels>,
+    ) -> impl DoubleEndedIterator<Item = &FoldSelectionTarget> {
+        self.fold_selection_targets.iter().filter(move |target| {
+            position.y >= target.bounds.top()
+                && position.y < target.bounds.bottom()
+                && position.x >= target.bounds.left()
+        })
+    }
+
+    /// The start of the collapsed range at `position`, or to the left of it on that row.
+    pub(super) fn collapsed_range_start_at(&self, position: Point<Pixels>) -> Option<usize> {
+        self.fold_targets_before(position)
+            .next()
+            .map(|summary| summary.before_offset)
+    }
+
     /// Resolve a mouse position to a text offset, the caret affinity to use for it, and
     /// how many columns the pointer sits past the end of that row.
     ///
@@ -4160,6 +4222,16 @@ impl<M: InputModeKind> InputBaseState<M> {
         else {
             return (0, false, 0);
         };
+
+        // A collapsed range is one unit: its placeholder is either before or after it.
+        if let Some(target) = self.fold_targets_before(position).next_back() {
+            let offset = if position.x < target.midpoint_x {
+                target.before_offset
+            } else {
+                target.after_offset
+            };
+            return (offset, false, 0);
+        }
 
         let line_height = last_layout.line_height;
         let text_origin_x = last_layout.text_origin_x;
@@ -4256,10 +4328,18 @@ impl<M: InputModeKind> InputBaseState<M> {
             .zip(last_line_pos)
             .zip(last_layout.visible_line_byte_offsets.last())
             .map(|((line_layout, pos), line_start)| {
+                let folded = last_layout
+                    .visible_buffer_lines
+                    .last()
+                    .and_then(|&row| self.display_map.folded_range_at(row));
+                let end = folded.map_or_else(
+                    || self.resolve_index(line_start + line_layout.len()),
+                    |fold| self.text.line_end_offset(fold.end_line),
+                );
                 let last_row_top = (line_layout.size(line_height).height - line_height).max(px(0.));
                 let pos = point(pos.x, last_row_top);
                 (
-                    self.resolve_index(line_start + line_layout.len()),
+                    end,
                     false,
                     line_layout.columns_past_line_end(pos, last_layout),
                 )
@@ -4579,13 +4659,32 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     fn on_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_mouse_gesture(cx);
-        self.revealed_viewport = None;
+        // An input that is no longer drawn is blurred while the window's
+        // focus stays with it: an item scrolled out of a virtual list. It
+        // has been revealed already, and must not ask again when it is
+        // drawn again, or the list jumps back to it.
+        if !self.focus_handle.is_focused(window) {
+            self.revealed_viewport = None;
+        }
+        // Commit an in-progress IME composition. The marked text becomes
+        // plain text, so a field that lost focus stops reporting a preedit
+        // to the next input handler instead of leaving the composition
+        // pinned to it. Cancelling the platform composition itself is the
+        // platform layer's job.
+        if self.ime_marked_range.is_some() {
+            self.unmark_text(window, cx);
+        }
         if M::is_context_menu_open(self, cx) {
             return;
         }
         self.cancel_pending_paste(cx);
 
-        M::hide_context_menu(self, cx);
+        // The window also reports a blur when another application is activated.
+        // The input keeps the focus then, so a menu that was requested still
+        // opens, just as one that was already open stays.
+        if !self.focus_handle.is_focused(window) {
+            M::hide_context_menu(self, cx);
+        }
         self.undo_manager.break_transaction_coalescing();
 
         // NOTE: Do not cancel select, when blur.
@@ -4683,7 +4782,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         self.auto_scroll.last_drag_position = Some(event.position);
         let (offset, line_end_affinity, columns_past_line_end) =
-            self.resolve_selection_mouse_position(event.position);
+            self.resolve_mouse_position(event.position);
         if let Some(start) = self.column_select_start {
             let end = ColumnarPoint::new(offset, columns_past_line_end);
             self.build_columnar_selection(start, end, cx);
@@ -4699,7 +4798,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                 state.scroll_by_y_f64(f64::from(f32::from(delta)), cx);
                 if let Some(pos) = state.auto_scroll.last_drag_position {
                     let (offset, line_end_affinity, columns_past_line_end) =
-                        state.resolve_selection_mouse_position(pos);
+                        state.resolve_mouse_position(pos);
                     if let Some(start) = state.column_select_start {
                         let end = ColumnarPoint::new(offset, columns_past_line_end);
                         state.build_columnar_selection(start, end, cx);
@@ -4709,34 +4808,6 @@ impl<M: InputModeKind> InputBaseState<M> {
                 }
             });
         }
-    }
-
-    fn resolve_selection_mouse_position(&self, position: Point<Pixels>) -> (usize, bool, usize) {
-        if let Some(target) = self
-            .fold_selection_targets
-            .iter()
-            .find(|target| target.bounds.contains(&position))
-        {
-            let offset = if position.x < target.midpoint_x {
-                target.before_offset
-            } else {
-                target.after_offset
-            };
-            return (offset, false, 0);
-        }
-        if let Some(target) = self
-            .fold_selection_targets
-            .iter()
-            .filter(|target| {
-                position.y >= target.bounds.top()
-                    && position.y < target.bounds.bottom()
-                    && position.x >= target.bounds.right()
-            })
-            .max_by(|a, b| f32::from(a.bounds.right()).total_cmp(&f32::from(b.bounds.right())))
-        {
-            return (target.after_offset, false, 0);
-        }
-        self.resolve_mouse_position(position)
     }
 
     /// Normalize the inserted text before applying it to the input.
@@ -5220,7 +5291,10 @@ impl<M: InputModeKind> InputBaseState<M> {
                 .record_selections(selections_before, selections_after);
         }
 
-        self.ime_marked_range.take();
+        if self.ime_marked_range.take().is_some() {
+            // The edit ends the composition, and so the transaction it opened.
+            self.undo_manager.commit_transaction();
+        }
         self.update_preferred_column();
         self.dismiss_touch_selection(cx);
         if self.is_multi_line() {
@@ -5242,6 +5316,45 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.emit_change(cx);
         }
         cx.notify();
+    }
+
+    /// Apply an accepted completion and the edits that come with it, such as an
+    /// import at the top of the file, as one undo step.
+    ///
+    /// `additional` must not overlap `range`. Text it inserts right at the start
+    /// of `range` goes before the completed word. The cursor ends after the word.
+    pub(crate) fn replace_completion(
+        &mut self,
+        range: Range<usize>,
+        new_text: String,
+        additional: Vec<(Range<usize>, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_editable() {
+            return;
+        }
+        self.selections.remove_all_but_active();
+        let selection_before = *self.active_selection();
+        let mut cursor = range.start + new_text.len();
+        let mut edits = vec![(range.clone(), new_text)];
+        // The batch applies the first of several edits at one offset first, which
+        // leaves it after the others. The protocol wants them in the given order.
+        for (additional, text) in additional.into_iter().rev() {
+            if additional.start <= range.start {
+                cursor = cursor + text.len() - additional.len();
+            }
+            edits.push((additional, text));
+        }
+        self.replace_text_in_ranges(&edits, window, cx);
+
+        self.selections.remove_all_but_active();
+        self.set_cursor_to(cursor);
+        self.update_preferred_column();
+        self.undo_manager.record_selections(
+            vec![selection_before],
+            self.selections.iter().copied().collect(),
+        );
     }
 
     /// Replacing the whole text can change how many digits the line-number gutter shows, and so
@@ -5373,6 +5486,34 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         })
     }
 
+    /// Keep a large selection out of the platform's text mirror.
+    ///
+    /// The web platform copies the selection and its surroundings into a hidden
+    /// `<textarea>`, and laying out megabytes there blocks the page for seconds
+    /// after a select-all. Its end is enough: edits are imported relative to the
+    /// mirrored selection, so they still replace the whole one.
+    fn text_input_editable_range(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        const MAX_SELECTION_BYTES: usize = 16 * 1024;
+        const MIRRORED_BYTES: usize = 512;
+        let selection = self.selected_range();
+        if selection.len() <= MAX_SELECTION_BYTES {
+            return None;
+        }
+        let start = self
+            .text
+            .clip_offset(selection.end - MIRRORED_BYTES, Bias::Left);
+        // The platform compares texts to find an edit, and takes a typed character
+        // equal to the first selected one as unchanged. Start with a line break,
+        // which is never typed that way.
+        let tail = self.text.slice(start..selection.end).to_string();
+        let start = start + tail.find('\n').unwrap_or(0);
+        Some(self.offset_to_utf16(start)..self.offset_to_utf16(self.text.len()))
+    }
+
     /// The whole document's length in UTF-16 units.
     ///
     /// Platforms use this to learn that the handler has a document at all:
@@ -5430,7 +5571,11 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let had_marked_range = self.ime_marked_range.take().is_some();
-        self.undo_manager.commit_transaction();
+        // Only a composition has a transaction to close. Platforms also send this
+        // without one, and committing then would close a group the host opened.
+        if had_marked_range {
+            self.undo_manager.commit_transaction();
+        }
         // Unmarking keeps the preedit as committed text, which marked edits
         // never reported. Android keyboards compose every word and often end
         // with only this call (hiding the keyboard, moving the caret).

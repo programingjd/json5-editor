@@ -1,0 +1,44 @@
+[
+  {
+    "extension": "arcticicestudio.nord-visual-studio-code",
+    "version": "0.19.0",
+    "repository": "https://github.com/nordtheme/visual-studio-code",
+    "license": "MIT"
+  },
+  {
+    "extension": "akamud.vscode-theme-onedark",
+    "version": "2.3.0",
+    "repository": "https://github.com/akamud/vscode-theme-onedark",
+    "license": "MIT"
+  },
+  {
+    "extension": "GitHub.github-vscode-theme",
+    "version": "6.8.0",
+    "repository": "https://github.com/primer/github-vscode-theme",
+    "license": "MIT"
+  },
+  {
+    "extension": "dracula-theme.theme-dracula",
+    "version": "2.25.1",
+    "repository": "https://github.com/dracula/visual-studio-code",
+    "license": "MIT"
+  },
+  {
+    "extension": "IllegalStudio.nord-light-theme",
+    "version": "1.0.1",
+    "repository": "https://github.com/nord-light/vscode",
+    "license": "MIT"
+  },
+  {
+    "extension": "akamud.vscode-theme-onelight",
+    "version": "2.3.0",
+    "repository": "https://github.com/akamud/vscode-theme-onelight",
+    "license": "MIT"
+  },
+  {
+    "extension": "Mopsgamer.dracula-highlighting",
+    "version": "0.3.0",
+    "repository": "https://github.com/Mopsgamer/dracula-highlighting",
+    "license": "MIT"
+  }
+]

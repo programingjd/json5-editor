@@ -535,27 +535,6 @@ impl Input {
             })
     }
 
-    fn handle_accessibility_set_value(
-        state: &TextInputState,
-        data: Option<&gpui::accesskit::ActionData>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let Some(gpui::accesskit::ActionData::Value(value)) = data else {
-            return;
-        };
-        if !state.presentation(cx).is_editable() {
-            return;
-        }
-        state.replace_all(value.to_string(), window, cx);
-    }
-
-    fn handle_accessibility_focus(state: &TextInputState, window: &mut Window, cx: &mut App) {
-        if !state.presentation(cx).is_disabled() {
-            state.focus(window, cx);
-        }
-    }
-
     fn render_editor(
         input_state: TextInputState,
         gutter_style: GutterStyle,

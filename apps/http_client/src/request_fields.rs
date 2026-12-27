@@ -1712,7 +1712,7 @@ impl RequestFields {
         let muted = cx.theme().muted_foreground;
         let foreground = cx.theme().foreground;
         let placeholder = param_placeholder_color(cx);
-        let chevron = field_button_icon(CHEVRON_ICON, rems(0.75), muted, true);
+        let chevron = field_button_icon(CHEVRON_ICON, rems(0.75), muted, true, cx);
         let button = field_button("header-key-options", cx)
             .with_size(Size::Small)
             .cursor_pointer()
@@ -1801,7 +1801,7 @@ impl RequestFields {
         let owner = cx.weak_entity();
         let muted = cx.theme().muted_foreground;
         let placeholder = param_placeholder_color(cx);
-        let chevron = field_button_icon(CHEVRON_ICON, rems(0.75), muted, true);
+        let chevron = field_button_icon(CHEVRON_ICON, rems(0.75), muted, true, cx);
         let button = field_button("param-value-type", cx)
             .with_size(Size::Small)
             .cursor_pointer()

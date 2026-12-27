@@ -19,9 +19,9 @@ impl WrapMap {
         }
     }
 
-    pub(super) fn from_prepared(job: super::RewrapJob, prev_version: usize) -> Self {
+    pub(super) fn from_prepared(job: super::WrapJob, prev_version: usize) -> Self {
         let mut wrapper = job.into_wrapper();
-        wrapper.ensure_version_past(prev_version);
+        wrapper.set_version_past(prev_version);
         Self { wrapper }
     }
 
@@ -102,7 +102,7 @@ impl WrapMap {
             self.wrapper.set_default_text(changed_text);
             return;
         }
-        self.wrapper.update(changed_text, range, new_text, cx);
+        self.wrapper.update(changed_text, range, new_text.len(), cx);
     }
 
     /// Update text for a sorted, disjoint batch of `(pre_edit_range, inserted_len)` edits.
@@ -140,6 +140,26 @@ impl WrapMap {
         self.wrapper.set_wrap_width(wrap_width, cx)
     }
 
+    /// See [`TextWrapper::begin_wrap_width`].
+    pub(super) fn begin_wrap_width(&mut self, wrap_width: Option<Pixels>, cx: &mut App) {
+        self.wrapper.begin_wrap_width(wrap_width, cx);
+    }
+
+    /// See [`TextWrapper::wrap_rows`].
+    pub(super) fn wrap_rows(&mut self, rows: &[usize], cx: &mut App) {
+        self.wrapper.wrap_rows(rows, cx);
+    }
+
+    /// See [`TextWrapper::wrap_stale_rows`].
+    pub(super) fn wrap_stale_rows(
+        &mut self,
+        rows: Range<usize>,
+        deadline: web_time::Instant,
+        cx: &mut App,
+    ) -> usize {
+        self.wrapper.wrap_stale_rows(rows, deadline, cx)
+    }
+
     pub(super) fn set_wrapping_indent(
         &mut self,
         wrapping_indent: WrappingIndent,
@@ -167,20 +187,6 @@ impl WrapMap {
     pub(super) fn set_text(&mut self, text: &Rope, cx: &mut App) {
         self.wrapper.set_default_text(text);
         self.wrapper.prepare_if_need(text, cx);
-    }
-
-    pub(crate) fn begin_rewrap(
-        &self,
-        width: Option<Pixels>,
-        indent: WrappingIndent,
-    ) -> Option<super::RewrapJob> {
-        self.wrapper.begin_rewrap(width, indent)
-    }
-    pub(crate) fn rewrap_is_current(&self, job: &super::RewrapJob) -> bool {
-        self.wrapper.rewrap_is_current(job)
-    }
-    pub(crate) fn finish_rewrap(&mut self, job: super::RewrapJob) -> bool {
-        self.wrapper.finish_rewrap(job)
     }
 
     pub(crate) fn wrapper(&self) -> &TextWrapper {

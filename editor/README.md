@@ -30,13 +30,17 @@ input guards. Browser chrome, such as the address bar, owns its own shortcuts.
 
 The inline stylesheet in `index.html` selects `--color-scheme` through the
 system media query. Setting `data-color-scheme-override="light"` or `"dark"` on `<html>`
-overrides that variable. `src/initial-theme.js` restores the saved attribute
+overrides that variable. `data-dark-theme` and `data-light-theme` name the themes chosen
+in the Theme dialog. Its search finds themes in the Open VSX Registry
+(`src/theme-registry.js`), and its Import button accepts VS Code, JetBrains, Zed,
+TextMate and Base16 themes. `src/initial-theme.js` restores the saved attributes
 before first paint. It is emitted as a separate synchronous script because
 Manifest V3 forbids inline JavaScript. `src/color-scheme.js` persists toggle choices and reports
 the computed CSS result to GPUI; it does not use JavaScript media queries.
 The invisible CSS size signal keeps GPUI synchronized with system changes even
 while a manual override is active. Choosing the system scheme clears the
-attribute and saved override.
+attribute and saved override. `src/theme-controls.js` connects the Theme dialog to the
+page; the HTTP client uses it too.
 
 See the [project README](../README.md) for build commands. Existing worker and
 document-client tests live beside their implementation here; they are not run

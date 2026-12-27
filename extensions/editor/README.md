@@ -40,6 +40,11 @@ For Chromium, open `chrome://extensions` or `edge://extensions`, enable
 **Developer mode**, choose **Load unpacked**, and select `extensions/editor/dist/`
 from the repository root.
 
+You can also drop `chrome-extension-unpacked.zip` on that page. The `key` in
+`manifest.template.json` gives the Chromium extension a fixed ID, so loading a
+newer build from any folder or ZIP updates the installed one instead of adding a
+second copy. Do not change it: a different key is a different extension.
+
 For Firefox, open `about:debugging#/runtime/this-firefox`, choose **Load Temporary
 Add-on**, and select `extensions/editor/dist-firefox/manifest.json` from the
 repository root. Allow access to the endpoint's host if Firefox asks. Temporary add-ons are removed on browser

@@ -222,7 +222,6 @@ pub struct TextSelectionRegistration {
     document_order: u64,
     paint_order: bool,
     text_bounds: Vec<Bounds<Pixels>>,
-    self_scroll: bool,
     selection_edges: Option<(Bounds<Pixels>, Bounds<Pixels>)>,
     rendered: Option<WeakEntity<RenderedMarker>>,
 }
@@ -239,7 +238,6 @@ impl TextSelectionRegistration {
             document_order: 0,
             paint_order: false,
             text_bounds: Vec::new(),
-            self_scroll: false,
             selection_edges: None,
             rendered: None,
         }
@@ -280,15 +278,6 @@ impl TextSelectionRegistration {
             .is_some_and(|marker| marker.upgrade().is_some())
     }
 
-    /// Marks a participant that scrolls its own content in response to
-    /// [`TextSelectionEvent::AutoScroll`]. Drag auto-scroll then drives it
-    /// directly, measured against its own bounds, instead of synthesizing a
-    /// wheel event for the nearest scrollable ancestor.
-    pub(crate) fn with_self_scroll(mut self, self_scroll: bool) -> Self {
-        self.self_scroll = self_scroll;
-        self
-    }
-
     /// Sets the participant's content scroll offset.
     pub fn with_scroll_offset(mut self, scroll_offset: Point<Pixels>) -> Self {
         self.scroll_offset = scroll_offset;
@@ -307,9 +296,11 @@ impl TextSelectionRegistration {
         self
     }
 
-    /// Uses the order of the TextViews in a complete painted frame. A cached
-    /// view keeps that order while only some of its siblings paint again.
-    pub(crate) fn in_paint_order(mut self) -> Self {
+    /// Uses the order the participants registered in during a complete
+    /// painted frame, as the TextViews do, instead of a document order. A
+    /// cached view keeps that order while only some of its siblings paint
+    /// again. Register from `paint` so the order is the paint order.
+    pub fn in_paint_order(mut self) -> Self {
         self.paint_order = true;
         self
     }
@@ -375,15 +366,6 @@ pub struct TextSelectionRun {
     layout: TextLayout,
     /// The run's window-coordinate paint bounds.
     bounds: Bounds<Pixels>,
-    /// The boundary a triple-click drag snaps to in this run.
-    triple_click: TripleClickSelection,
-}
-
-#[derive(Clone, Copy)]
-enum TripleClickSelection {
-    LogicalLine,
-    Paragraph,
-    Row(Bounds<Pixels>),
 }
 
 impl TextSelectionRun {
@@ -394,23 +376,12 @@ impl TextSelectionRun {
             text: text.into(),
             layout,
             bounds,
-            triple_click: TripleClickSelection::LogicalLine,
         }
     }
 
     /// Sets the run's logical order within the participant.
     pub const fn with_document_order(mut self, document_order: u64) -> Self {
         self.document_order = document_order;
-        self
-    }
-
-    /// Uses TextView's triple-click boundary: the whole paragraph, or the
-    /// laid-out row when this run is one piece of an inline flow.
-    pub(crate) const fn with_paragraph(mut self, row: Option<Bounds<Pixels>>) -> Self {
-        self.triple_click = match row {
-            Some(row) => TripleClickSelection::Row(row),
-            None => TripleClickSelection::Paragraph,
-        };
         self
     }
 
@@ -1075,47 +1046,53 @@ pub(crate) fn rows_extent_for_lines(
     (top, last_row_top + row_height)
 }
 
-/// The top of the first laid-out row of `text_layout` and the bottom of its
-/// last one, each row `line_height` tall as a selection band test sees it.
-///
-/// Both ends are accumulated the way [`TextLayout::position_for_index`] places
-/// rows, so comparisons against them agree with a per-character walk to the
-/// bit. The last laid-out row may hold no character such a walk tests (a
-/// trailing empty line, or a row whose only character is placed at the end of
-/// the row before it); callers treat the extent as covering, never as exact.
-#[cfg(test)]
-pub(crate) fn text_rows_extent(text_layout: &TextLayout, line_height: Pixels) -> (Pixels, Pixels) {
-    let lines = text_layout.line_layouts();
-    rows_extent_for_lines(
-        &lines,
-        text_layout.bounds().top(),
-        text_layout.line_height(),
-        line_height,
-    )
-}
-
 /// The carets at the two ends of what `click_count` clicks at `position`
-/// select: the word under it for two, its line or paragraph for three.
+/// select: the word under it for two, its line or paragraph for three. A
+/// click beside the text, as past a line's end, in a block's padding or
+/// between paragraphs, selects the nearest word or line, as a browser does.
 fn carets_for_multi_click(
     runs: &[TextSelectionRun],
     position: Point<Pixels>,
     click_count: usize,
 ) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
-    let run = runs.iter().find(|run| run.bounds.contains(&position))?;
+    let distance = |run: &&TextSelectionRun| {
+        let gap = |at: Pixels, from: Pixels, to: Pixels| {
+            f32::from((from - at).max(at - to).max(Pixels::ZERO))
+        };
+        let bounds = run.bounds;
+        (
+            gap(position.y, bounds.top(), bounds.bottom()),
+            gap(position.x, bounds.left(), bounds.right()),
+        )
+    };
+    let run = runs
+        .iter()
+        .find(|run| run.bounds.contains(&position))
+        .or_else(|| {
+            runs.iter().min_by(|a, b| {
+                distance(a)
+                    .partial_cmp(&distance(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        })?;
     if run.text.len() != run.layout.len() {
         return None;
     }
-    let offset = match run.layout.index_for_position(position) {
-        Ok(offset) => offset,
-        // Beside a line, as after a short last one: three clicks still mean that line.
-        Err(nearest) if click_count >= 3 => nearest,
-        Err(_) => return None,
+    let bounds = run.bounds;
+    let inside = point(
+        position.x.clamp(bounds.left(), bounds.right()),
+        position
+            .y
+            .clamp(bounds.top(), (bounds.bottom() - px(1.)).max(bounds.top())),
+    );
+    let offset = match run.layout.index_for_position(inside) {
+        Ok(offset) if inside == position => offset,
+        Ok(offset) | Err(offset) => crate::text_boundary::offset_beside_text(&run.text, offset),
     };
     unit_carets(run, offset, click_count)
 }
 
-/// The carets at the two ends of the word (`click_count` 2) or the run's
-/// triple-click boundary (3 or more) at the byte `offset` of `run`.
+/// The carets at the two ends of the word (`click_count` 2) or the line (3 or more) at the byte `offset` of `run`.
 fn unit_carets(
     run: &TextSelectionRun,
     offset: usize,
@@ -1123,16 +1100,7 @@ fn unit_carets(
 ) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
     let range = match click_count {
         2 => word_range_at(&run.text, offset)?,
-        3.. => match run.triple_click {
-            TripleClickSelection::LogicalLine => line_range_at(&run.text, offset),
-            TripleClickSelection::Paragraph => 0..run.text.len(),
-            TripleClickSelection::Row(row) => {
-                return Some((
-                    caret_line_box(row.origin, row.size.height),
-                    caret_line_box(row.top_right(), row.size.height),
-                ));
-            }
-        },
+        3.. => line_range_at(&run.text, offset),
         _ => return None,
     };
     if range.is_empty() {
@@ -1155,8 +1123,6 @@ type ContentKeyResolver = Rc<dyn Fn(Point<Pixels>, &App) -> Option<TextSelection
 pub enum TextSelectionEvent {
     /// The participant's window-selection projection changed.
     SelectionChanged(Option<TextSelectionSnapshot>),
-    /// The active drag requests vertical auto-scroll, or `None` to stop.
-    AutoScroll(Option<Pixels>),
     /// Window selection cleared the participant's participant-local state.
     Cleared,
     /// The touch selection the participant takes part in changed: it
@@ -1341,10 +1307,6 @@ impl SelectableTextState {
         self.clear.clone()
     }
 
-    fn set_auto_scroll(&self, delta: Option<Pixels>, cx: &mut Context<Self>) {
-        cx.emit(TextSelectionEvent::AutoScroll(delta));
-    }
-
     fn focus(&self, window: &mut Window, cx: &mut App) {
         if let Some(callback) = self.on_focus.clone() {
             window.defer(cx, move |window, cx| callback(window, cx));
@@ -1388,63 +1350,6 @@ impl TextSelectionHandle {
     /// Returns the current geometry selection snapshot for this participant.
     pub fn snapshot(&self, cx: &App) -> Option<TextSelectionSnapshot> {
         self.0.read(cx).snapshot()
-    }
-
-    /// Records the anchor cell during prepaint, before any participant paints.
-    pub(crate) fn record_table_cell(&self, bounds: Bounds<Pixels>, cx: &App) {
-        let Some(state) = self.window_selection(cx) else {
-            return;
-        };
-        let state = state.read(cx);
-        if state.touch_select_all {
-            return;
-        }
-        let Some(snapshot) = self.snapshot(cx) else {
-            return;
-        };
-        if snapshot.anchor().entity_id() == Some(self.entity_id())
-            && snapshot
-                .window_points()
-                .is_some_and(|points| bounds.contains(&points.anchor()))
-        {
-            state
-                .table_cell_anchor
-                .set(Some((snapshot.anchor(), bounds)));
-        }
-    }
-
-    /// The current gesture's anchor cell, shared only by participants in its window.
-    pub(crate) fn table_cell_selection(&self, cx: &App) -> Option<Bounds<Pixels>> {
-        let state = self.window_selection(cx)?;
-        let state = state.read(cx);
-        if state.touch_select_all {
-            return None;
-        }
-        let (anchor, bounds) = state.table_cell_anchor.get()?;
-        (self.snapshot(cx)?.anchor() == anchor).then_some(bounds)
-    }
-
-    /// Retires an anchor projection when its participant replaces its content.
-    pub(crate) fn clear_table_cell_selection(&self, cx: &App) {
-        if let Some(state) = self.window_selection(cx) {
-            let state = state.read(cx);
-            if state
-                .table_cell_anchor
-                .get()
-                .is_some_and(|(endpoint, _)| endpoint.entity_id() == Some(self.entity_id()))
-            {
-                state.table_cell_anchor.set(None);
-            }
-        }
-    }
-
-    fn window_selection(&self, cx: &App) -> Option<Entity<WindowSelectionState>> {
-        self.0
-            .read(cx)
-            .window_selection
-            .borrow()
-            .as_ref()?
-            .upgrade()
     }
 
     /// Sets the fallback text copied while this participant participates.
@@ -1511,32 +1416,6 @@ impl TextSelectionHandle {
             .copy_item(0)
             .filter(|item| item.callback.is_none())
             .map(|item| item.fallback)
-    }
-
-    // Rich text renders its own selection; retain geometry only for word hit testing.
-    pub(crate) fn set_hit_test_runs(&self, runs: &[TextSelectionRun], cx: &mut App) {
-        *self.0.read(cx).runs.borrow_mut() = runs.to_vec();
-    }
-
-    /// Lets a drag from a double or triple click that this participant
-    /// selected for itself, from the caret `start` to the caret `end` in
-    /// window coordinates, extend the selection by the same unit through the
-    /// window selection, as a shift-click after it does.
-    pub(crate) fn hold_multi_click(
-        &self,
-        start: Bounds<Pixels>,
-        end: Bounds<Pixels>,
-        click_count: usize,
-        cx: &mut App,
-    ) {
-        let Some(state) = self.window_selection(cx) else {
-            return;
-        };
-        state.update(cx, |state, cx| {
-            if let Some(unit) = state.unit_of(&self.0, start, end, click_count, cx) {
-                state.hold_unit(unit, cx);
-            }
-        });
     }
 
     /// Subscribes to participant selection notifications.
@@ -1855,7 +1734,6 @@ struct WindowSelectionState {
     participants: RefCell<HashMap<EntityId, ParticipantRegistration>>,
     active_scope: TextSelectionScopeId,
     /// A prepaint projection owned by this window and reset with its selection.
-    table_cell_anchor: Cell<Option<(TextSelectionEndpoint, Bounds<Pixels>)>>,
     touch_select_all: bool,
     anchor: Option<SelectionEndpoint>,
     cursor: Option<SelectionEndpoint>,
@@ -1871,7 +1749,6 @@ struct WindowSelectionState {
     /// Participants given an updated snapshot while drawing. Their observers
     /// run after the frame, including adapters which registered after paint.
     draw_changed: RefCell<HashMap<EntityId, WeakEntity<SelectableTextState>>>,
-    refresh_held_cursor: Cell<bool>,
     touch_edges_moved: Cell<bool>,
     mouse_down_prepared: bool,
     mouse_lifecycle: Vec<Subscription>,
@@ -2154,7 +2031,6 @@ impl WindowSelectionState {
             || self.cursor.is_some()
             || self.pending_extension_anchor.is_some()
             || self.is_selecting
-            || self.refresh_held_cursor.get()
             || self.touch.active
     }
 
@@ -2168,17 +2044,6 @@ impl WindowSelectionState {
     ) {
         let mut participants = self.participants.borrow_mut();
         let previous = participants.get(&selection.entity_id());
-        if self.is_selecting
-            && registration.self_scroll
-            && self.anchor.as_ref().and_then(SelectionEndpoint::entity_id)
-                == Some(selection.entity_id())
-            && previous.is_some_and(|previous| {
-                previous.registration.scroll_offset != registration.scroll_offset
-                    || previous.registration.bounds != registration.bounds
-            })
-        {
-            self.refresh_held_cursor.set(true);
-        }
         // The handles sit on the painted ends; when those moved — a scroll, a
         // reflow, a select-all — whoever draws the handles needs to know.
         if self.touch.active
@@ -2251,7 +2116,7 @@ impl WindowSelectionState {
             self.anchor = None;
             self.cursor = None;
         }
-        self.stop_anchor_auto_scroll(cx);
+        self.auto_scroll.stop();
         self.publish_snapshots(cx);
     }
 
@@ -2263,9 +2128,8 @@ impl WindowSelectionState {
 
     fn clear_state(&mut self, cx: &mut App) -> Vec<ClearHandler> {
         self.draw_changed.get_mut().clear();
-        self.table_cell_anchor.set(None);
         self.touch_select_all = false;
-        self.stop_anchor_auto_scroll(cx);
+        self.auto_scroll.stop();
         self.anchor = None;
         self.cursor = None;
         self.pending_extension_anchor = None;
@@ -2384,10 +2248,9 @@ impl WindowSelectionState {
         let pending_extension_anchor = extend.then(|| self.anchor.clone()).flatten();
         let unit = extend.then(|| self.unit.take()).flatten();
         if !extend {
-            self.table_cell_anchor.set(None);
             self.touch_select_all = false;
         }
-        self.stop_anchor_auto_scroll(cx);
+        self.auto_scroll.stop();
         self.anchor = None;
         self.cursor = None;
         self.pending_extension_anchor = None;
@@ -2621,7 +2484,6 @@ impl WindowSelectionState {
                     .map(|resolver| (resolver, content_point)),
             }
         };
-        self.table_cell_anchor.set(None);
         self.touch_select_all = true;
         self.anchor = Some(to_endpoint(anchor));
         self.cursor = Some(to_endpoint(cursor));
@@ -2753,8 +2615,10 @@ impl WindowSelectionState {
         if GlobalState::is_text_selection_suppressed(cx) {
             return None;
         }
+        // Beside a participant's text, as on its blank space, the clicks
+        // still select its nearest word or line.
         let hit = self.endpoint(position, Some(window), None, cx);
-        if !hit.inside_text {
+        if !hit.inside {
             return None;
         }
         let participant = hit.participant?.upgrade()?;
@@ -2970,9 +2834,6 @@ impl WindowSelectionState {
                 self.cursor = Some(endpoint);
             }
         }
-        if window.is_none() {
-            self.update_participant_auto_scroll(position, cx);
-        }
         self.publish_snapshots(cx);
     }
 
@@ -3184,13 +3045,6 @@ impl WindowSelectionState {
         let Some((_, registration)) = self.anchor_registration() else {
             return;
         };
-        // Exactly one writer per drag: a participant that scrolls its own
-        // content is notified directly; anything else gets a synthetic wheel.
-        if registration.self_scroll {
-            self.auto_scroll.stop();
-            self.update_participant_auto_scroll(position, cx);
-            return;
-        }
         // Keeps the synthesized wheel event hit-testing inside the viewport.
         const HIT_TEST_INSET: Pixels = px(1.);
         // No text is hidden in either direction, or the viewport leaves an
@@ -3198,7 +3052,7 @@ impl WindowSelectionState {
         let Some(visible_bounds) = self.auto_scroll_viewport(&registration).filter(|bounds| {
             bounds.size.width >= HIT_TEST_INSET * 2. && bounds.size.height >= HIT_TEST_INSET * 2.
         }) else {
-            self.stop_anchor_auto_scroll(cx);
+            self.auto_scroll.stop();
             return;
         };
         let delta = AutoScroll::compute_delta(position.y, visible_bounds);
@@ -3294,29 +3148,6 @@ impl WindowSelectionState {
 
     /// Drives the anchor participant's own scrolling, measured against the
     /// visible portion of the participant's element bounds.
-    fn update_participant_auto_scroll(&self, position: Point<Pixels>, cx: &mut App) {
-        let Some((participant, registration)) = self.anchor_registration() else {
-            return;
-        };
-        let visible_bounds = registration
-            .bounds
-            .intersect(&registration.hitbox.content_mask.bounds);
-        let delta = if visible_bounds.size.width > px(0.) && visible_bounds.size.height > px(0.) {
-            AutoScroll::compute_delta(position.y, visible_bounds)
-        } else {
-            None
-        };
-        participant.update(cx, |state, cx| state.set_auto_scroll(delta, cx));
-    }
-
-    fn stop_anchor_auto_scroll(&mut self, cx: &mut App) {
-        self.auto_scroll.stop();
-        let Some(participant) = self.anchor_participant() else {
-            return;
-        };
-        participant.update(cx, |state, cx| state.set_auto_scroll(None, cx));
-    }
-
     /// The live participant owning the anchor of the current gesture.
     fn anchor_participant(&self) -> Option<Entity<SelectableTextState>> {
         self.anchor
@@ -4123,21 +3954,6 @@ fn schedule_selection_frame(
             }
             if state.read(cx).touch_edges_moved.replace(false) {
                 state.update(cx, |state, cx| state.touch_changed(cx));
-            }
-            // Direct participant scrolling produces no wheel event. Refresh
-            // the held cursor after paint registers the new scroll geometry.
-            if state.read(cx).refresh_held_cursor.replace(false) && state.read(cx).is_selecting {
-                state.update(cx, |state, cx| {
-                    // A handle drag holds the finger off the text; keep the
-                    // same offset, or the cursor would hop between the two.
-                    let position = window.mouse_position();
-                    let position = state
-                        .touch
-                        .drag
-                        .map_or(position, |drag| drag.text_position(position));
-                    state.update_in_window(position, window, cx);
-                });
-                WindowSelectionState::resolve_content_keys(&state, cx);
             }
         });
     }

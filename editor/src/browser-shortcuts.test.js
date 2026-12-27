@@ -1,6 +1,8 @@
 import { afterEach, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { installEditorShortcuts, preserveNativeContextMenu } from './browser-shortcuts.js';
+import {
+  installEditorShortcuts, preserveNativeContextMenu, preserveNativePaste,
+} from './browser-shortcuts.js';
 
 class FakeCanvas {}
 
@@ -54,6 +56,37 @@ function setupDom() {
     dispatchEvent,
   };
 }
+
+test('leaves paste keys to the browser without canceling them', () => {
+  const { dispatchEvent, listeners } = setupDom();
+  const stop = preserveNativePaste('Win32');
+  const key = (name, modifiers = {}) => dispatchEvent('keydown', { key: name, ...modifiers });
+  for (const event of [
+    key('v', { ctrlKey: true }), key('V', { ctrlKey: true }),
+    key('Insert', { shiftKey: true }),
+  ]) {
+    assert.deepEqual(event, { stopped: true, prevented: false, immediateStopped: false });
+  }
+  for (const event of [
+    key('v'), key('v', { metaKey: true }), key('v', { ctrlKey: true, shiftKey: true }), key('v', { ctrlKey: true, altKey: true }),
+    key('v', { ctrlKey: true, isComposing: true }), key('c', { ctrlKey: true }),
+    key('Insert'), key('Insert', { ctrlKey: true }),
+  ]) {
+    assert.equal(event.stopped, false);
+  }
+  stop();
+  assert.equal(listeners.length, 0);
+});
+
+test('leaves only Cmd+V to the browser on macOS', () => {
+  const { dispatchEvent } = setupDom();
+  const stop = preserveNativePaste('MacIntel');
+  const key = (name, modifiers = {}) => dispatchEvent('keydown', { key: name, ...modifiers });
+  assert.equal(key('v', { metaKey: true }).stopped, true);
+  assert.equal(key('v', { ctrlKey: true }).stopped, false);
+  assert.equal(key('Insert', { shiftKey: true }).stopped, false);
+  stop();
+});
 
 test('allows the native context menu on the canvas when no custom menu was claimed', () => {
   const { dispatch } = setupDom();

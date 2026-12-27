@@ -11,8 +11,9 @@
         --system-color-scheme-signal: 1px;
         --color-scheme: var(--system-color-scheme);
         color-scheme: var(--color-scheme);
-        background: light-dark(#fafafa, #2b2b2b);
-        color: light-dark(#000000, #a9b7c6);
+        /* initial-theme.js supplies the variables of other chosen themes. */
+        background: light-dark(var(--light-background, #fafafa), var(--dark-background, #2b2b2b));
+        color: light-dark(var(--light-foreground, #000000), var(--dark-foreground, #a9b7c6));
       }
 
       @media (prefers-color-scheme: dark) {

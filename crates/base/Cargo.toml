@@ -1,6 +1,6 @@
 [package]
 name = "gpui-base"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
@@ -18,14 +18,10 @@ inspector = ["gpui/inspector", "gpui_macros/inspector"]
 [dependencies]
 anyhow = { version = "1.0" }
 aho-corasick = "1.1"
-data-url = "0.3"
 futures = "0.3"
 gpui = { version = "=0.3.0" }
 gpui_macros = { package = "gpui-pre-macros", version = "=0.3.16" }
 lsp-types = { version = "0.97", features = ["proposed"] }
-markdown = { version = "1.0", features = ["serde"] }
-html5ever = "0.27"
-markup5ever_rcdom = "0.3"
 ropey = { version = "=2.0.0-beta.1", features = ["metric_chars", "metric_lines_lf", "metric_utf16"] }
 regex = "1.13"
 schemars = { version = "1.2" }

@@ -38,6 +38,21 @@ impl TabSize {
         }
     }
 
+    /// The length in bytes of the indent one outdent removes from a line
+    /// starting with `line`: a leading tab, or up to `tab_size` leading spaces.
+    pub(super) fn outdent_len(&self, mut line: impl Iterator<Item = char>) -> usize {
+        match line.next() {
+            Some('\t') => 1,
+            Some(' ') => {
+                1 + line
+                    .take(self.tab_size.saturating_sub(1))
+                    .take_while(|ch| *ch == ' ')
+                    .count()
+            }
+            _ => 0,
+        }
+    }
+
     /// Count the indent size of the line in spaces.
     pub fn indent_count(&self, line: &RopeSlice) -> usize {
         let mut count = 0;
@@ -315,7 +330,6 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
 
         let tab_indent = self.mode.tab_size().to_string();
-        let tab_len = tab_indent.len();
 
         // Non-collapsed selections and explicit block operations indent whole lines.
         let has_non_collapsed = self.selections.iter().any(|sel| !sel.is_collapsed());
@@ -324,9 +338,9 @@ impl<M: InputModeKind> InputBaseState<M> {
         let before: Vec<CursorSelection> = self.selections.iter().copied().collect();
 
         let (edits, new_selections) = if use_block {
-            self.compute_block_indent(direction, &tab_indent, tab_len)
+            self.compute_block_indent(direction, &tab_indent)
         } else {
-            self.compute_inline_indent(direction, tab_len)
+            self.compute_inline_indent(direction)
         };
 
         if edits.is_empty() {
@@ -336,6 +350,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager.begin_transaction();
         self.replace_text_in_ranges(&edits, window, cx);
         self.selections.replace_all(new_selections);
+        // Carets on both sides of a removed indentation are now at the same place.
+        self.selections.merge_overlapping();
         let after: Vec<CursorSelection> = self.selections.iter().copied().collect();
         self.undo_manager.record_selections(before, after);
         self.undo_manager.commit_transaction();
@@ -350,13 +366,27 @@ impl<M: InputModeKind> InputBaseState<M> {
         &self,
         direction: IndentDirection,
         tab_indent: &str,
-        tab_len: usize,
     ) -> (Vec<(std::ops::Range<usize>, String)>, Vec<CursorSelection>) {
+        let tab = self.mode.tab_size();
         let mut rows: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for sel in self.selections.iter() {
             let start_row = self.text.offset_to_point(sel.start).row;
-            let end_row = self.text.offset_to_point(sel.end).row;
+            let end = self.text.offset_to_point(sel.end);
+            // A selection that ends at the start of a line does not cover that line.
+            let end_row = if end.column == 0 && end.row > start_row {
+                end.row - 1
+            } else {
+                end.row
+            };
             for row in start_row..=end_row {
+                // Indenting the empty lines inside a selection would only leave
+                // trailing whitespace on them.
+                if direction == IndentDirection::Indent
+                    && start_row != end_row
+                    && self.is_empty_row(row)
+                {
+                    continue;
+                }
                 rows.insert(row);
             }
         }
@@ -372,14 +402,9 @@ impl<M: InputModeKind> InputBaseState<M> {
                     edits.push((line_start..line_start, tab_indent.to_string()));
                 }
                 IndentDirection::Outdent => {
-                    if self
-                        .text
-                        .slice(line_start..)
-                        .chars()
-                        .take(tab_indent.chars().count())
-                        .eq(tab_indent.chars())
-                    {
-                        edits.push((line_start..line_start + tab_len, String::new()));
+                    let len = tab.outdent_len(self.text.slice(line_start..).chars());
+                    if len > 0 {
+                        edits.push((line_start..line_start + len, String::new()));
                     }
                 }
             }
@@ -387,18 +412,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         // Map both endpoints through every earlier edit, including edits belonging
         // to other cursors. A point inside removed indentation stays on its line.
-        let map_offset = |offset: usize| match direction {
-            IndentDirection::Indent => {
-                offset + edits.partition_point(|(range, _)| range.start <= offset) * tab_len
-            }
-            IndentDirection::Outdent => {
-                let preceding = edits.partition_point(|(range, _)| range.end <= offset);
-                let partial = edits
-                    .get(preceding)
-                    .map_or(0, |(range, _)| offset.saturating_sub(range.start));
-                offset - preceding * tab_len - partial
-            }
-        };
+        let map_offset = offsets_after(&edits);
         let new_selections = self
             .selections
             .iter()
@@ -410,8 +424,17 @@ impl<M: InputModeKind> InputBaseState<M> {
                 selection
             })
             .collect();
+        drop(map_offset);
 
         (edits, new_selections)
+    }
+
+    fn is_empty_row(&self, row: usize) -> bool {
+        let start = self.text.line_start_offset(row);
+        matches!(
+            self.text.slice(start..).chars().next(),
+            None | Some('\n' | '\r')
+        )
     }
 
     /// Build the per-cursor edits and resulting cursors for a collapsed inline
@@ -419,9 +442,9 @@ impl<M: InputModeKind> InputBaseState<M> {
     fn compute_inline_indent(
         &self,
         direction: IndentDirection,
-        tab_len: usize,
     ) -> (Vec<(std::ops::Range<usize>, String)>, Vec<CursorSelection>) {
-        let tab_indent = self.mode.tab_size().to_string();
+        let tab = self.mode.tab_size();
+        let tab_indent = tab.to_string();
 
         // The edit range for each cursor: an insertion point for indent, the
         // removed range for a removable outdent.
@@ -433,14 +456,9 @@ impl<M: InputModeKind> InputBaseState<M> {
                 IndentDirection::Outdent => {
                     let row = self.text.offset_to_point(cursor).row;
                     let start = self.text.line_start_offset(row);
-                    if self
-                        .text
-                        .slice(start..)
-                        .chars()
-                        .take(tab_indent.chars().count())
-                        .eq(tab_indent.chars())
-                    {
-                        ranges.push(start..start + tab_len);
+                    let len = tab.outdent_len(self.text.slice(start..).chars());
+                    if len > 0 {
+                        ranges.push(start..start + len);
                     }
                 }
             }
@@ -466,31 +484,56 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         // Shift every cursor by the surviving edits before (or at) it. Cursors
         // whose own edit was dropped or not applicable keep their position.
-        let mut new_selections: Vec<CursorSelection> = Vec::with_capacity(self.selections.len());
-        for sel in self.selections.iter() {
-            let cursor = sel.cursor_offset();
-            let new_offset = match direction {
-                IndentDirection::Indent => {
-                    let inserted_before = edits
-                        .iter()
-                        .filter(|(range, _)| range.start <= cursor)
-                        .count();
-                    cursor + inserted_before * tab_len
-                }
-                IndentDirection::Outdent => {
-                    let removed_before: usize = edits
-                        .iter()
-                        .map(|(range, _)| range.end.min(cursor) - range.start.min(cursor))
-                        .sum();
-                    cursor - removed_before
-                }
-            };
-            let mut selection = CursorSelection::new(sel.id, new_offset, new_offset);
-            selection.column_anchor = None;
-            new_selections.push(selection);
-        }
+        let map_offset = offsets_after(&edits);
+        let new_selections = self
+            .selections
+            .iter()
+            .map(|sel| {
+                let offset = map_offset(sel.cursor_offset());
+                CursorSelection::new(sel.id, offset, offset)
+            })
+            .collect();
+        drop(map_offset);
 
         (edits, new_selections)
+    }
+}
+
+/// Maps an offset to where it is after `edits`, which are sorted and disjoint: after the text
+/// inserted at it, or at the start of the text removed around it.
+fn offsets_after(edits: &[(std::ops::Range<usize>, String)]) -> impl Fn(usize) -> usize + '_ {
+    // The bytes inserted and removed by the edits before each one.
+    let mut totals = Vec::with_capacity(edits.len() + 1);
+    let mut total = (0, 0);
+    totals.push(total);
+    for (range, text) in edits {
+        total = (total.0 + text.len(), total.1 + range.len());
+        totals.push(total);
+    }
+    move |offset| {
+        let before = edits.partition_point(|(range, _)| range.end <= offset);
+        let inside = edits
+            .get(before)
+            .map_or(0, |(range, _)| offset.saturating_sub(range.start));
+        let (inserted, removed) = totals[before];
+        offset + inserted - removed - inside
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::offsets_after;
+
+    #[test]
+    fn offsets_follow_the_indentation_added_or_removed_before_them() {
+        let indent = [(0..0, "  ".to_owned()), (5..5, "  ".to_owned())];
+        let map = offsets_after(&indent);
+        assert_eq!([0, 3, 5, 6].map(map), [2, 5, 9, 10]);
+
+        // Two bytes at 0 and one at 5.
+        let outdent = [(0..2, String::new()), (5..6, String::new())];
+        let map = offsets_after(&outdent);
+        assert_eq!([0, 1, 2, 4, 5, 6, 8].map(map), [0, 0, 0, 2, 3, 3, 5]);
     }
 }
 

@@ -1,22 +1,3 @@
-// Browser-owned Find must be canceled during keydown, even when DOM focus is
-// on the canvas or another control instead of GPUI's hidden keyboard receiver.
-export function installSearchShortcut(openSearch) {
-  const keydown = event => {
-    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey
-        || event.isComposing || event.key.toLowerCase() !== 'f') return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    if (!event.repeat) queueMicrotask(openSearch);
-  };
-  const requested = () => queueMicrotask(openSearch);
-  window.addEventListener('keydown', keydown, { capture: true });
-  window.addEventListener('gpui-json5-search', requested);
-  return () => {
-    window.removeEventListener('keydown', keydown, { capture: true });
-    window.removeEventListener('gpui-json5-search', requested);
-  };
-}
-
 // Editor shortcuts whose defaults belong to the browser (Ctrl+F, Ctrl+R, Ctrl+O,
 // Ctrl+S, Ctrl+-/+, F3, ...) must be canceled synchronously during keydown
 // whenever an editor owns focus, even if DOM focus moved off the hidden input.
@@ -48,6 +29,25 @@ export function installEditorShortcuts(handleShortcut) {
   return () => {
     window.removeEventListener('keydown', keydown, { capture: true });
   };
+}
+
+// Leave paste keys to the browser: its paste event carries the text, while
+// GPUI's own Paste action has to read the clipboard, which Chrome gates behind
+// a permission and Firefox behind a confirmation button.
+export function preserveNativePaste(platform = navigator.platform) {
+  const mac = /^(mac|ip)/i.test(platform);
+  const leaveToBrowser = event => {
+    if (event.altKey || event.isComposing) return;
+    const primary = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+    const modified = event.ctrlKey || event.metaKey;
+    if ((primary && !event.shiftKey && event.key.toLowerCase() === 'v')
+        || (!mac && !modified && event.shiftKey && event.key === 'Insert')) {
+      event.stopPropagation();
+    }
+  };
+  const options = { capture: true, passive: true };
+  window.addEventListener('keydown', leaveToBrowser, options);
+  return () => window.removeEventListener('keydown', leaveToBrowser, options);
 }
 
 export function preserveHistoryMouseButtons() {

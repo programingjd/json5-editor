@@ -67,14 +67,16 @@ mod lsp;
 mod mask_pattern;
 #[path = "base/mode.rs"]
 mod mode;
+mod task_window;
+pub(crate) use task_window::update_in_task_window;
 #[path = "base/movement.rs"]
 mod movement;
 #[path = "base/paste.rs"]
 mod paste;
 #[path = "base/preparation.rs"]
 mod preparation;
-#[path = "base/rewrap.rs"]
-mod rewrap;
+#[path = "base/yielding.rs"]
+mod yielding;
 #[path = "base/rope_ext.rs"]
 mod rope_ext;
 mod scrollbar_presentation;

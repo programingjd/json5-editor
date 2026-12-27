@@ -73,6 +73,7 @@ export async function createEditorConfig(rootUrl, {
           { src: asset('assets/icons/README.md'), dest: 'assets/icons' },
           { src: asset('assets/fonts/OFL.txt'), dest: 'assets/fonts' },
           { src: asset('assets/fonts/README.md'), dest: 'assets/fonts' },
+          { src: asset('assets/themes/LICENSE'), dest: 'assets/themes' },
           { src: asset('assets/DEPENDENCY-LICENSES.zip'), dest: 'assets' },
         ].map(target => ({
           ...target,

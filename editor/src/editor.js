@@ -6,10 +6,12 @@ import './fonts.css';
 import './processing-indicators.css';
 import { mountEditorShell } from './editor-shell.js';
 import './editor-shell.css';
-import { readColorScheme, toggleColorSchemeOverride, observeColorScheme } from './color-scheme.js';
+import { readColorScheme, readCustomThemes } from './color-scheme.js';
 import {
-  installEditorShortcuts, preserveHistoryMouseButtons, preserveNativeContextMenu,
+  installEditorShortcuts, preserveHistoryMouseButtons, preserveNativeContextMenu, preserveNativePaste,
 } from './browser-shortcuts.js';
+import { installNativeCopy, writePendingClipboard } from './clipboard.js';
+import { applyColorScheme, installThemeControls } from './theme-controls.js';
 
 export function reportEditorError(error) {
   console.error('JSON5 editor:', error);
@@ -57,6 +59,8 @@ export async function startEditor({ initialDocument = null } = {}) {
   };
   window.addEventListener('gpui-json5-search', onSearchRequested);
   const stopPreservingHistoryMouseButtons = preserveHistoryMouseButtons();
+  const stopPreservingPaste = preserveNativePaste();
+  const stopNativeCopy = installNativeCopy();
   const [wasm, fonts, hostedDocument] = await Promise.all([
     wasmReady,
     loadFonts(),
@@ -68,7 +72,13 @@ export async function startEditor({ initialDocument = null } = {}) {
     () => documents.abortOpen({ download: true }),
     () => documents.cancelAction(),
   );
-  const documents = new DocumentClient(wasm, download, reportEditorError, {
+  // Set while the save dialog waits for text to copy instead of download.
+  let pendingCopy = null;
+  const deliver = (name, content) => {
+    if (pendingCopy) pendingCopy.resolve(content);
+    else download(name, content);
+  };
+  const documents = new DocumentClient(wasm, deliver, reportEditorError, {
     onLoading: indicators.loading,
     onParsing: indicators.parsing,
     onAction: indicators.action,
@@ -84,15 +94,19 @@ export async function startEditor({ initialDocument = null } = {}) {
         result.error ?? '',
       );
     },
-    onSaved: (name) => wasm.finish_save(name, ''),
-    onSaveError: (error) => wasm.finish_save('', String(error)),
+    onSaved: (name) => {
+      if (!pendingCopy) wasm.finish_save(name, '');
+    },
+    onSaveError: (error) => {
+      if (pendingCopy) pendingCopy.reject(error);
+      else wasm.finish_save('', String(error));
+    },
     onConverted: (revision, content, error = '') => {
       try { wasm.finish_json_conversion(revision, content, error); }
       finally { indicators.converting(false); }
     },
   });
 
-  window.addEventListener('gpui-json5-layout-busy', (event) => indicators.layout(event.detail));
   window.addEventListener('gpui-json5-paste-busy', (event) => indicators.indenting(event.detail));
   window.addEventListener('gpui-json5-history-busy', (event) => indicators.replaying(event.detail));
   window.addEventListener('gpui-json5-filename', ({ detail: name }) => {
@@ -100,7 +114,6 @@ export async function startEditor({ initialDocument = null } = {}) {
   });
   window.addEventListener('gpui-json5-open', () => fileInput.click());
   window.addEventListener('gpui-json5-revert', () => documents.revert());
-  window.addEventListener('gpui-json5-toggle-color-scheme', toggleColorSchemeOverride);
   fileInput.addEventListener('change', () => {
     const file = fileInput.files?.[0];
     fileInput.value = '';
@@ -110,8 +123,7 @@ export async function startEditor({ initialDocument = null } = {}) {
   window.addEventListener('gpui-json5-open-text', ({ detail }) => {
     // Graphics initialization can finish after run() returns. Read CSS again
     // when the window is ready in case the preference changed during startup.
-    const { dark, overridden } = readColorScheme();
-    wasm.set_color_scheme(dark, overridden);
+    applyColorScheme(wasm);
     // The host's response replaces the startup example, using the normal worker
     // loader and its abort/progress UI. Later Open actions keep their behavior.
     const file = startupDocument;
@@ -127,6 +139,17 @@ export async function startEditor({ initialDocument = null } = {}) {
   window.addEventListener('gpui-json5-edit', ({ detail }) => documents.edit(detail));
   window.addEventListener('gpui-json5-save', (event) => {
     documents.save(event.detail.name, event.detail.formatting, event.detail.convert_to_json);
+  });
+  window.addEventListener('gpui-json5-copy', async ({ detail }) => {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    pendingCopy = { resolve, reject };
+    const copied = writePendingClipboard(promise, navigator.clipboard);
+    documents.save('', detail.formatting, detail.convert_to_json);
+    let failure = '';
+    try { await copied; }
+    catch (error) { failure = String(error?.message ?? error); }
+    pendingCopy = null;
+    wasm.finish_save('', failure);
   });
   window.addEventListener('gpui-json5-convert', () => {
     indicators.converting(true);
@@ -179,22 +202,24 @@ export async function startEditor({ initialDocument = null } = {}) {
   const stopPreservingContextMenu = preserveNativeContextMenu(
     () => wasm.consume_custom_context_menu(),
   );
-  const { dark, overridden } = readColorScheme();
+  const { dark, overridden, darkTheme, lightTheme } = readColorScheme();
   try {
-    await wasm.run(dark, overridden, fonts.inter, fonts.mono, fonts.interItalic,
+    await wasm.run(dark, overridden, darkTheme, lightTheme, readCustomThemes(), fonts.inter, fonts.mono, fonts.interItalic,
       new URL(sbomUrl, window.location.href).href,
       new URL('./NOTICE', window.location.href).href);
   } catch (error) {
     stopPreservingContextMenu();
     throw error;
   }
-  const stopObserving = observeColorScheme(({ dark, overridden }) => wasm.set_color_scheme(dark, overridden));
+  const stopThemeControls = installThemeControls(wasm);
   window.addEventListener('pagehide', event => {
     if (!event.persisted) {
-      stopObserving();
+      stopThemeControls();
       stopEditorShortcuts();
       window.removeEventListener('gpui-json5-search', onSearchRequested);
       stopPreservingHistoryMouseButtons();
+      stopPreservingPaste();
+      stopNativeCopy();
       stopPreservingContextMenu();
       window.removeEventListener('blur', resetCanvasHover);
       window.removeEventListener('pointerenter', onPointerEnter, { capture: true });

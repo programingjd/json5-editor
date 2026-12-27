@@ -15,10 +15,21 @@ pub(super) struct Palette {
     pub(super) active: Hsla,
     pub(super) border: Hsla,
     pub(super) separator: Hsla,
+    /// Above the status bar, when not the default color of the mode.
+    #[serde(default)]
+    pub(super) status_border: Option<Hsla>,
+    #[serde(default)]
+    pub(super) scrollbar: Option<Hsla>,
     pub(super) selection: Hsla,
     pub(super) caret: Hsla,
     pub(super) link: Hsla,
-    pub(super) error: Hsla,
+    /// Behind the selected tabs of the HTTP client, when not in its own color.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) accent: Option<Hsla>,
+    /// Error messages, when not in the default red of the mode.
+    #[serde(default)]
+    pub(super) error: Option<Hsla>,
     pub(super) error_marker: Hsla,
     pub(super) search: Hsla,
     pub(super) bracket_foreground: Hsla,
@@ -30,16 +41,14 @@ pub(super) struct Palette {
 struct ActivePalette(Arc<Palette>);
 impl Global for ActivePalette {}
 
-pub(super) fn install(dark: bool, cx: &mut App) -> Arc<Palette> {
-    let palette: Palette = serde_json::from_str(if dark {
+/// The default themes: Darcula and JetBrains Default.
+pub(super) fn built_in(dark: bool) -> Palette {
+    serde_json::from_str(if dark {
         include_str!("dark-theme.json")
     } else {
         include_str!("light-theme.json")
     })
-    .expect("valid bundled editor palette");
-    let palette = Arc::new(palette);
-    cx.set_global(ActivePalette(palette.clone()));
-    palette
+    .expect("valid bundled editor palette")
 }
 pub(super) fn get(cx: &App) -> &Palette {
     &cx.global::<ActivePalette>().0
@@ -64,20 +73,17 @@ impl HighlightStyleResolver for Palette {
     }
 }
 
-pub(super) fn apply_theme(dark: bool, cx: &mut App) -> Arc<Palette> {
-    use gpui_kit::component::theme::{Theme, ThemeMode};
+pub(super) fn apply(palette: Palette, cx: &mut App) -> Arc<Palette> {
+    use gpui_kit::component::theme::Theme;
 
-    let mode = if dark {
-        ThemeMode::Dark
-    } else {
-        ThemeMode::Light
-    };
     Theme::update(cx, |theme| {
         theme.font_family = "Inter".into();
         theme.mono_font_family = "CommitMono".into();
     });
-    Theme::change(mode, None, cx);
-    let palette = install(dark, cx);
+    // A dark theme can be used for light mode.
+    Theme::change(palette.syntax.appearance, None, cx);
+    let palette = Arc::new(palette);
+    cx.set_global(ActivePalette(palette.clone()));
     Theme::update(cx, |theme| {
         theme.colors.background = palette.background;
         theme.colors.foreground = palette.foreground;
@@ -90,9 +96,16 @@ pub(super) fn apply_theme(dark: bool, cx: &mut App) -> Arc<Palette> {
         theme.colors.selection = palette.selection;
         theme.colors.caret = palette.caret;
         theme.colors.input = palette.background;
-        if !dark {
-            theme.colors.red = palette.error;
-            theme.colors.danger = palette.error;
+        if let Some(border) = palette.status_border {
+            theme.colors.status_bar_border = border;
+        }
+        if let Some(scrollbar) = palette.scrollbar {
+            theme.colors.scrollbar_thumb = scrollbar.opacity(0.9);
+            theme.colors.scrollbar_thumb_hover = scrollbar;
+        }
+        if let Some(error) = palette.error {
+            theme.colors.red = error;
+            theme.colors.danger = error;
         }
         theme.highlight_theme = std::sync::Arc::new(palette.syntax.clone());
     });

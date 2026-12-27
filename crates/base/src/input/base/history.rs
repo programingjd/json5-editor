@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use gpui::{AppContext as _, Context, Window};
 
-use super::display_map::RewrapJob;
+use super::display_map::WrapJob;
 use super::kind::InputModeKind;
 use super::paste::{PASTE_PREPARE_FORCE_BYTES, PASTE_PREPARE_MIN_BYTES};
-use super::rewrap::yield_layout;
+use super::yielding::yield_layout;
 use super::state::{
     InputBaseState, InputEvent, InputTextChange, InputTextChangeOrigin, InputTextEdit,
 };
@@ -69,7 +69,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                 && total_removed.saturating_mul(2) >= next_len)
     }
 
-    fn begin_history_wrap_preparation(&self, undo: bool, window: &mut Window) -> Option<RewrapJob> {
+    fn begin_history_wrap_preparation(&self, undo: bool, window: &mut Window) -> Option<WrapJob> {
         if !self.is_multi_line()
             || self.inline_tokens.is_some()
             || self.ime_marked_range.is_some()
@@ -293,7 +293,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         undo: bool,
         expected_revision: u64,
         expected_history_generation: u64,
-        prepared_wrap: Option<RewrapJob>,
+        prepared_wrap: Option<WrapJob>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -308,9 +308,6 @@ impl<M: InputModeKind> InputBaseState<M> {
             && self.document_revision == expected_revision
             && self.undo_manager.history_generation() == expected_history_generation
         {
-            self.rewrap_epoch = self.rewrap_epoch.wrapping_add(1);
-            self.rewrap_task = None;
-            self.pending_rewrap = None;
             self.committing_history = true;
             self.apply_history_replay(undo, prepared_wrap, window, cx);
             self.committing_history = false;
@@ -324,7 +321,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     fn apply_history_replay(
         &mut self,
         undo: bool,
-        prepared_wrap: Option<RewrapJob>,
+        prepared_wrap: Option<WrapJob>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -355,9 +352,6 @@ impl<M: InputModeKind> InputBaseState<M> {
         {
             let reset_folds =
                 replay.changes.len() == 1 && replay.changes[0].range == (0..self.text.len());
-            self.rewrap_epoch = self.rewrap_epoch.wrapping_add(1);
-            self.rewrap_task = None;
-            self.pending_rewrap = None;
             self.display_map
                 .stage_prepared_wrap_after(job, reset_folds, replay.changes.len());
         }

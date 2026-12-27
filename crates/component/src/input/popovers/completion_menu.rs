@@ -17,7 +17,7 @@ use crate::{
     ActiveTheme, IndexPath, Selectable, actions, h_flex,
     input::{
         self, EditorState,
-        popovers::{CaretAnchoredPopup, editor_popover, render_markdown},
+        popovers::{CaretAnchoredPopup, editor_popover, popover_text},
     },
     label::Label,
     list::{List, ListDelegate, ListEvent, ListState},
@@ -25,7 +25,7 @@ use crate::{
 
 struct ContextMenuDelegate {
     query: SharedString,
-    menu: Entity<CompletionMenu>,
+    menu: WeakEntity<CompletionMenu>,
     items: Vec<Rc<CompletionItem>>,
     selected_ix: usize,
 }
@@ -162,7 +162,7 @@ impl ListDelegate for ContextMenuDelegate {
             return;
         };
 
-        self.menu.update(cx, |this, cx| {
+        let _ = self.menu.update(cx, |this, cx| {
             this.select_item(&item, window, cx);
         });
     }
@@ -186,10 +186,9 @@ impl CompletionMenu {
         cx: &mut App,
     ) -> Entity<Self> {
         cx.new(|cx| {
-            let view = cx.entity();
             let menu = ContextMenuDelegate {
                 query: SharedString::default(),
-                menu: view,
+                menu: cx.weak_entity(),
                 items: vec![],
                 selected_ix: 0,
             };
@@ -407,7 +406,7 @@ impl Render for CompletionMenu {
                                 editor_popover("completion-menu", cx)
                                     .w(configured_max)
                                     .px_2()
-                                    .child(render_markdown("doc", doc, window, cx)),
+                                    .child(popover_text("doc", &doc.into(), cx)),
                             ),
                         )
                     })

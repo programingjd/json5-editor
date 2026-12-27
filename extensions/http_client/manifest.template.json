@@ -1,6 +1,7 @@
 {
   "manifest_version": 3,
   "name": "HTTP Client",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1mC+Fg4eWwWsphG2zhtt5SEHxWiN/wNvTzNcfpMkdKAtXMmvasXmb7CZX/FQ9bmNP1uICaOePe07M8mztIPAQXP5xA9S/CZ5NZIy0JWXyATTaJKhisp3/U4t8P0naifQRSKDA0uJPyAOwZusZb4KIZs1NsD6JInZ/TPS83xTaB7/UaRIUVXE2KElpCtB8KGu5Q8LgJe4Rtei90kQEPnnLdiQli/4brXZGS1Z5Xd3908Cx+qokoaasJbjZTHbAUeItmXf5ZkucD31mZSA9IKOZIEQGf7P9oGy8adGe+R/+S6fzOCNueVIFcKCu0T3Nu/vIm4iEYsBafe2SsClyYzNZQIDAQAB",
   "description": "Send HTTP and HTTPS requests directly from the browser using the GPUI HTTP Client.",
   "minimum_chrome_version": "128",
   "icons": {

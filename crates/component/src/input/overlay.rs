@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use gpui::{AnyElement, App, Entity, EntityId, Global, IntoElement, WeakEntity, Window};
+use gpui::{AnyElement, App, Entity, EntityId, Global, IntoElement, Subscription, Window};
 use ropey::Rope;
 
 use super::{
@@ -10,7 +10,15 @@ use super::{
 };
 
 struct InputOverlayRegistry<M: OverlayMode> {
-    hosts: HashMap<EntityId, (WeakEntity<InputBaseState<M>>, InputOverlayHost<M>)>,
+    hosts: HashMap<EntityId, InputOverlayHost<M>>,
+}
+
+impl<M: OverlayMode> InputOverlayRegistry<M> {
+    fn remove(id: EntityId, cx: &mut App) {
+        if cx.has_global::<Self>() {
+            cx.global_mut::<Self>().hosts.remove(&id);
+        }
+    }
 }
 
 impl<M: OverlayMode> Default for InputOverlayRegistry<M> {
@@ -24,6 +32,7 @@ impl<M: OverlayMode> Default for InputOverlayRegistry<M> {
 impl<M: OverlayMode> Global for InputOverlayRegistry<M> {}
 
 struct InputOverlayHost<M: OverlayMode> {
+    _subscriptions: [Subscription; 2],
     search: Entity<SearchPanel<M>>,
     search_signature: SearchSignature,
 
@@ -83,13 +92,15 @@ pub(crate) trait OverlayMode: InputModeKind + Sized {
         None
     }
 
+    /// Syncs the language-feature popovers and returns the visible elements.
     fn sync_lsp(
         _lsp: &mut LspOverlays,
         _state: &Entity<InputBaseState<Self>>,
         _snapshot: &LspSnapshot,
         _window: &mut Window,
         _cx: &mut App,
-    ) {
+    ) -> Vec<AnyElement> {
+        Vec::new()
     }
 }
 
@@ -104,7 +115,7 @@ impl OverlayMode for crate::input::EditorMode {
                 let completion = cx
                     .try_global::<InputOverlayRegistry<Self>>()
                     .and_then(|registry| registry.hosts.get(&id))
-                    .and_then(|(_, host)| host.lsp.as_ref())
+                    .and_then(|host| host.lsp.as_ref())
                     .map(|lsp| lsp.completion.clone());
                 let Some(completion) = completion else {
                     return false;
@@ -151,7 +162,7 @@ impl OverlayMode for crate::input::EditorMode {
         snapshot: &LspSnapshot,
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Vec<AnyElement> {
         let cursor = snapshot.cursor;
 
         if snapshot.completion != lsp.completion_signature {
@@ -203,6 +214,18 @@ impl OverlayMode for crate::input::EditorMode {
                 .as_deref()
                 .map(|entry| DiagnosticPopover::new(entry, state.clone(), cx));
         }
+
+        let mut floating = Vec::with_capacity(3);
+        if snapshot.completion.open {
+            floating.push(lsp.completion.clone().into_any_element());
+        }
+        if let Some(hover) = lsp.hover.as_ref() {
+            floating.push(hover.clone().into_any_element());
+        }
+        if let Some(diagnostic) = lsp.diagnostic.as_ref() {
+            floating.push(diagnostic.clone().into_any_element());
+        }
+        floating
     }
 }
 
@@ -225,8 +248,23 @@ impl InputOverlays {
 }
 
 impl<M: OverlayMode> InputOverlayHost<M> {
+    fn is_needed(state: &InputBaseState<M>, cx: &App) -> bool {
+        state.search_session().open
+            || M::lsp_snapshot(state, cx).is_some_and(|lsp| lsp.has_overlay())
+    }
+
     fn new(state: Entity<InputBaseState<M>>, window: &mut Window, cx: &mut App) -> Self {
+        let id = state.entity_id();
+        let dismissed = cx.observe(&state, move |state, cx| {
+            if !Self::is_needed(state.read(cx), cx) {
+                InputOverlayRegistry::<M>::remove(id, cx);
+            }
+        });
+        let released = cx.observe_release(&state, move |_, cx| {
+            InputOverlayRegistry::<M>::remove(id, cx);
+        });
         Self {
+            _subscriptions: [dismissed, released],
             search: SearchPanel::new(state.clone(), window, cx),
             search_signature: SearchSignature::default(),
             lsp: M::build_lsp(&state, window, cx),
@@ -297,23 +335,11 @@ impl<M: OverlayMode> InputOverlayHost<M> {
             }
         }
 
-        if let (Some(lsp), Some(snapshot)) = (self.lsp.as_mut(), snapshot.as_ref()) {
-            M::sync_lsp(lsp, state, snapshot, window, cx);
-        }
-
+        let floating = match (self.lsp.as_mut(), snapshot.as_ref()) {
+            (Some(lsp), Some(snapshot)) => M::sync_lsp(lsp, state, snapshot, window, cx),
+            _ => Vec::new(),
+        };
         let search = search_open.then(|| self.search.clone().into_any_element());
-        let mut floating = Vec::with_capacity(4);
-        if let (Some(lsp), Some(snapshot)) = (self.lsp.as_ref(), snapshot.as_ref()) {
-            if snapshot.completion.open {
-                floating.push(lsp.completion.clone().into_any_element());
-            }
-            if let Some(hover) = lsp.hover.as_ref() {
-                floating.push(hover.clone().into_any_element());
-            }
-            if let Some(diagnostic) = lsp.diagnostic.as_ref() {
-                floating.push(diagnostic.clone().into_any_element());
-            }
-        }
         InputOverlays { search, floating }
     }
 }
@@ -324,19 +350,8 @@ pub(super) fn render_overlays<M: OverlayMode>(
     cx: &mut App,
 ) -> InputOverlays {
     M::install_action_handler(state, cx);
-    let has_overlay = {
-        let state = state.read(cx);
-        state.search_session().open
-            || M::lsp_snapshot(state, cx).is_some_and(|lsp| lsp.has_overlay())
-    };
-    if !has_overlay {
-        if cx.has_global::<InputOverlayRegistry<M>>() {
-            let registry = cx.global_mut::<InputOverlayRegistry<M>>();
-            registry.hosts.remove(&state.entity_id());
-            registry
-                .hosts
-                .retain(|_, (owner, _)| owner.upgrade().is_some());
-        }
+    if !InputOverlayHost::<M>::is_needed(state.read(cx), cx) {
+        InputOverlayRegistry::<M>::remove(state.entity_id(), cx);
         return InputOverlays::default();
     }
 
@@ -349,12 +364,11 @@ pub(super) fn render_overlays<M: OverlayMode>(
         .global_mut::<InputOverlayRegistry<M>>()
         .hosts
         .remove(&id)
-        .map(|(_, host)| host)
         .unwrap_or_else(|| InputOverlayHost::new(state.clone(), window, cx));
     let overlays = host.sync(state, window, cx);
     cx.global_mut::<InputOverlayRegistry<M>>()
         .hosts
-        .insert(id, (state.downgrade(), host));
+        .insert(id, host);
     overlays
 }
 
@@ -368,6 +382,6 @@ pub(super) fn replace_panel<M: OverlayMode>(
         return None;
     }
     let registry = cx.try_global::<InputOverlayRegistry<M>>()?;
-    let (_, host) = registry.hosts.get(&state.entity_id())?;
+    let host = registry.hosts.get(&state.entity_id())?;
     Some(host.search.clone())
 }

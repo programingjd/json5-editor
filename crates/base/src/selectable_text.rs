@@ -6,9 +6,7 @@ use gpui::{
     SharedString, StyledText, Subscription, TextStyleRefinement, Window, transparent_black,
 };
 
-use crate::{
-    TextSelectionHandle, TextSelectionRegistration, TextSelectionRun, text::RevealHandlerFn,
-};
+use crate::{TextSelectionHandle, TextSelectionRegistration, TextSelectionRun};
 
 /// Plain text that participates in the window-scoped [`TextSelection`](crate::TextSelection).
 ///
@@ -27,7 +25,7 @@ pub struct SelectableText {
     text_style: Option<TextStyleRefinement>,
     selection_color: Option<Hsla>,
     reveal_range: Option<Range<usize>>,
-    reveal_handler: Option<Box<RevealHandlerFn>>,
+    reveal_handler: Option<Box<dyn Fn(Bounds<Pixels>, &mut Window, &mut App)>>,
 }
 
 /// The range last revealed by a [`SelectableText`], so a reveal only runs
@@ -95,8 +93,7 @@ impl SelectableText {
 
     /// Request that the visual line containing the start of this UTF-8 byte
     /// range scroll into view. The line is revealed once when the range is
-    /// first supplied or changes, matching `TextViewState::reveal_range`, so
-    /// the user can scroll away afterwards. Invalid ranges are ignored.
+    /// first supplied or changes, so the user can scroll away afterwards. Invalid ranges are ignored.
     pub fn reveal_range(mut self, range: Range<usize>) -> Self {
         self.reveal_range = Some(range);
         self

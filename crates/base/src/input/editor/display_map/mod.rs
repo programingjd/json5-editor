@@ -1,3 +1,4 @@
+mod bidi_caret;
 mod cell_index;
 mod display_map;
 mod inline_line;
@@ -11,7 +12,7 @@ mod wrap_map;
 
 // Re-export public API
 pub use self::display_map::{DisplayMap, WrappingIndent};
-pub(crate) use self::text_wrapper::{FontSpan, LineLayout, RewrapJob};
+pub(crate) use self::text_wrapper::{FontSpan, LineLayout, WrapJob};
 
 // Re-export FoldRange and extract_fold_ranges
 pub use folding::FoldRange;

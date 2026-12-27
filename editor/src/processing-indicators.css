@@ -118,10 +118,6 @@
   to { transform: translateX(286%); }
 }
 
-.loading-actions[hidden] {
-  display: none;
-}
-
 .loading-actions {
   display: flex;
   justify-content: center;

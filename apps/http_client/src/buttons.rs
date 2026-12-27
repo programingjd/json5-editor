@@ -208,23 +208,30 @@ pub(super) fn field_button(id: impl Into<ElementId>, cx: &App) -> Button {
         .group(FIELD_ACTION)
 }
 
+/// The strongest color of the mode, which shows on the background of any theme.
+fn field_action_hover_color(cx: &App) -> Hsla {
+    rgb(if cx.theme().is_dark() { 0xffffff } else { 0 }).into()
+}
+
 pub(super) fn field_button_icon(
     data: &[u8],
     size: Rems,
     color: Hsla,
     enabled: bool,
-) -> impl IntoElement {
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let hover_color = field_action_hover_color(cx);
     svg()
         .data(data)
         .id("field-button-icon")
         .size(size)
         .text_color(color)
         .when(enabled, |icon| {
-            icon.group_hover(FIELD_ACTION, |style| style.text_color(rgb(0xffffff)))
+            icon.group_hover(FIELD_ACTION, move |style| style.text_color(hover_color))
         })
 }
 
-pub(super) fn field_button_label(label: &'static str, color: Hsla) -> Div {
+pub(super) fn field_button_label(label: &'static str, color: Hsla, cx: &App) -> Div {
     div()
         .relative()
         .child(
@@ -241,7 +248,7 @@ pub(super) fn field_button_label(label: &'static str, color: Hsla) -> Div {
                 .inset_0()
                 .opacity(0.0)
                 .group_hover(FIELD_ACTION, |style| style.opacity(1.0))
-                .text_color(rgb(0xffffff))
+                .text_color(field_action_hover_color(cx))
                 .child(label),
         )
 }

@@ -29,7 +29,7 @@ use crate::input::rope_ext::RopeExt as _;
 /// Coordinates describe the prepared text projection, including offscreen
 /// lines. They exclude inline completion ghost lines and other painted geometry.
 struct PreparedReplacement {
-    job: super::RewrapJob,
+    job: super::WrapJob,
     reset_folds: bool,
     remaining_edits: usize,
     trusted_text: bool,
@@ -39,7 +39,6 @@ pub struct DisplayMap {
     wrap_map: WrapMap,
     fold_map: FoldMap,
     /// Requested header lines whose fold candidates have not arrived yet.
-    pending_initial_folds: Vec<usize>,
     spacer_map: SpacerMap,
     /// The spacers as they were last set, before projection.
     spacers: Vec<Spacer>,
@@ -57,7 +56,6 @@ impl DisplayMap {
         Self {
             wrap_map: WrapMap::new(font, font_size, wrap_width),
             fold_map: FoldMap::new(),
-            pending_initial_folds: Vec::new(),
             spacer_map: SpacerMap::default(),
             spacers: Vec::new(),
             spacers_projected: None,
@@ -71,7 +69,7 @@ impl DisplayMap {
         text: Rope,
         width: Option<Pixels>,
         indent: WrappingIndent,
-    ) -> super::RewrapJob {
+    ) -> super::WrapJob {
         self.wrap_map
             .wrapper()
             .begin_preparation(text, width, indent)
@@ -79,7 +77,7 @@ impl DisplayMap {
 
     pub(crate) fn preparation_matches(
         &self,
-        job: &super::RewrapJob,
+        job: &super::WrapJob,
         width: Option<Pixels>,
         indent: WrappingIndent,
     ) -> bool {
@@ -88,13 +86,8 @@ impl DisplayMap {
             .preparation_matches(job, width, indent)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn stage_prepared_replacement(&mut self, job: super::RewrapJob) {
-        self.stage_prepared_wrap(job, true);
-    }
-
     /// Install a completed whole-document preparation directly without an extra text comparison.
-    pub(crate) fn install_prepared_replacement(&mut self, job: super::RewrapJob) {
+    pub(crate) fn install_prepared_replacement(&mut self, job: super::WrapJob) {
         debug_assert!(job.is_complete());
         self.prepared_replacement = None;
         let prev_version = self.rows_version();
@@ -103,11 +96,7 @@ impl DisplayMap {
         self.rebuild_fold_projection();
     }
 
-    pub(crate) fn stage_prepared_wrap(&mut self, job: super::RewrapJob, reset_folds: bool) {
-        self.stage_prepared_wrap_after(job, reset_folds, 1);
-    }
-
-    pub(crate) fn stage_prepared_wrap_trusted(&mut self, job: super::RewrapJob, reset_folds: bool) {
+    pub(crate) fn stage_prepared_wrap_trusted(&mut self, job: super::WrapJob, reset_folds: bool) {
         debug_assert!(job.is_complete());
         self.prepared_replacement = Some(PreparedReplacement {
             job,
@@ -119,7 +108,7 @@ impl DisplayMap {
 
     pub(crate) fn stage_prepared_wrap_after(
         &mut self,
-        job: super::RewrapJob,
+        job: super::WrapJob,
         reset_folds: bool,
         edit_count: usize,
     ) {
@@ -174,7 +163,8 @@ impl DisplayMap {
     }
 
     /// A number that changes whenever a buffer line may have taken different
-    /// display rows: an edit, a rewrap, a change of folds or of spacers.
+    /// display rows: an edit, a rewrap, a change of folds or of spacers. A wrap
+    /// width change rewraps over several frames, changing it on each.
     ///
     /// Compare versions for equality on the same map to invalidate cached
     /// queries. The counter can wrap; it is not a document revision or a count
@@ -381,16 +371,6 @@ impl DisplayMap {
 
     pub fn set_fold_candidates(&mut self, candidates: Vec<FoldRange>) {
         self.fold_map.set_candidates(candidates);
-        self.fold_map
-            .apply_initial_folds(&mut self.pending_initial_folds);
-        self.rebuild_fold_projection();
-    }
-
-    pub(crate) fn set_initial_folded_lines(&mut self, lines: impl IntoIterator<Item = usize>) {
-        self.pending_initial_folds.clear();
-        self.pending_initial_folds.extend(lines);
-        self.fold_map
-            .apply_initial_folds(&mut self.pending_initial_folds);
         self.rebuild_fold_projection();
     }
 
@@ -428,7 +408,6 @@ impl DisplayMap {
     }
 
     pub fn clear_folds(&mut self) {
-        self.pending_initial_folds.clear();
         self.fold_map.clear_folds();
         self.rebuild_fold_projection();
     }
@@ -443,7 +422,6 @@ impl DisplayMap {
     }
 
     pub(crate) fn set_folded_lines(&mut self, start_lines: impl IntoIterator<Item = usize>) {
-        self.pending_initial_folds.clear();
         self.fold_map.clear_folds();
         for line in start_lines {
             self.fold_map.set_folded(line, true);
@@ -467,7 +445,6 @@ impl DisplayMap {
     // ==================== Text and Layout Updates ====================
 
     pub fn adjust_folds_for_edit(&mut self, old_text: &Rope, range: &Range<usize>, new_text: &str) {
-        self.pending_initial_folds.clear();
         if self
             .prepared_replacement
             .as_ref()
@@ -507,7 +484,6 @@ impl DisplayMap {
         new_text: &Rope,
         edits: &[(Range<usize>, usize)],
     ) {
-        self.pending_initial_folds.clear();
         if edits.is_empty()
             || self
                 .prepared_replacement
@@ -734,26 +710,61 @@ impl DisplayMap {
         self.rebuild_fold_projection();
     }
 
-    pub(crate) fn begin_rewrap(
-        &self,
-        width: Option<Pixels>,
-        indent: WrappingIndent,
-    ) -> Option<super::RewrapJob> {
-        self.wrap_map.begin_rewrap(width, indent)
-    }
-    pub(crate) fn rewrap_is_current(&self, job: &super::RewrapJob) -> bool {
-        self.wrap_map.rewrap_is_current(job)
-    }
-    pub(crate) fn finish_rewrap(&mut self, job: super::RewrapJob) {
-        if self.wrap_map.finish_rewrap(job) {
-            self.rebuild_fold_projection();
-        }
-    }
-
     pub fn on_layout_changed(&mut self, wrap_width: Option<Pixels>, cx: &mut App) {
         if self.wrap_map.on_layout_changed(wrap_width, cx) {
             self.rebuild_fold_projection();
         }
+    }
+
+    /// Take `wrap_width` as the width to wrap at, leaving the buffer lines whose breaks may
+    /// change to [`Self::wrap_lines`] and [`Self::wrap_stale_lines`]. Until then they keep
+    /// their old rows.
+    pub(crate) fn begin_wrap_width(&mut self, wrap_width: Option<Pixels>, cx: &mut App) {
+        self.update_wrap_map(cx, |wrap_map, cx| wrap_map.begin_wrap_width(wrap_width, cx));
+    }
+
+    /// Whether some buffer line may still wait to be wrapped at the current width.
+    #[inline]
+    pub(crate) fn has_stale_lines(&self) -> bool {
+        self.wrap_map.wrapper().has_stale_rows()
+    }
+
+    /// Wrap at the current width those of `lines`, in ascending order, that still wait for it.
+    /// Returns whether any row moved. Lines long enough to take several frames keep their rows
+    /// until [`Self::wrap_stale_lines`] has wrapped them.
+    pub(crate) fn wrap_lines(&mut self, lines: &[usize], cx: &mut App) -> bool {
+        self.update_wrap_map(cx, |wrap_map, cx| wrap_map.wrap_rows(lines, cx)).1
+    }
+
+    /// Wrap at the current width the buffer lines of `lines` that wait for it, in order, until
+    /// `deadline` passes. Every call makes some progress. Returns the line to continue from:
+    /// `lines.end` once none of `lines` waits.
+    pub(crate) fn wrap_stale_lines(
+        &mut self,
+        lines: Range<usize>,
+        deadline: web_time::Instant,
+        cx: &mut App,
+    ) -> usize {
+        self.update_wrap_map(cx, |wrap_map, cx| {
+            wrap_map.wrap_stale_rows(lines, deadline, cx)
+        })
+        .0
+    }
+
+    /// Runs `update` and projects the folds again if it moved any row. Rows can move in place,
+    /// so the row count alone does not show it.
+    fn update_wrap_map<R>(
+        &mut self,
+        cx: &mut App,
+        update: impl FnOnce(&mut WrapMap, &mut App) -> R,
+    ) -> (R, bool) {
+        let version = self.wrap_map.wrapper().version();
+        let result = update(&mut self.wrap_map, cx);
+        let moved = self.wrap_map.wrapper().version() != version;
+        if moved {
+            self.rebuild_fold_projection();
+        }
+        (result, moved)
     }
 
     pub fn set_wrapping_indent(&mut self, wrapping_indent: WrappingIndent, cx: &mut App) {
@@ -914,6 +925,8 @@ impl DisplayMap {
             .visible_wrap_row_count_for_line(line, &self.fold_map)
     }
 
+    /// The wrap row count, before folding. While lines wait to be wrapped after a wrap width
+    /// change, it can change on the next frames.
     #[inline]
     pub fn wrap_row_count(&self) -> usize {
         self.wrap_map.wrap_row_count()

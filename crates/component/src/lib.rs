@@ -37,7 +37,6 @@ pub mod skeleton;
 pub mod spinner;
 pub mod status_bar;
 pub mod table;
-pub mod text;
 pub mod theme;
 pub mod toolbar;
 pub mod tooltip;

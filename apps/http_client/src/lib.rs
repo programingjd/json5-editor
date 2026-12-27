@@ -3,7 +3,9 @@
 use std::{cell::RefCell, sync::Arc};
 
 use gpui_kit::component::theme::Theme;
-use gpui_kit::{App, AppContext as _, ApplicationHandle, Entity, Global, Hsla, WindowOptions, rgb};
+use gpui_kit::{
+    App, AppContext as _, ApplicationHandle, Entity, Global, Hsla, Rgba, WindowOptions, rgb,
+};
 use js_sys::Function;
 use wasm_bindgen::prelude::*;
 
@@ -34,6 +36,14 @@ mod response_headers;
 #[path = "../../editor/src/search_panel.rs"]
 mod search_panel;
 mod tags_view;
+#[path = "../../editor/src/theme_host.rs"]
+mod theme_host;
+#[path = "../../editor/src/theme_import.rs"]
+mod theme_import;
+#[path = "../../editor/src/theme_picker.rs"]
+mod theme_picker;
+#[path = "../../editor/src/themes.rs"]
+mod themes;
 mod transfer_dialogs;
 use body_toolbar::{
     bordered_action_button, editor_separator_color, search_tooltip, toolbar_button_style,
@@ -48,6 +58,7 @@ mod workspace_tabs;
 
 use client::{ClientCallbacks, HttpClient, Workspace};
 use request_defaults::RequestDefaults;
+use theme_host::ColorScheme;
 
 thread_local! {
     static APPLICATION: RefCell<Option<ApplicationHandle>> = const { RefCell::new(None) };
@@ -59,6 +70,10 @@ impl Global for ClientView {}
 #[wasm_bindgen]
 pub fn run(
     dark: bool,
+    overridden: bool,
+    dark_theme: String,
+    light_theme: String,
+    custom_themes: String,
     inter: Vec<u8>,
     mono: Vec<u8>,
     inter_italic: Vec<u8>,
@@ -111,7 +126,13 @@ pub fn run(
         cx.text_system()
             .add_fonts(fonts)
             .expect("Register HTTP client fonts");
-        apply_theme(dark, cx);
+        let scheme = ColorScheme {
+            dark,
+            overridden,
+            dark_theme,
+            light_theme,
+        };
+        theme_host::init(scheme, &custom_themes, cx);
         let defaults = RequestDefaults::from_storage(&request_defaults);
         let history = serde_json::to_string(&defaults.history).expect("Serialize history settings");
         let window = gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
@@ -180,16 +201,35 @@ fn workspace_tab_foreground() -> Hsla {
     rgb(WORKSPACE_TAB_FOREGROUND).into()
 }
 
-fn apply_theme(dark: bool, cx: &mut App) {
-    let palette = palette::apply_theme(dark, cx);
+fn to_rgb(color: Hsla) -> themes::Rgb {
+    u32::from(Rgba::from(color)) >> 8
+}
+
+fn set_theme(cx: &mut App) {
+    let scheme = cx.global::<ColorScheme>();
+    let dark = scheme.dark;
+    let mut palette = theme_picker::palette(scheme.theme(dark), dark, cx);
+    // Responses have the background of the toolbar, where the selection of a theme
+    // can be invisible.
+    if let Some(accent) = palette.accent
+        && themes::contrast(to_rgb(palette.selection), to_rgb(palette.toolbar)) < 1.12
+    {
+        palette.selection = accent;
+    }
+    let palette = palette::apply(palette, cx);
     Theme::update(cx, |theme| {
-        theme.colors.tab_active = rgb(0x553d66).into();
-        theme.colors.tab_active_foreground = rgb(0xa9b7c6).into();
         theme.colors.table = palette.toolbar;
         theme.colors.table_head = palette.toolbar;
         theme.colors.table_head_foreground = palette.icon;
         theme.colors.table_hover = palette.hover;
         theme.colors.table_row_border = palette.border.opacity(0.5);
+        if let Some(accent) = palette.accent {
+            theme.colors.tab_active = accent;
+            theme.colors.tab_active_foreground = palette.foreground;
+            return;
+        }
+        theme.colors.tab_active = rgb(0x553d66).into();
+        theme.colors.tab_active_foreground = rgb(0xa9b7c6).into();
         if dark {
             let current_line = Hsla::from(rgb(0x524b5a)).opacity(0.5);
             Arc::make_mut(&mut theme.highlight_theme)
@@ -197,6 +237,9 @@ fn apply_theme(dark: bool, cx: &mut App) {
                 .editor_active_line = Some(current_line);
         }
     });
+    if let Some(view) = cx.try_global::<ClientView>().map(|view| view.0.clone()) {
+        view.update(cx, |view, cx| view.update_search_colors(cx));
+    }
 }
 
 fn update_app(update: impl FnOnce(&mut App)) {
@@ -286,16 +329,6 @@ fn update_view_in_window<T>(
 
 fn client_tab(tab_id: u32, cx: &App) -> Option<Entity<HttpClient>> {
     cx.try_global::<ClientView>()?.0.read(cx).tab(tab_id)
-}
-
-#[wasm_bindgen]
-pub fn set_color_scheme(dark: bool) {
-    update_app(|cx| {
-        if cx.has_global::<ClientView>() {
-            apply_theme(dark, cx);
-            cx.refresh_windows();
-        }
-    });
 }
 
 #[wasm_bindgen]

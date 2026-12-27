@@ -36,6 +36,27 @@ Upstream license: https://github.com/Omnibus-Type/Asap_Sharp/blob/main/OFL.txt
 Bundled license and copyright notices: assets/fonts/OFL.txt
 
 
+THEMES:
+
+VS Code themes
+--------------
+Nord: Copyright (C) 2017-present Arctic Ice Studio and Sven Greb.
+Source: https://github.com/nordtheme/visual-studio-code
+Nord Light: Copyright (c) 2026 Nord Light.
+Source: https://github.com/nord-light/vscode
+One Dark and One Light: Copyright (c) 2015 Mahmoud Ali.
+Sources: https://github.com/akamud/vscode-theme-onedark
+         https://github.com/akamud/vscode-theme-onelight
+GitHub Dark and GitHub Light: Copyright (c) 2020 Primer.
+Source: https://github.com/primer/github-vscode-theme
+Dracula: Copyright (c) 2016 Dracula Theme.
+Source: https://github.com/dracula/visual-studio-code
+Dracula Light: Copyright (c) 2016 Dracula Theme, Copyright (c) 2025 Mopsgamer.
+Source: https://github.com/Mopsgamer/dracula-highlighting
+License: MIT.
+Bundled licenses and copyright notices: assets/themes/LICENSE
+
+
 ICONS:
 
 JetBrains Icons
@@ -64,7 +85,7 @@ GPUI Kit (forked and modified)
 Copyright 2024-2026 Longbridge <https://longbridge.com>.
 Source: https://github.com/longbridge/gpui-kit
 License: Apache License, Version 2.0.
-Bundled copyright notice and license: assets/DEPENDENCY-LICENSES.zip (gpui-kit-1.0.0/LICENSE-APACHE)
+Bundled copyright notice and license: assets/DEPENDENCY-LICENSES.zip (gpui-kit-1.1.0/LICENSE-APACHE)
 This notice is retained with the GPUI Kit-derived asset support code.
 
 License texts and original copyright notices remain with the relevant assets.

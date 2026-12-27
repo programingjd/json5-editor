@@ -11,6 +11,16 @@ const notices = {
     ...github('JetBrains Darcula theme', 'JetBrains/intellij-community', 'master', 'LICENSE.txt', 'Apache-2.0'),
     repository: 'https://github.com/JetBrains/intellij-community/blob/master/platform/platform-resources/src/DefaultColorSchemesManager.xml',
   }],
+  // The HTTP client shares this file, but only has the default themes.
+  editor_themes: [
+    github('Nord', 'nordtheme/visual-studio-code', 'develop', 'license', 'MIT', 'https://www.nordtheme.com/'),
+    github('Nord Light', 'nord-light/vscode', 'main', 'LICENSE', 'MIT'),
+    github('Atom One Dark', 'akamud/vscode-theme-onedark', 'master', 'LICENSE', 'MIT'),
+    github('Atom One Light', 'akamud/vscode-theme-onelight', 'master', 'LICENSE', 'MIT'),
+    github('GitHub themes', 'primer/github-vscode-theme', 'main', 'LICENSE', 'MIT'),
+    github('Dracula', 'dracula/visual-studio-code', 'main', 'LICENSE', 'MIT', 'https://draculatheme.com/'),
+    github('Dracula Highlighting', 'Mopsgamer/dracula-highlighting', 'main', 'LICENSE.txt', 'MIT'),
+  ],
   icons: [{
     ...github('JetBrains Icons', 'JetBrains/intellij-community', 'master', 'LICENSE.txt', 'Apache-2.0', 'https://intellij-icons.jetbrains.design/'),
     repository: 'https://github.com/JetBrains/intellij-community/tree/master/platform/icons',
@@ -18,6 +28,7 @@ const notices = {
   fonts: [
     github('Inter', 'rsms/inter', 'master', 'LICENSE.txt', 'OFL-1.1', 'https://rsms.me/inter/'),
     github('CommitMono', 'eigilnikolajsen/commit-mono', 'main', 'LICENSE-FONT', 'OFL-1.1', 'https://commitmono.com/'),
+    github('Asap Sharp', 'Omnibus-Type/Asap_Sharp', 'main', 'OFL.txt', 'OFL-1.1', 'https://omnibus-type.com/'),
   ],
   libraries: [
     { ...github('GPUI', 'zed-industries/zed', 'main', 'LICENSE-APACHE', 'Apache-2.0', 'https://gpui.rs/'), attribution: 'by Zed Industries' },

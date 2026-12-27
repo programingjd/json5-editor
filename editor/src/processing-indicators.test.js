@@ -138,7 +138,7 @@ test('undo/redo replay indicators share top-right spinner and respect blocking o
   indicators.parsing(false);
   assert.equal(parsing.hidden, true);
 
-  // Redo label and blocking overlay hiding/restoring across loading, converting, and layout.
+  // Redo label and blocking overlay hiding/restoring across loading and converting.
   indicators.replaying('redo');
   assert.equal(parsing.hidden, false);
   assert.equal(parsing.attributes['aria-live'], 'polite');
@@ -151,11 +151,6 @@ test('undo/redo replay indicators share top-right spinner and respect blocking o
   assert.equal(parsing.hidden, false);
   assert.equal(parsing.attributes['aria-live'], 'polite');
   assert.equal(label.textContent, 'Redoing changes');
-
-  indicators.layout(true);
-  assert.equal(parsing.hidden, true);
-  indicators.layout(false);
-  assert.equal(parsing.hidden, false);
 
   indicators.loading({ name: 'big.json5', bytes: 0, abortable: true });
   assert.equal(parsing.hidden, true);

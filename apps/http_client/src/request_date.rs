@@ -280,7 +280,13 @@ impl Render for DateField {
                                         .cursor_pointer()
                                         .accessibility_label(format!("Choose {label}"))
                                         .tooltip("Open calendar")
-                                        .child(field_button_icon(OPEN, rems(0.75), muted, true)),
+                                        .child(field_button_icon(
+                                            OPEN,
+                                            rems(0.75),
+                                            muted,
+                                            true,
+                                            cx,
+                                        )),
                                 )
                                 .on_open_change(cx.listener(|this, open, _, cx| {
                                     if *open {
@@ -307,7 +313,7 @@ impl Render for DateField {
                                 .disabled(!has_value)
                                 .accessibility_label(format!("Clear {label}"))
                                 .tooltip("Clear date")
-                                .child(field_button_icon(CLEAR, rems(0.75), muted, has_value))
+                                .child(field_button_icon(CLEAR, rems(0.75), muted, has_value, cx))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.input
                                         .update(cx, |input, cx| input.set_value("", window, cx));

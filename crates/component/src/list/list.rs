@@ -1,5 +1,5 @@
+use std::ops::Range;
 use std::time::Duration;
-use std::{cell::Cell, ops::Range, rc::Rc};
 
 use crate::actions::{Cancel, Confirm, SelectDown, SelectUp};
 use crate::input::InputState;
@@ -10,12 +10,12 @@ use crate::{
     scroll::Scrollbar,
     v_flex,
 };
-use crate::{ElementExt as _, Icon, IndexPath, Selectable, Sizable, StyledExt};
+use crate::{Icon, IndexPath, Selectable, Sizable, StyledExt};
 use crate::{VirtualListScrollHandle, list::ListDelegate, v_virtual_list};
 use gpui::{
     App, AvailableSpace, ClickEvent, Context, DefiniteLength, EdgesRefinement, EventEmitter,
-    ListSizingBehavior, Pixels, RenderOnce, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, StyleRefinement, Subscription, px, size,
+    ListSizingBehavior, RenderOnce, Role, ScrollStrategy, SharedString, StatefulInteractiveElement,
+    StyleRefinement, Subscription, px, size,
 };
 use gpui::{
     AppContext, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
@@ -57,8 +57,6 @@ struct ListOptions {
     scrollbar_visible: bool,
     search_placeholder: Option<SharedString>,
     max_height: Option<Length>,
-    record_items_height: bool,
-    hold_items_height: bool,
     paddings: EdgesRefinement<DefiniteLength>,
 }
 
@@ -68,8 +66,6 @@ impl Default for ListOptions {
             size: Size::default(),
             scrollbar_visible: true,
             max_height: None,
-            record_items_height: false,
-            hold_items_height: false,
             search_placeholder: None,
             paddings: EdgesRefinement::default(),
         }
@@ -89,8 +85,6 @@ pub struct ListState<D: ListDelegate> {
     deferred_scroll_to_index: Option<(IndexPath, ScrollStrategy)>,
     mouse_right_clicked_index: Option<IndexPath>,
     reset_on_cancel: bool,
-    /// Items height recorded on the first paint while `hold_items_height` is on.
-    held_items_height: Rc<Cell<Option<Pixels>>>,
     searchable: bool,
     selectable: bool,
     _search_task: Task<()>,
@@ -124,17 +118,10 @@ where
             mouse_right_clicked_index: None,
             scroll_handle: VirtualListScrollHandle::new(),
             reset_on_cancel: true,
-            held_items_height: Rc::default(),
             _search_task: Task::ready(()),
             _load_more_task: Task::ready(()),
             _query_input_subscription,
         }
-    }
-
-    /// Forget the items height held by [`List::hold_items_height`], so the
-    /// next paint records it again. Call it when a popup menu is closed.
-    pub(crate) fn reset_held_items_height(&self) {
-        self.held_items_height.set(None);
     }
 
     pub fn searchable(mut self, searchable: bool) -> Self {
@@ -609,13 +596,6 @@ where
         let rows_cache = self.rows_cache.clone();
         let scrollbar_visible = self.options.scrollbar_visible;
         let scroll_handle = self.scroll_handle.clone();
-        let record_items_height = self.options.record_items_height;
-        let held_items_height = self.held_items_height.clone();
-        let items_min_height = self
-            .options
-            .hold_items_height
-            .then(|| held_items_height.get())
-            .flatten();
         let item_to_measure_index = rows_cache
             .position_of(&self.item_to_measure_index)
             .or_else(|| rows_cache.first_entry_position())
@@ -626,14 +606,6 @@ where
             .relative()
             .size_full()
             .when_some(self.options.max_height, |this, h| this.max_h(h))
-            .when_some(items_min_height, |this, h| this.min_h(h))
-            .when(record_items_height, |this| {
-                this.on_prepaint(move |bounds, _, _| {
-                    if held_items_height.get().is_none() && bounds.size.height > px(0.) {
-                        held_items_height.set(Some(bounds.size.height));
-                    }
-                })
-            })
             .overflow_hidden()
             .when(items_count == 0, |this| {
                 this.child(self.delegate.render_empty(window, cx))
@@ -835,17 +807,6 @@ where
 
     pub fn search_placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
         self.options.search_placeholder = Some(placeholder.into());
-        self
-    }
-
-    /// Record the items area height on its first paint and, while `hold` is
-    /// true, keep the area at least that tall, so a search that filters items
-    /// does not shrink (and move) a popup menu opened above its trigger.
-    ///
-    /// Reset with [`ListState::reset_held_items_height`].
-    pub(crate) fn hold_items_height(mut self, hold: bool) -> Self {
-        self.options.record_items_height = true;
-        self.options.hold_items_height = hold;
         self
     }
 }

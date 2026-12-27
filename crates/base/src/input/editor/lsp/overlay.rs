@@ -140,11 +140,43 @@ impl InputBaseState<EditorMode> {
             new_text.clone_from(insert_text);
             range = range.end..range.end;
         }
+        let additional = self.additional_completion_edits(item, &range);
         self.completion_inserting = true;
-        let range = self.range_to_utf16(&range);
-        self.replace_text_in_range_silent(Some(range), &new_text, window, cx);
+        if additional.is_empty() {
+            let range = self.range_to_utf16(&range);
+            self.replace_text_in_range_silent(Some(range), &new_text, window, cx);
+        } else {
+            self.replace_completion(range, new_text, additional, window, cx);
+        }
         self.completion_inserting = false;
         self.focus(window, cx);
+    }
+
+    /// [`CompletionItem::additional_text_edits`] in byte offsets.
+    ///
+    /// The protocol forbids them to overlap `main` or each other. An item that
+    /// breaks the rule only inserts its text.
+    fn additional_completion_edits(
+        &self,
+        item: &CompletionItem,
+        main: &Range<usize>,
+    ) -> Vec<(Range<usize>, String)> {
+        let edits: Vec<_> = item
+            .additional_text_edits
+            .iter()
+            .flatten()
+            .map(|edit| {
+                let start = self.text.position_to_offset(&edit.range.start);
+                let end = self.text.position_to_offset(&edit.range.end);
+                (start..end.max(start), edit.new_text.clone())
+            })
+            .collect();
+        let mut ranges: Vec<_> = edits.iter().map(|(range, _)| range).chain([main]).collect();
+        ranges.sort_by_key(|range| (range.start, range.end));
+        if ranges.windows(2).any(|pair| pair[0].end > pair[1].start) {
+            return Vec::new();
+        }
+        edits
     }
 
     #[doc(hidden)]

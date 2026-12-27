@@ -42,7 +42,6 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         let layout = self.last_layout.as_ref()?;
         let line_height = layout.line_height;
-        let laid_out = layout.visible_range_offset.clone();
         let origin = self.last_bounds?.origin;
         let viewport = self.input_bounds;
         // An end scrolled out of the input gets no handle. Its line may not
@@ -50,10 +49,10 @@ impl<M: InputModeKind> InputBaseState<M> {
         // side, which is all the other end's drag needs to know about it.
         let caret_box = |offset: usize, stand_in_y: Pixels| {
             let (_, _, position) = self.line_and_position_for_offset(offset);
-            match position.filter(|_| laid_out.contains(&offset) || laid_out.end == offset) {
-                Some(position) => caret_line_box(origin + position, line_height),
-                None => caret_line_box(point(viewport.left(), stand_in_y), line_height),
-            }
+            let position = position.map_or(point(viewport.left(), stand_in_y), |position| {
+                origin + position
+            });
+            caret_line_box(position, line_height)
         };
         let start = caret_box(range.0, viewport.top() - line_height);
         let end = caret_box(range.1, viewport.bottom());
@@ -183,6 +182,10 @@ impl<M: InputModeKind> InputBaseState<M> {
 
                 let (offset, line_end_affinity, _) =
                     self.resolve_mouse_position(event.start_position);
+                // A press on a collapsed range, or past it, takes all of it.
+                let offset = self
+                    .collapsed_range_start_at(event.start_position)
+                    .unwrap_or(offset);
                 self.selections.remove_all_but_active();
                 self.set_cursor_to(offset);
                 self.select_word(offset, window, cx);

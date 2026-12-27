@@ -223,11 +223,6 @@ impl TextInputState {
         ))
     }
 
-    pub(crate) fn replace_all(&self, value: String, window: &mut Window, cx: &mut App) {
-        dispatch!(self, |state| state
-            .update(cx, |state, cx| state.replace_all(value, window, cx)))
-    }
-
     /// Clicks the search panel's Replace button. Returns `false` unless the
     /// panel is open in replace mode.
     pub(super) fn replace_search_next(&self, window: &mut Window, cx: &mut App) -> bool {

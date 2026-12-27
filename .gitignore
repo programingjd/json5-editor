@@ -6,6 +6,7 @@
 /.tools/
 /patches/
 /target/
+/browsers/
 /trivy
 /trivy.exe
 /README-agent.md
@@ -30,4 +31,3 @@ Desktop.ini
 # Local dependencies and caches
 node_modules/
 __pycache__/
-

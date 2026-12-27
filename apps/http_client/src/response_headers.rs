@@ -504,6 +504,7 @@ impl Render for ResponseHeaders {
                                         rems(0.875),
                                         cx.theme().foreground,
                                         !self.query_input.read(cx).value().is_empty(),
+                                        cx,
                                     ))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.query_input.update(cx, |input, cx| {

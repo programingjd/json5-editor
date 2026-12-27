@@ -1,10 +1,12 @@
 import { loadFonts } from '../../editor/src/font-loader.js';
 import asapSharpUrl from '../../assets/fonts/AsapSharp.woff2?url';
-import { readColorScheme, observeColorScheme } from '../../editor/src/color-scheme.js';
+import { readColorScheme, readCustomThemes } from '../../editor/src/color-scheme.js';
+import { applyColorScheme, installThemeControls } from '../../editor/src/theme-controls.js';
 import sbomUrl from '../../assets/sbom.json?url';
 import {
-  installEditorShortcuts, preserveHistoryMouseButtons, preserveNativeContextMenu,
+  installEditorShortcuts, preserveHistoryMouseButtons, preserveNativeContextMenu, preserveNativePaste,
 } from '../../editor/src/browser-shortcuts.js';
+import { installNativeCopy } from '../../editor/src/clipboard.js';
 import { DocumentClient } from '../../editor/src/document-client.js';
 import '../../editor/src/editor-shell.css';
 import { extractBinaryFile, isHtmlResponse, prepareRequestBody } from './transport.js';
@@ -41,18 +43,22 @@ import {
 } from './request-transfer.js';
 import { createClipboardMonitor } from './clipboard-monitor.js';
 import init, {
-  advance_body_preparation, apply_syntax, begin_response, binary_drop_tab, binary_paste_tab,
+  add_found_archive, add_found_themes, advance_body_preparation, apply_syntax, begin_response, binary_drop_tab, binary_paste_tab,
   body_preparation_progress, cancel_body_preparation, consume_custom_context_menu, finish_archive,
   finish_saved_request_delete, finish_saved_request_restore, open_archived_request,
   open_history_request, finish_body_action, finish_export, finish_import, finish_prepared_body_action,
   finish_request_error,
-  finish_request_search, handle_editor_shortcut, import_curl, install_body,
+  finish_request_search, finish_theme_search, handle_editor_shortcut, import_curl, import_theme, install_body,
   install_non_json_response, looks_like_curl, mark_request_run, open_import_dialog,
   paste_request_cookies, prepare_body, prepare_body_bytes, restore_open_tabs, run, save_open_tabs,
   selected_response_text, set_binary_drag_over, set_binary_file, set_clipboard_curl,
-  set_color_scheme, set_request_loading, set_tab_uuid, set_transfer_busy, sync_shared_storage,
+  set_color_scheme, set_custom_themes, set_request_loading, set_tab_uuid, set_transfer_busy, sync_shared_storage,
   take_pending_body_action,
 } from './wasm/gpui_http_client_web.js';
+
+const THEME_HOST = {
+  add_found_archive, add_found_themes, finish_theme_search, import_theme, set_color_scheme, set_custom_themes,
+};
 
 function downloadName({ headers, url }) {
   const disposition = headers.find(([name]) => name.toLowerCase() === 'content-disposition')?.[1] ?? '';
@@ -548,6 +554,8 @@ export async function startHttpClient({
   windowSessionStorage = globalThis.sessionStorage,
 } = {}) {
   const stopHistory = preserveHistoryMouseButtons();
+  const stopPreservingPaste = preserveNativePaste();
+  const stopNativeCopy = installNativeCopy();
   const db = createRequestDatabase({ idbFactory });
   const [{ inter, mono, interItalic }, asapSharp] = await Promise.all([
     loadFonts(),
@@ -1824,6 +1832,8 @@ export async function startHttpClient({
   const ready = history => queueMicrotask(() => {
     retention = parseRetentionFromDefaults(requestDefaults) ?? JSON.parse(history);
     workspaceReady = true;
+    // The color scheme can also change during async graphics init.
+    applyColorScheme(THEME_HOST);
     // Start after ClientView exists so the initial clipboard check isn't dropped during async graphics init.
     if (!pageClosing) clipboardMonitor.start();
     const restored = rememberTabs && restoreOpenTabs();
@@ -2231,9 +2241,10 @@ export async function startHttpClient({
     });
   };
 
+  const { dark, overridden, darkTheme, lightTheme } = readColorScheme();
   try {
     run(
-      readColorScheme().dark, inter, mono, interItalic, asapSharp, send, queueEdit, loadRequest,
+      dark, overridden, darkTheme, lightTheme, readCustomThemes(), inter, mono, interItalic, asapSharp, send, queueEdit, loadRequest,
       pickBinary, clearBinary, downloadResponse, bodyAction, closeTab, archiveTab, duplicateTab,
       importCurl, ready, initialMetadata, requestDefaults, persistRequestDefaults,
       listSavedRequests, restoreSavedRequest, deleteSavedRequest, previewSavedRequest,
@@ -2356,12 +2367,7 @@ export async function startHttpClient({
   window.addEventListener('drop', onDrop);
   window.addEventListener('paste', onPaste, { capture: true });
 
-  let dark = readColorScheme().dark;
-  const stopTheme = observeColorScheme(state => {
-    if (dark === state.dark) return;
-    dark = state.dark;
-    set_color_scheme(dark);
-  });
+  const stopThemeControls = installThemeControls(THEME_HOST);
   const onVisibilityChange = () => {
     if (document.visibilityState === 'visible') onWindowResume();
     else if (rememberTabs && document.visibilityState === 'hidden') void persistOpenTabs();
@@ -2419,8 +2425,10 @@ export async function startHttpClient({
     document.removeEventListener('visibilitychange', onVisibilityChange);
     window.removeEventListener('pageshow', onPageShow);
     window.removeEventListener('focus', onWindowResume);
-    stopTheme();
+    stopThemeControls();
     stopHistory();
+    stopPreservingPaste();
+    stopNativeCopy();
     stopContextMenu();
     stopEditorShortcuts();
     clipboardMonitor.stop();

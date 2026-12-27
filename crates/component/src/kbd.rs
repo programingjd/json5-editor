@@ -171,7 +171,15 @@ impl Kbd {
             } else {
                 key.modifiers.platform
             };
-            if !other_platform && key != &result.stroke && !result.alternatives.contains(key) {
+            // Shift+Delete, Ctrl+Insert and Shift+Insert work, but listing them
+            // next to the usual clipboard shortcuts only widens the menus.
+            let legacy_clipboard =
+                key.key == "insert" || (key.key == "delete" && key.modifiers.shift);
+            if !other_platform
+                && !legacy_clipboard
+                && key != &result.stroke
+                && !result.alternatives.contains(key)
+            {
                 result.alternatives.push(key.clone());
             }
         }

@@ -387,7 +387,7 @@ fn timeout_field(
     let input = timeout.clone();
     let muted = cx.theme().muted_foreground;
     let placeholder = param_placeholder_color(cx);
-    let chevron = field_button_icon(CHEVRON_ICON, rems(0.75), muted, true);
+    let chevron = field_button_icon(CHEVRON_ICON, rems(0.75), muted, true, cx);
     let menu = field_button("timeout-options", cx)
         .with_size(Size::Small)
         .cursor_pointer()
@@ -523,7 +523,7 @@ pub(super) fn minimize_json_control(
 fn setting_switch(id: &'static str, label: &'static str, enabled: bool, cx: &App) -> Button {
     let palette = palette::get(cx);
     let track = if enabled {
-        palette.selection
+        palette.accent.unwrap_or(palette.selection)
     } else {
         palette.hover
     };
@@ -538,6 +538,8 @@ fn setting_switch(id: &'static str, label: &'static str, enabled: bool, cx: &App
         .accessibility_label(label)
         .toggled(enabled)
         .cursor_pointer()
+        // The faint track of the button style only shows in the default themes.
+        .when(palette.accent.is_some(), |button| button.bg(track))
         .w_8()
         .h_4()
         .p_0p5()
@@ -692,7 +694,7 @@ impl RequestDefaultsDialog {
                             .text_color(muted)
                             .child(mode.label(self.history.limit())),
                     )
-                    .child(field_button_icon(CHEVRON_ICON, rems(0.75), muted, true))
+                    .child(field_button_icon(CHEVRON_ICON, rems(0.75), muted, true, cx))
                     .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                         [
                             (HistoryMode::Days, "Days"),

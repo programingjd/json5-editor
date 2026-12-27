@@ -12,11 +12,14 @@ use gpui_kit::{
     Window, div, prelude::FluentBuilder as _, rems,
 };
 
+use crate::theme_picker::ThemePicker;
+
 const REPOSITORY: &str = "https://github.com/programingjd/json5-editor";
 
 #[derive(Clone, Copy)]
 pub(super) enum InfoPage {
     Shortcuts,
+    Theme,
     About,
     Revert,
 }
@@ -47,6 +50,7 @@ struct RawNotice {
 #[derive(serde::Deserialize)]
 struct NoticeSections {
     color_schemes: Vec<RawNotice>,
+    editor_themes: Vec<RawNotice>,
     icons: Vec<RawNotice>,
     fonts: Vec<RawNotice>,
     libraries: Vec<RawNotice>,
@@ -55,6 +59,7 @@ struct NoticeSections {
 pub(super) struct InfoDialogs {
     editor: Entity<EditorState>,
     page: Option<InfoPage>,
+    theme_picker: Option<Entity<ThemePicker>>,
     focus: FocusHandle,
     repository_focus: FocusHandle,
     license_focus: FocusHandle,
@@ -102,6 +107,7 @@ impl InfoDialogs {
             let color_schemes = notices
                 .color_schemes
                 .into_iter()
+                .chain(notices.editor_themes)
                 .map(&mut convert)
                 .collect();
             let icons = notices.icons.into_iter().map(&mut convert).collect();
@@ -110,6 +116,7 @@ impl InfoDialogs {
             Self {
                 editor: editor.clone(),
                 page: None,
+                theme_picker: None,
                 focus: cx.focus_handle(),
                 repository_focus: cx.focus_handle().tab_stop(true),
                 license_focus: cx.focus_handle().tab_stop(true),
@@ -150,10 +157,15 @@ impl InfoDialogs {
             self.return_focus = window.focused(cx);
         }
         self.page = Some(page);
-        if matches!(page, InfoPage::Revert) {
-            self.cancel_focus.focus(window, cx);
-        } else {
-            self.focus.focus(window, cx);
+        self.theme_picker = None;
+        match page {
+            InfoPage::Revert => self.cancel_focus.focus(window, cx),
+            InfoPage::Theme => {
+                let picker = cx.new(|cx| ThemePicker::new(window, cx));
+                picker.update(cx, |picker, cx| picker.focus(window, cx));
+                self.theme_picker = Some(picker);
+            }
+            InfoPage::Shortcuts | InfoPage::About => self.focus.focus(window, cx),
         }
         cx.notify();
     }
@@ -162,6 +174,7 @@ impl InfoDialogs {
         if self.page.take().is_none() {
             return false;
         }
+        self.theme_picker = None;
         if let Some(focus) = self.return_focus.take() {
             focus.focus(window, cx);
         } else {
@@ -191,7 +204,8 @@ impl InfoDialogs {
             .accessibility_label("More actions")
             .tooltip("More actions")
             .dropdown_menu(move |menu, window, cx| {
-                [InfoPage::Shortcuts, InfoPage::About].into_iter().fold(
+                let pages = [InfoPage::Shortcuts, InfoPage::Theme, InfoPage::About];
+                pages.into_iter().fold(
                     menu.with_size(Size::Small)
                         .min_w(window.rem_size() * 9.)
                         .item_colors(cx.theme().popover_foreground, cx.theme().selection),
@@ -199,6 +213,7 @@ impl InfoDialogs {
                         let owner = owner.clone();
                         let label = match page {
                             InfoPage::Shortcuts => "Keyboard Shortcuts",
+                            InfoPage::Theme => "Theme",
                             InfoPage::About => "About",
                             InfoPage::Revert => unreachable!(),
                         };
@@ -214,6 +229,10 @@ impl InfoDialogs {
                                             .data(match page {
                                                 InfoPage::Shortcuts => include_bytes!(
                                                     "../../../assets/icons/keyboard.svg"
+                                                )
+                                                .as_slice(),
+                                                InfoPage::Theme => include_bytes!(
+                                                    "../../../assets/icons/palette.svg"
                                                 )
                                                 .as_slice(),
                                                 InfoPage::About => {
@@ -568,7 +587,7 @@ pub(super) fn credits_separator(cx: &App) -> gpui_kit::Div {
     div().w_full().h(gpui_kit::px(1.)).flex_shrink_0().bg(color)
 }
 
-fn about_link(
+pub(super) fn about_link(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     url: impl Into<SharedString>,
@@ -605,8 +624,15 @@ impl Render for InfoDialogs {
         };
         let content = match page {
             InfoPage::Shortcuts => crate::shortcuts::render(cx).into_any_element(),
+            InfoPage::Theme => div().children(self.theme_picker.clone()).into_any_element(),
             InfoPage::About => self.about(window, cx).into_any_element(),
             InfoPage::Revert => self.revert_confirmation(cx).into_any_element(),
+        };
+        let (theme_width, theme_padding) = crate::theme_picker::panel_size(window);
+        let title = match page {
+            InfoPage::Shortcuts => Some("Keyboard Shortcuts"),
+            InfoPage::Theme => Some("Theme"),
+            InfoPage::About | InfoPage::Revert => None,
         };
         crate::overlay_frame::root("information-overlay", cx)
             .on_key_down(
@@ -621,16 +647,17 @@ impl Render for InfoDialogs {
             .child(
                 crate::overlay_frame::page("information-page").child(
                     crate::overlay_frame::panel(cx)
-                        .w(rems(
-                            if matches!(page, InfoPage::About | InfoPage::Shortcuts) {
-                                36.
-                            } else {
-                                42.
-                            },
-                        ))
+                        .w(rems(match page {
+                            InfoPage::About | InfoPage::Shortcuts => 36.,
+                            InfoPage::Theme => theme_width,
+                            InfoPage::Revert => 42.,
+                        }))
+                        .when(matches!(page, InfoPage::Theme), |panel| {
+                            panel.px(rems(theme_padding))
+                        })
                         .gap_4()
                         .track_focus(&self.focus)
-                        .when(matches!(page, InfoPage::Shortcuts), |panel| {
+                        .when_some(title, |panel, title| {
                             panel.child(
                                 div()
                                     .w_full()
@@ -638,7 +665,7 @@ impl Render for InfoDialogs {
                                     .text_center()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(crate::editor_heading_color(cx))
-                                    .child("Keyboard Shortcuts"),
+                                    .child(title),
                             )
                         })
                         .child(content)

@@ -8,69 +8,46 @@ pub(crate) use completion_menu::*;
 pub(crate) use diagnostic_popover::*;
 pub(crate) use hover_popover::*;
 
+use std::ops::Range;
+
 use gpui::{
-    App, Div, ElementId, Entity, InteractiveElement as _, SharedString, Stateful, StyleRefinement,
-    Styled as _, Window, div, rems,
+    App, Div, ElementId, HighlightStyle, InteractiveElement as _, SharedString, Stateful,
+    Styled as _, div,
 };
+use gpui_base::SelectableText;
 
-use crate::{
-    ActiveTheme, ThemeStyled as _,
-    text::{TextView, TextViewState, TextViewStyle},
-};
+use crate::{ActiveTheme, ThemeStyled as _};
 
-pub(super) fn render_markdown(
-    id: impl Into<ElementId>,
-    markdown: impl Into<SharedString>,
-    _: &mut Window,
-    cx: &mut App,
-) -> TextView {
-    configure_markdown(TextView::markdown(id, markdown), cx)
+/// Selectable popover text, with its `code` spans set off by a background instead of backticks.
+fn popover_text(id: impl Into<ElementId>, message: &SharedString, cx: &App) -> SelectableText {
+    let (text, code) = code_spans(message);
+    let style = HighlightStyle {
+        background_color: Some(cx.theme().accent),
+        ..Default::default()
+    };
+    SelectableText::new(id, text).highlights(code.into_iter().map(|range| (range, style)))
 }
 
-pub(super) fn render_markdown_state(state: &Entity<TextViewState>, cx: &App) -> TextView {
-    configure_markdown(TextView::new(state), cx)
-}
-
-fn configure_markdown(view: TextView, cx: &App) -> TextView {
-    view
-        .style(
-            TextViewStyle::default()
-                .paragraph_gap(rems(0.5))
-                .heading_font_size(|level, rem_size| match level {
-                    1..=3 => rem_size * 1,
-                    4 => rem_size * 0.9,
-                    _ => rem_size * 0.8,
-                })
-                .code_block(
-                    StyleRefinement::default()
-                        .bg(cx.theme().transparent)
-                        .p_0()
-                        .border_0()
-                        .rounded_none()
-                        .text_size(rems(0.75)),
-                ),
-        )
-        // A hover is already one contextual card. Keep fenced signatures
-        // highlighted, but omit the repeated per-block language/action header.
-        .code_block_actions(|_, _, _| gpui::Empty)
-        .on_link_click(|destination, event, _, cx| {
-            // Empty/unresolved Markdown references are not URLs. In particular,
-            // NSURL accepts an empty relative URL which Launch Services rejects.
-            let activate = match event {
-                gpui::ClickEvent::Mouse(click) => matches!(
-                    click.up.button,
-                    gpui::MouseButton::Left | gpui::MouseButton::Middle
-                ),
-                gpui::ClickEvent::Keyboard(_) => true,
-                gpui::ClickEvent::Touch(click) => !click.long_press,
-            };
-            if activate
-                && (destination.starts_with("https://") || destination.starts_with("http://"))
-            {
-                cx.open_url(destination);
-            }
-        })
-        .selectable(true)
+fn code_spans(message: &SharedString) -> (SharedString, Vec<Range<usize>>) {
+    if message.matches('`').count() < 2 {
+        return (message.clone(), Vec::new());
+    }
+    let mut text = String::with_capacity(message.len());
+    let mut spans = Vec::new();
+    let mut rest = message.as_ref();
+    while let Some((before, after)) = rest.split_once('`')
+        && let Some((code, after)) = after.split_once('`')
+    {
+        text.push_str(before);
+        let start = text.len();
+        text.push_str(code);
+        if start < text.len() {
+            spans.push(start..text.len());
+        }
+        rest = after;
+    }
+    text.push_str(rest);
+    (text.into(), spans)
 }
 
 pub(super) fn editor_popover(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {

@@ -21,14 +21,12 @@ export function createProcessingIndicators(abort, cancelAction = () => {}) {
   const fill = bar.firstElementChild;
   const spinner = overlay.querySelector('.processing-spinner');
   const abortButton = document.getElementById('abort-loading');
-  const actions = abortButton.closest('.loading-actions');
   const parsing = document.getElementById('parser-busy');
   const parsingLabel = parsing.querySelector('.visually-hidden');
   let previousFocus = null;
   let parsingBusy = false;
   let indentingBusy = false;
   let replayActivity = '';
-  let layoutBusy = false;
   let actionState = null;
   let loadingState = null;
   const updateParsing = () => {
@@ -100,7 +98,7 @@ export function createProcessingIndicators(abort, cancelAction = () => {}) {
   // Blocking operations share one surface, focus trap and canvas lock.
   // Loading takes priority; focus returns after every blocking operation finishes.
   const updateOverlay = () => {
-    if (!loadingState && !layoutBusy && !actionState) {
+    if (!loadingState && !actionState) {
       const restoreFocus = overlay.contains(document.activeElement);
       overlay.hidden = true;
       for (const [canvas, inert] of canvasStates) canvas.inert = inert;
@@ -114,13 +112,11 @@ export function createProcessingIndicators(abort, cancelAction = () => {}) {
       updateParsing();
       return;
     }
-    overlay.dataset.mode = loadingState ? 'loading' : actionState ? 'action' : 'layout';
+    overlay.dataset.mode = loadingState ? 'loading' : 'action';
     progress.hidden = !loadingState;
     spinner.hidden = !!loadingState;
-    const cancellable = loadingState || actionState;
-    actions.hidden = !cancellable;
     abortButton.textContent = loadingState ? 'Abort' : 'Cancel';
-    abortButton.disabled = !(loadingState?.abortable || actionState?.abortable);
+    abortButton.disabled = !(loadingState ?? actionState).abortable;
     if (loadingState) {
       title.textContent = `Loading ${loadingState.name}`;
       const bytes = Math.max(0, loadingState.bytes ?? 0);
@@ -140,10 +136,8 @@ export function createProcessingIndicators(abort, cancelAction = () => {}) {
         bar.removeAttribute('aria-valuenow');
         fill.style.removeProperty('width');
       }
-    } else if (actionState) {
-      title.textContent = ACTION_TITLES[actionState.kind] ?? 'Processing document';
     } else {
-      title.textContent = 'Updating layout';
+      title.textContent = ACTION_TITLES[actionState.kind] ?? 'Processing document';
     }
     if (overlay.hidden) {
       previousFocus = document.activeElement;
@@ -161,10 +155,6 @@ export function createProcessingIndicators(abort, cancelAction = () => {}) {
   return {
     loading(state) {
       loadingState = state;
-      updateOverlay();
-    },
-    layout(busy) {
-      layoutBusy = busy;
       updateOverlay();
     },
     action(state) {

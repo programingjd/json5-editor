@@ -8,6 +8,57 @@
       "license_url": "https://github.com/JetBrains/intellij-community/blob/master/LICENSE.txt"
     }
   ],
+  "editor_themes": [
+    {
+      "name": "Nord",
+      "website": "https://www.nordtheme.com/",
+      "license": "MIT",
+      "repository": "https://github.com/nordtheme/visual-studio-code",
+      "license_url": "https://github.com/nordtheme/visual-studio-code/blob/develop/license"
+    },
+    {
+      "name": "Nord Light",
+      "website": "",
+      "license": "MIT",
+      "repository": "https://github.com/nord-light/vscode",
+      "license_url": "https://github.com/nord-light/vscode/blob/main/LICENSE"
+    },
+    {
+      "name": "Atom One Dark",
+      "website": "",
+      "license": "MIT",
+      "repository": "https://github.com/akamud/vscode-theme-onedark",
+      "license_url": "https://github.com/akamud/vscode-theme-onedark/blob/master/LICENSE"
+    },
+    {
+      "name": "Atom One Light",
+      "website": "",
+      "license": "MIT",
+      "repository": "https://github.com/akamud/vscode-theme-onelight",
+      "license_url": "https://github.com/akamud/vscode-theme-onelight/blob/master/LICENSE"
+    },
+    {
+      "name": "GitHub themes",
+      "website": "",
+      "license": "MIT",
+      "repository": "https://github.com/primer/github-vscode-theme",
+      "license_url": "https://github.com/primer/github-vscode-theme/blob/main/LICENSE"
+    },
+    {
+      "name": "Dracula",
+      "website": "https://draculatheme.com/",
+      "license": "MIT",
+      "repository": "https://github.com/dracula/visual-studio-code",
+      "license_url": "https://github.com/dracula/visual-studio-code/blob/main/LICENSE"
+    },
+    {
+      "name": "Dracula Highlighting",
+      "website": "",
+      "license": "MIT",
+      "repository": "https://github.com/Mopsgamer/dracula-highlighting",
+      "license_url": "https://github.com/Mopsgamer/dracula-highlighting/blob/main/LICENSE.txt"
+    }
+  ],
   "icons": [
     {
       "name": "JetBrains Icons",

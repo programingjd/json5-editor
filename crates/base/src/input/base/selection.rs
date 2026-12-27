@@ -40,16 +40,9 @@ impl<M: InputModeKind> InputBaseState<M> {
         let range = if self.masked {
             0..self.text.len()
         } else {
-            let Some(mut range) = TextSelector::word_range(&self.text, offset) else {
+            let Some(range) = self.word_unit_at(offset) else {
                 return;
             };
-            let row = self.text.offset_to_point(range.start).row;
-            if let Some(fold) = self.display_map.fold_covering_line(row) {
-                let boundaries = self.fold_source_boundaries(fold);
-                if range.start == boundaries.before_open && range.end == boundaries.after_open {
-                    range.end = boundaries.after_close;
-                }
-            }
             range
         };
 
@@ -64,27 +57,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify()
     }
 
-    pub(super) fn select_word_to(&mut self, offset: usize, anchor: CursorSelection) {
-        let (range, reversed) =
-            TextSelector::word_drag_range(&self.text, anchor.start..anchor.end, offset);
-        let selection = self.active_selection_mut();
-        selection.start = range.start;
-        selection.end = range.end;
-        selection.reversed = reversed;
-        selection.column_anchor = None;
-    }
-
     pub(super) fn select_line(&mut self, offset: usize, _: &mut Window, cx: &mut Context<Self>) {
-        let range = {
-            let clipped = self.text.clip_offset(offset, Bias::Left);
-            let row = self.text.offset_to_point(clipped).row;
-            if let Some(fold) = self.display_map.fold_covering_line(row) {
-                self.text.line_start_offset(fold.start_line)
-                    ..self.text.line_end_offset(fold.end_line)
-            } else {
-                TextSelector::line_range(&self.text, clipped)
-            }
-        };
+        let range = self.line_unit_at(offset);
         self.undo_manager.break_transaction_coalescing();
         self.selections.remove_all_but_active();
         self.set_selection(range.start, range.end);
@@ -93,6 +67,32 @@ impl<M: InputModeKind> InputBaseState<M> {
             kind: SelectionUnitKind::Line,
         });
         cx.notify()
+    }
+
+    /// The word at `offset`, taking a collapsed range as a word of its own.
+    fn word_unit_at(&self, offset: usize) -> Option<Range<usize>> {
+        let mut word = TextSelector::word_range(&self.text, offset)?;
+        for end in [word.start, word.end] {
+            let row = self.text.offset_to_point(end).row;
+            if let Some(fold) = self.display_map.fold_covering_line(row) {
+                let fold = self.fold_source_boundaries(fold);
+                word = split_word_at_fold(word, fold.before_open..fold.after_close, offset);
+            }
+        }
+        Some(word)
+    }
+
+    /// The line at `offset`, or every line the fold drawn there collapses.
+    fn line_unit_at(&self, offset: usize) -> Range<usize> {
+        let row = self
+            .text
+            .offset_to_point(self.text.clip_offset(offset, Bias::Left))
+            .row;
+        let (first, last) = self
+            .display_map
+            .fold_covering_line(row)
+            .map_or((row, row), |fold| (fold.start_line, fold.end_line));
+        self.text.line_start_offset(first)..self.text.line_end_offset(last)
     }
 
     /// Moves `offset` past the unit a double or triple click selected out to
@@ -113,43 +113,36 @@ impl<M: InputModeKind> InputBaseState<M> {
                 } else {
                     offset
                 };
-                TextSelector::word_range(&self.text, at)
+                self.word_unit_at(at)
                     .map_or(offset, |word| if forward { word.end } else { word.start })
             }
             SelectionUnitKind::Line => {
-                let line = TextSelector::line_range(&self.text, offset);
+                let line = self.line_unit_at(offset);
                 if forward { line.end } else { line.start }
             }
         }
     }
 }
 
+/// Punctuation is one word with the delimiters beside it, so the word at `offset` can reach into
+/// a collapsed range. Returns the side of it that holds `offset`, or the whole collapsed range.
+fn split_word_at_fold(word: Range<usize>, fold: Range<usize>, offset: usize) -> Range<usize> {
+    if word.end <= fold.start || word.start >= fold.end {
+        return word;
+    }
+    // Past the end of the text, the word is the one before `offset`.
+    let at = offset.min(word.end - 1);
+    if at < fold.start {
+        word.start..fold.start
+    } else if at >= fold.end {
+        fold.end..word.end
+    } else {
+        fold
+    }
+}
+
 struct TextSelector;
 impl TextSelector {
-    fn word_drag_range(text: &Rope, anchor: Range<usize>, offset: usize) -> (Range<usize>, bool) {
-        let offset = text.clip_offset(offset, Bias::Left);
-        // Always rebuild from the originally clicked word. Extending the
-        // previous selection loses its anchor when the drag changes sides.
-        if offset < anchor.start {
-            let start = Self::word_range(text, offset).map_or(offset, |range| range.start);
-            (start..anchor.end, true)
-        } else if offset > anchor.end {
-            let end = Self::word_range(text, offset).map_or(offset, |range| range.end);
-            (anchor.start..end, false)
-        } else {
-            (anchor, false)
-        }
-    }
-
-    pub(crate) fn line_range(text: &Rope, offset: usize) -> Range<usize> {
-        let offset = text.clip_offset(offset, Bias::Left);
-        let row = text.offset_to_point(offset).row;
-        let start = text.line_start_offset(row);
-        let end = text.line_end_offset(row);
-
-        start..end
-    }
-
     pub(crate) fn word_range(text: &Rope, offset: usize) -> Option<Range<usize>> {
         let mut offset = text.clip_offset(offset, Bias::Left);
         if offset == text.len() {
@@ -176,52 +169,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn word_drag_keeps_original_word_when_reversing_and_shrinking() {
-        let text = Rope::from("aaaa-bbb-ccc-dddd");
-        let anchor = 5..8;
-        // One gesture can cross the anchor repeatedly and return to it.
-        for (offset, expected, reversed) in [
-            (10, 5..12, false),
-            (14, 5..17, false),
-            (10, 5..12, false),
-            (1, 0..8, true),
-            (7, 5..8, false),
-            (14, 5..17, false),
-            (5, 5..8, false),
-            (8, 5..8, false),
-        ] {
-            assert_eq!(
-                TextSelector::word_drag_range(&text, anchor.clone(), offset),
-                (expected, reversed)
-            );
-        }
-    }
-
-    #[test]
-    fn word_drag_handles_document_edges_and_empty_text() {
-        let text = Rope::from("aaaa-bbb-ccc-dddd");
-        assert_eq!(TextSelector::word_drag_range(&text, 5..8, 0), (0..8, true));
-        assert_eq!(
-            TextSelector::word_drag_range(&text, 5..8, 100),
-            (5..17, false)
-        );
-        assert_eq!(
-            TextSelector::word_drag_range(&Rope::new(), 0..0, 0),
-            (0..0, false)
-        );
-    }
-
-    #[test]
-    fn word_drag_uses_utf8_boundaries_and_crosses_lines() {
+    fn words_use_utf8_boundaries_and_the_last_word_reaches_the_end() {
         let text = Rope::from("été bbb\r\n  café");
-        assert_eq!(TextSelector::word_drag_range(&text, 6..9, 3), (0..9, true));
-        assert_eq!(
-            TextSelector::word_drag_range(&text, 6..9, 16),
-            (6..18, false)
-        );
-        assert_eq!(
-            TextSelector::word_drag_range(&text, 6..9, 11),
-            (6..13, false)
-        );
+        assert_eq!(TextSelector::word_range(&text, 3), Some(0..5));
+        assert_eq!(TextSelector::word_range(&text, 6), Some(6..9));
+        assert_eq!(TextSelector::word_range(&text, 16), Some(13..18));
+        assert_eq!(TextSelector::word_range(&text, 18), Some(13..18));
+        assert_eq!(TextSelector::word_range(&Rope::new(), 0), None);
+    }
+
+    #[test]
+    fn a_collapsed_range_is_a_word_of_its_own() {
+        // `"a":{ 1 item },` with the braces at 4 and 20.
+        let fold = 4..21;
+        // The colon and the opening brace, then the closing brace and the comma.
+        assert_eq!(split_word_at_fold(3..5, fold.clone(), 3), 3..4);
+        assert_eq!(split_word_at_fold(3..5, fold.clone(), 4), fold);
+        assert_eq!(split_word_at_fold(20..22, fold.clone(), 20), fold);
+        assert_eq!(split_word_at_fold(20..22, fold.clone(), 21), 21..22);
+        // Below a collapsed last line, the caret is past the closing brace.
+        assert_eq!(split_word_at_fold(20..21, fold.clone(), 21), fold);
+        // Words beside it are left alone.
+        assert_eq!(split_word_at_fold(1..2, fold.clone(), 1), 1..2);
+        assert_eq!(split_word_at_fold(21..22, fold.clone(), 21), 21..22);
     }
 }

@@ -16,7 +16,11 @@ use gpui_kit::{
     WeakEntity, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 
-use crate::{body_toolbar::toolbar_button_style, client::Workspace};
+use crate::{
+    body_toolbar::toolbar_button_style,
+    client::Workspace,
+    theme_picker::{self, ThemePicker},
+};
 
 const REPOSITORY: &str = "https://github.com/programingjd/json5-editor";
 
@@ -91,6 +95,17 @@ pub(super) fn shortcut_tooltip(
 pub(super) enum InfoDialogPage {
     About,
     Shortcuts,
+    Theme,
+}
+
+impl InfoDialogPage {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::About => "About",
+            Self::Shortcuts => "Keyboard Shortcuts",
+            Self::Theme => "Theme",
+        }
+    }
 }
 
 struct DependencyNotice {
@@ -119,6 +134,7 @@ struct RawNotice {
 #[derive(serde::Deserialize)]
 struct NoticeSections {
     color_schemes: Vec<RawNotice>,
+    editor_themes: Vec<RawNotice>,
     icons: Vec<RawNotice>,
     fonts: Vec<RawNotice>,
     libraries: Vec<RawNotice>,
@@ -214,6 +230,7 @@ const SHORTCUT_SECTIONS: &[(&str, &[u8], &[Shortcut])] = &[
 
 pub(super) struct InfoDialog {
     page: InfoDialogPage,
+    theme_picker: Option<Entity<ThemePicker>>,
     workspace: WeakEntity<Workspace>,
     focus: FocusHandle,
     repository_focus: FocusHandle,
@@ -243,6 +260,7 @@ impl InfoDialog {
         workspace: WeakEntity<Workspace>,
         sbom_url: SharedString,
         notice_url: SharedString,
+        window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
         let notices: NoticeSections =
@@ -267,13 +285,15 @@ impl InfoDialog {
             let color_schemes = notices
                 .color_schemes
                 .into_iter()
+                .chain(notices.editor_themes)
                 .map(&mut convert)
                 .collect();
             let icons = notices.icons.into_iter().map(&mut convert).collect();
             let fonts = notices.fonts.into_iter().map(&mut convert).collect();
             let libraries = notices.libraries.into_iter().map(&mut convert).collect();
-            Self {
+            let mut this = Self {
                 page,
+                theme_picker: None,
                 workspace,
                 focus: cx.focus_handle(),
                 repository_focus: cx.focus_handle().tab_stop(true),
@@ -292,13 +312,29 @@ impl InfoDialog {
                 icons,
                 fonts,
                 libraries,
-            }
+            };
+            this.set_page(page, window, cx);
+            this
         })
     }
 
-    pub(super) fn set_page(&mut self, page: InfoDialogPage, cx: &mut Context<Self>) {
+    pub(super) fn set_page(
+        &mut self,
+        page: InfoDialogPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.page = page;
+        self.theme_picker =
+            (page == InfoDialogPage::Theme).then(|| cx.new(|cx| ThemePicker::new(window, cx)));
         cx.notify();
+    }
+
+    pub(super) fn focus(this: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        match this.read(cx).theme_picker.clone() {
+            Some(picker) => picker.update(cx, |picker, cx| picker.focus(window, cx)),
+            None => this.read(cx).focus.clone().focus(window, cx),
+        }
     }
 
     fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -672,7 +708,7 @@ fn credits_separator(cx: &App) -> Div {
     div().w_full().h(px(1.)).flex_shrink_0().bg(color)
 }
 
-fn about_link(
+pub(super) fn about_link(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     url: impl Into<SharedString>,
@@ -704,25 +740,28 @@ fn about_link(
 
 impl Render for InfoDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_shortcuts = matches!(self.page, InfoDialogPage::Shortcuts);
+        let is_about = self.page == InfoDialogPage::About;
+        let title = self.page.title();
+        let (width, padding) = match self.page {
+            InfoDialogPage::Theme => theme_picker::panel_size(window),
+            InfoDialogPage::About | InfoDialogPage::Shortcuts => (36., 3.),
+        };
         let content: AnyElement = match self.page {
             InfoDialogPage::About => self.about(window, cx).into_any_element(),
             InfoDialogPage::Shortcuts => self.shortcuts(cx).into_any_element(),
+            InfoDialogPage::Theme => div().children(self.theme_picker.clone()).into_any_element(),
         };
         let panel = div()
             .id("http-client-info-panel")
             .role(Role::Dialog)
-            .aria_label(if is_shortcuts {
-                "Keyboard Shortcuts"
-            } else {
-                "About HTTP Client"
-            })
+            .aria_label(if is_about { "About HTTP Client" } else { title })
             .relative()
             .my_auto()
-            .w(rems(36.))
+            .w(rems(width))
             .max_w_full()
             .flex_shrink_0()
-            .p_12()
+            .py_12()
+            .px(rems(padding))
             .bg(overlay_background(cx))
             .border_1()
             .border_color(cx.theme().border.opacity(0.5))
@@ -740,7 +779,7 @@ impl Render for InfoDialog {
                     this.close(window, cx);
                 }
             }))
-            .when(is_shortcuts, |panel| {
+            .when(!is_about, |panel| {
                 panel.child(
                     div()
                         .w_full()
@@ -748,7 +787,7 @@ impl Render for InfoDialog {
                         .text_center()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(heading_color(cx))
-                        .child("Keyboard Shortcuts"),
+                        .child(title),
                 )
             })
             .child(content)

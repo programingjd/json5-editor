@@ -2,7 +2,7 @@ use std::{rc::Rc, time::Duration};
 
 use crate::{
     ActiveTheme, Disableable, RoleOverride, Selectable, Sizable, Size, Theme,
-    styled::is_focus_visible, text::Text, tooltip::ComponentTooltip, v_flex,
+    styled::is_focus_visible, tooltip::ComponentTooltip, v_flex,
 };
 use crate::{StyleSized as _, StyledExt as _, ThemeStyled as _};
 use gpui::{
@@ -17,9 +17,9 @@ pub struct Checkbox {
     id: ElementId,
     base: gpui_base::Checkbox,
     style: StyleRefinement,
-    // `Text` is legacy presentation state. During render it is composed into
+    // Legacy presentation state. During render it is composed into
     // the Base Checkbox child seam together with application children.
-    label: Option<Text>,
+    label: Option<SharedString>,
     accessibility_label: Option<SharedString>,
     children: Vec<AnyElement>,
     checked: bool,
@@ -79,7 +79,7 @@ impl Checkbox {
         self
     }
 
-    pub fn label(mut self, label: impl Into<Text>) -> Self {
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
         self
     }
@@ -269,7 +269,7 @@ impl RenderOnce for Checkbox {
         let children = self.children;
         let accessibility_label = self
             .accessibility_label
-            .or_else(|| self.label.as_ref().map(|label| label.get_text(cx)));
+            .or_else(|| self.label.as_ref().map(|label| label.clone()));
         let on_click = self.on_click.clone();
         let focus_handle = window
             .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())

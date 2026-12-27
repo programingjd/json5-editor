@@ -8,10 +8,10 @@ use gpui::{AppContext as _, ClipboardItem, Context, Pixels, Window, px};
 use ropey::Rope;
 
 use super::cursor::CursorSelection;
-use super::display_map::RewrapJob;
+use super::display_map::WrapJob;
 use super::element::{line_number_digits_width, line_number_len};
 use super::kind::InputModeKind;
-use super::rewrap::yield_layout;
+use super::yielding::yield_layout;
 use super::state::InputBaseState;
 use super::undo_manager::EditIntent;
 use crate::input::RopeExt as _;
@@ -47,7 +47,7 @@ pub trait PasteTransformer {
 
 enum AsyncPastePhase {
     Transform(Box<dyn PasteTransformer>),
-    PrepareLayout { text: String, job: RewrapJob },
+    PrepareLayout { text: String, job: WrapJob },
 }
 
 impl<M: InputModeKind> InputBaseState<M> {
@@ -114,7 +114,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         Some((wrap_width - (new_width - old_width)).max(px(1.)))
     }
 
-    pub(super) fn preparation_matches_state(&self, job: &RewrapJob, window: &mut Window) -> bool {
+    pub(super) fn preparation_matches_state(&self, job: &WrapJob, window: &mut Window) -> bool {
         let width = self.expected_wrap_width_for_text(job.text(), window);
         self.display_map
             .preparation_matches(job, width, self.wrapping_indent)
@@ -135,7 +135,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         &self,
         text: String,
         window: &mut Window,
-    ) -> Result<(String, RewrapJob), String> {
+    ) -> Result<(String, WrapJob), String> {
         if !self.is_multi_line()
             || !self.selections.is_single()
             || self.inline_tokens.is_some()
@@ -363,7 +363,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         &mut self,
         epoch: u64,
         text: String,
-        prepared_wrap: Option<RewrapJob>,
+        prepared_wrap: Option<WrapJob>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -385,7 +385,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     fn commit_clipboard_text(
         &mut self,
         mut new_text: String,
-        prepared_wrap: Option<RewrapJob>,
+        prepared_wrap: Option<WrapJob>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -439,9 +439,6 @@ impl<M: InputModeKind> InputBaseState<M> {
             && self.inline_tokens.is_none()
             && self.ime_marked_range.is_none()
         {
-            self.rewrap_epoch = self.rewrap_epoch.wrapping_add(1);
-            self.rewrap_task = None;
-            self.pending_rewrap = None;
             let range = self.selected_range();
             let reset_folds = range == (0..self.text.len());
             let next_rope = job.text().clone();

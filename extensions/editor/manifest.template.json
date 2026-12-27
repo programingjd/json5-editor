@@ -1,6 +1,7 @@
 {
   "manifest_version": 3,
   "name": "JSON5 Editor",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnPa8/MplzRYStLIdxizCelw3bXJwF3/x9GtkU3X8b5Htd2BW5aFkT7RnmXIDiwRm9fCE5nbDUqkqTL6x9O4JJszpsK5tXhhSSnlIJ58Wz3tr5VrtxwIhchaPapHtuSgxGI4kQLqg4mfvhGjXGs6u2nIF2ltcyH17G3F2YaXgjp6LPinh4O1T8YTgcmHWR1XtL04SS0jtqAQFHTBjNxt/FBKS9b5FK+y1V9D/73MAcR/tGD4KNlvIJNtzy+awgXx9+K/91ElItx3JJpuIorMiCdASlqbvpayTEUuTEMuhFOSU145IrFiOutX1AW9aV45eEVmItTKn2/AcKAQNXQFVqwIDAQAB",
   "description": "Open JSON and JSON5 responses in the GPUI JSON5 editor.",
   "minimum_chrome_version": "128",
   "icons": {
@@ -35,7 +36,7 @@
     "matches": ["http://*/*", "https://*/*"]
   }],
   "content_security_policy": {
-    "extension_pages": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; object-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' blob:; connect-src 'self' blob:"
+    "extension_pages": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; object-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' blob:; connect-src 'self' blob: https://open-vsx.org https://openvsx.eclipsecontent.org"
   },
   "cross_origin_embedder_policy": { "value": "require-corp" },
   "cross_origin_opener_policy": { "value": "same-origin" }

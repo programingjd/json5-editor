@@ -1,6 +1,7 @@
 export function buildTargets(chromium) {
   const firefox = structuredClone(chromium);
   delete firefox.minimum_chrome_version;
+  delete firefox.key;
   delete firefox.declarative_net_request;
   delete firefox.cross_origin_embedder_policy;
   delete firefox.cross_origin_opener_policy;

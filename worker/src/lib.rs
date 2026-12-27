@@ -11,6 +11,15 @@ mod parser;
 mod stream_preview;
 #[path = "../../apps/editor/src/syntax_data.rs"]
 mod syntax_data;
+// Tested here because the editor crate only builds for WASM.
+#[cfg(test)]
+#[path = "../../apps/editor/src/theme_import.rs"]
+#[allow(dead_code)]
+mod theme_import;
+#[cfg(test)]
+#[path = "../../apps/editor/src/themes.rs"]
+#[allow(dead_code)]
+mod themes;
 
 #[derive(Deserialize)]
 struct Edit {

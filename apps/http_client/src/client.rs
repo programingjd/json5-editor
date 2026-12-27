@@ -3405,7 +3405,11 @@ impl HttpClient {
                     .with_size(Size::XSmall)
                     .px_3()
                     .cursor_pointer()
-                    .child(field_button_label(self.method.label(), cx.theme().green))
+                    .child(field_button_label(
+                        self.method.label(),
+                        cx.theme().green,
+                        cx,
+                    ))
                     .accessibility_label(format!("HTTP method, {}", self.method.label()))
                     .font_family(cx.theme().mono_font_family.clone())
                     .dropdown_menu(move |menu, _, _| {
@@ -3444,6 +3448,7 @@ impl HttpClient {
                         rems(0.875),
                         send_color,
                         !send_disabled,
+                        cx,
                     ))
                     .tooltip_with_action("Send request", &SendRequest, Some(REQUEST_PANE_CONTEXT))
                     .accessibility_label("Send request")
@@ -3966,28 +3971,13 @@ impl HttpClient {
                             .tooltip("More actions")
                             .accessibility_label("More actions")
                             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
-                                let workspace = workspace.clone();
                                 menu.with_size(Size::Small)
                                     .min_w(window.rem_size() * 9.)
                                     .item_colors(cx.theme().popover_foreground, cx.theme().selection)
-                                    .item(
-                                        info_menu_item(
-                                            include_bytes!("../../../assets/icons/keyboard.svg"),
-                                            "Keyboard Shortcuts",
-                                        )
-                                        .on_click(move |_, window, cx| {
-                                            let _ = workspace.update(cx, |_, cx| {
-                                                // Open after menu dismissal restores focus to its trigger.
-                                                cx.on_next_frame(window, move |workspace, window, cx| {
-                                                    workspace.open_info_dialog(
-                                                        InfoDialogPage::Shortcuts,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                            });
-                                        }),
-                                    )
+                                    .item(info_page_menu_item(
+                                        InfoDialogPage::Shortcuts,
+                                        workspace.clone(),
+                                    ))
                             }),
                     )
                 }),
@@ -4989,6 +4979,18 @@ impl Workspace {
         }
     }
 
+    pub(super) fn update_search_colors(&self, cx: &mut Context<Self>) {
+        let color = palette::get(cx).search;
+        for tab in &self.tabs {
+            let client = tab.client.read(cx);
+            for editor in [&client.request.editor, &client.response_body.editor].map(Entity::clone) {
+                editor.update(cx, |editor, cx| {
+                    editor.set_search_match_background(Some(color), cx);
+                });
+            }
+        }
+    }
+
     fn has_modal(&self) -> bool {
         self.settings_dialog.is_some()
             || self.saved_requests.is_some()
@@ -5473,10 +5475,9 @@ impl Workspace {
         {
             return;
         }
-        if let Some(dialog) = &self.info_dialog {
-            dialog.update(cx, |dialog, cx| dialog.set_page(page, cx));
-            let focus = dialog.read(cx).focus_handle(cx);
-            window.on_next_frame(move |window, cx| focus.focus(window, cx));
+        if let Some(dialog) = self.info_dialog.clone() {
+            dialog.update(cx, |dialog, cx| dialog.set_page(page, window, cx));
+            window.on_next_frame(move |window, cx| InfoDialog::focus(&dialog, window, cx));
             return;
         }
         let owner = cx.weak_entity();
@@ -5485,12 +5486,12 @@ impl Workspace {
             owner,
             self.sbom_url.clone(),
             self.notice_url.clone(),
+            window,
             cx,
         );
         self.info_previous_focus = window.focused(cx);
-        let focus = dialog.read(cx).focus_handle(cx);
-        self.info_dialog = Some(dialog);
-        window.on_next_frame(move |window, cx| focus.focus(window, cx));
+        self.info_dialog = Some(dialog.clone());
+        window.on_next_frame(move |window, cx| InfoDialog::focus(&dialog, window, cx));
         cx.notify();
     }
 
@@ -7000,7 +7001,6 @@ impl Render for Workspace {
                             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                                 let export_workspace = workspace.clone();
                                 let import_workspace = workspace.clone();
-                                let about_workspace = workspace.clone();
                                 menu.with_size(Size::Small)
                                     .min_w(window.rem_size() * 9.)
                                     .item_colors(
@@ -7037,27 +7037,14 @@ impl Render for Workspace {
                                         }),
                                     )
                                     .separator()
-                                    .item(
-                                        info_menu_item(
-                                            include_bytes!("../../../assets/icons/help.svg"),
-                                            "About",
-                                        )
-                                        .on_click(move |_, window, cx| {
-                                            let _ = about_workspace.update(cx, |_, cx| {
-                                                // Open after menu dismissal restores focus to its trigger.
-                                                cx.on_next_frame(
-                                                    window,
-                                                    move |workspace, window, cx| {
-                                                        workspace.open_info_dialog(
-                                                            InfoDialogPage::About,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                );
-                                            });
-                                        }),
-                                    )
+                                    .item(info_page_menu_item(
+                                        InfoDialogPage::Theme,
+                                        workspace.clone(),
+                                    ))
+                                    .item(info_page_menu_item(
+                                        InfoDialogPage::About,
+                                        workspace.clone(),
+                                    ))
                             })
                     }),
             )
@@ -7247,6 +7234,24 @@ fn info_menu_item(icon: &'static [u8], label: &'static str) -> PopupMenuItem {
             .text_xs()
             .child(Icon::default().data(icon).size_4())
             .child(label)
+    })
+}
+
+fn info_page_menu_item(page: InfoDialogPage, workspace: WeakEntity<Workspace>) -> PopupMenuItem {
+    let icon = match page {
+        InfoDialogPage::Shortcuts => {
+            include_bytes!("../../../assets/icons/keyboard.svg").as_slice()
+        }
+        InfoDialogPage::Theme => PALETTE_ICON,
+        InfoDialogPage::About => include_bytes!("../../../assets/icons/help.svg"),
+    };
+    info_menu_item(icon, page.title()).on_click(move |_, window, cx| {
+        let _ = workspace.update(cx, |_, cx| {
+            // Open after menu dismissal restores focus to its trigger.
+            cx.on_next_frame(window, move |workspace, window, cx| {
+                workspace.open_info_dialog(page, window, cx);
+            });
+        });
     })
 }
 

@@ -54,6 +54,8 @@ pub(super) struct SaveOverlay {
     formatting: Formatting,
     convert_to_json: bool,
     saving: bool,
+    /// Whether `saving` goes to the clipboard instead of a file.
+    copying: bool,
     error: Option<SharedString>,
     _name_subscription: Subscription,
 }
@@ -77,6 +79,7 @@ impl SaveOverlay {
             formatting: Formatting::load(),
             convert_to_json: super::load_save_option(CONVERT_TO_JSON),
             saving: false,
+            copying: false,
             error: None,
             _name_subscription: cx.subscribe(&name, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) && this.error.take().is_some() {
@@ -176,8 +179,20 @@ impl SaveOverlay {
             filename.truncate(filename.len() - 1);
         }
         self.saving = true;
+        self.copying = false;
         self.error = None;
         super::request_save_file(&filename, self.formatting.value(), self.convert_to_json);
+        cx.notify();
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        self.saving = true;
+        self.copying = true;
+        self.error = None;
+        super::request_copy_file(self.formatting.value(), self.convert_to_json);
         cx.notify();
     }
 
@@ -190,10 +205,12 @@ impl SaveOverlay {
     ) {
         self.saving = false;
         if error.is_empty() {
-            self.filename.update(cx, |filename, cx| {
-                *filename = name.into();
-                cx.notify();
-            });
+            if !self.copying {
+                self.filename.update(cx, |filename, cx| {
+                    *filename = name.into();
+                    cx.notify();
+                });
+            }
             self.dismiss(window, cx);
         } else {
             self.error = Some(error.into());
@@ -361,7 +378,22 @@ impl Render for SaveOverlay {
                                 .flex()
                                 .items_center()
                                 .justify_end()
+                                .flex_wrap()
                                 .gap_2()
+                                .child(
+                                    super::bordered_action_button(
+                                        "copy-save-json5",
+                                        if self.saving && self.copying {
+                                            "Copying…"
+                                        } else {
+                                            "Copy to clipboard"
+                                        },
+                                        cx,
+                                    )
+                                    .mr_auto()
+                                    .disabled(self.saving)
+                                    .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
+                                )
                                 .child(
                                     super::bordered_action_button(
                                         "cancel-save-json5",
@@ -378,7 +410,7 @@ impl Render for SaveOverlay {
                                 .child(
                                     super::bordered_action_button(
                                         "confirm-save-json5",
-                                        if self.saving {
+                                        if self.saving && !self.copying {
                                             "Downloading…"
                                         } else {
                                             "Download"

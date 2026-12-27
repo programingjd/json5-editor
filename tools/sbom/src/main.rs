@@ -205,6 +205,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     }));
     dependencies.push(json!({ "ref": "assets:jetbrains-icons", "dependsOn": [] }));
     asset_refs.push("assets:jetbrains-icons".to_owned());
+    let themes = read_json(root.join("assets/themes/sources.json"))?;
+    for theme in themes.as_array().into_iter().flatten() {
+        let reference = format!("theme:{}", text(theme, "extension"));
+        components.push(json!({
+            "type": "library", "bom-ref": reference, "name": theme["extension"],
+            "version": theme["version"],
+            "licenses": [{ "expression": theme["license"] }],
+            "externalReferences": [{ "type": "vcs", "url": theme["repository"] }]
+        }));
+        dependencies.push(json!({ "ref": reference, "dependsOn": [] }));
+        asset_refs.push(reference);
+    }
     if let Some(icons) = icon_manifest["icons"].as_array() {
         for icon in icons.iter().filter(|icon| icon["provider"] == "zed") {
             let name = text(icon, "file");

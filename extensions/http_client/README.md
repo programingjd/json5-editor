@@ -42,10 +42,23 @@ For Chromium, open `chrome://extensions` or `edge://extensions`, enable
 **Developer mode**, choose **Load unpacked**, and select
 `extensions/http_client/dist/` from the repository root.
 
+You can also drop `chrome-extension-unpacked.zip` on that page. The `key` in
+`manifest.template.json` gives the Chromium extension a fixed ID, so loading a
+newer build from any folder or ZIP updates the installed one instead of adding a
+second copy. Do not change it: a different key is a different extension with its
+own empty storage.
+
 For Firefox, open `about:debugging#/runtime/this-firefox`, choose
 **Load Temporary Add-on**, and select
 `extensions/http_client/dist-firefox/manifest.json` from the repository root.
 Allow access to target hosts when Firefox prompts on send.
+
+## Themes
+
+**Theme** in the overflow menu opens the same dialog as in the JSON5 editor: a light and
+a dark theme, a search in the Open VSX Registry (<https://open-vsx.org>), and an
+import of theme files. Only the search sends requests, and they contain nothing but the
+search text and theme names.
 
 ## Requests, headers, and CORS
 

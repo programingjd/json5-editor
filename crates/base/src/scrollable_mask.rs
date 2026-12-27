@@ -4,15 +4,12 @@ use std::rc::Rc;
 use web_time::Instant;
 
 use gpui::{
-    App, Axis, BorderStyle, Bounds, ContentMask, Edges, Element, ElementId, GlobalElementId,
-    Hitbox, Hsla, InteractiveElement as _, IntoElement, IsZero as _, LayoutId, OngoingScroll,
-    PaintQuad, ParentElement as _, Point, Position, ScrollDelta, ScrollHandle, ScrollEvent,
-    StatefulInteractiveElement as _, Style, StyleRefinement, Styled as _, Window, div, px,
-    relative,
+    App, Axis, BorderStyle, Bounds, ContentMask, Corners, Edges, Element, ElementId,
+    GlobalElementId, Hitbox, Hsla, IsZero as _, LayoutId, OngoingScroll, PaintQuad, Pixels, Point,
+    Position, ScrollDelta, ScrollEvent, ScrollHandle, Style, Window, px, relative,
 };
-use gpui::{Corners, Pixels};
 
-use crate::{AxisExt, OngoingScrollExt as _, ScrollbarHandle, StyledExt as _};
+use crate::{AxisExt, OngoingScrollExt as _, ScrollbarHandle};
 
 thread_local! {
     static LAST_HORIZONTAL_SCROLL_CLAIM: Cell<Option<HorizontalScrollClaim>> =
@@ -64,54 +61,6 @@ pub fn last_horizontal_scroll_claim() -> Option<HorizontalScrollClaim> {
 #[track_caller]
 fn caller_id() -> ElementId {
     ElementId::CodeLocation(*std::panic::Location::caller())
-}
-
-/// A horizontal scroll viewport that only consumes horizontal wheel deltas.
-///
-/// GPUI's native `overflow_x_scroll` maps vertical wheel input onto horizontal
-/// scrolling when there is no vertical overflow. This wrapper keeps the visual
-/// clipping and scroll offset, while delegating wheel input to [`ScrollableMask`]
-/// so vertical wheel events can continue bubbling to the parent scroller.
-pub(crate) fn horizontal_scroll_area(
-    id: impl Into<ElementId>,
-    scroll_handle: &ScrollHandle,
-    style: &StyleRefinement,
-    child: impl IntoElement,
-) -> impl IntoElement {
-    let id = id.into();
-
-    // The mask must be a sibling of the scrolled element (like in Table), not
-    // a child of it: children are prepainted with the scroll offset applied,
-    // which would slide the mask away from the viewport as the content
-    // scrolls, leaving the uncovered part to the parent scroller.
-    //
-    // The frame cover is a sibling for the same reason: it keeps the rounded
-    // corners clean at every scroll offset (see [`RoundedFrameCover`]).
-    let frame = RoundedFrameCover {
-        corner_radii: Corners {
-            top_left: style.corner_radii.top_left,
-            top_right: style.corner_radii.top_right,
-            bottom_left: style.corner_radii.bottom_left,
-            bottom_right: style.corner_radii.bottom_right,
-        },
-        backdrop: None,
-        frame_border: px(0.),
-    };
-
-    div()
-        .w_full()
-        .relative()
-        .child(
-            div()
-                .id(id.clone())
-                .w_full()
-                .refine_style(style)
-                .overflow_hidden()
-                .track_scroll(scroll_handle)
-                .child(child),
-        )
-        .child(ScrollableMask::new(Axis::Horizontal, scroll_handle).id(id))
-        .child(frame)
 }
 
 /// Keeps a rounded scroll viewport's corners clean at every scroll offset.

@@ -1,12 +1,7 @@
-use std::{
-    cell::RefCell,
-    rc::{Rc, Weak},
-};
+use std::rc::{Rc, Weak};
 use web_time::Instant;
 
-use gpui::{App, Bounds, Entity, Global, Pixels, Point};
-
-use crate::text::TextViewState;
+use gpui::{App, Global};
 
 /// Holds the deferred interaction context open for as long as it is alive.
 ///
@@ -19,12 +14,6 @@ pub struct DeferredPopover(Rc<()>);
 pub struct GlobalState {
     deferred_popovers: Vec<Weak<()>>,
     suppress_text_selection: bool,
-    /// The text views being prepainted or painted, innermost last. Kept
-    /// apart from what views read of this global: pushing and popping as
-    /// they draw is not a change of it.
-    text_view_state_stack: RefCell<Vec<Entity<TextViewState>>>,
-    /// The table cells being prepainted or painted, innermost last.
-    table_cell_stack: RefCell<Vec<Bounds<Pixels>>>,
     /// When a finger last went down. A tap reaches controls as a mouse press;
     /// this is how they tell it from one.
     last_touch: Option<Instant>,
@@ -37,8 +26,6 @@ impl GlobalState {
         Self {
             deferred_popovers: Vec::new(),
             suppress_text_selection: false,
-            text_view_state_stack: RefCell::new(Vec::new()),
-            table_cell_stack: RefCell::new(Vec::new()),
             last_touch: None,
         }
     }
@@ -95,32 +82,6 @@ impl GlobalState {
         cx.global_mut::<Self>()
     }
 
-    pub(crate) fn text_view_state(&self) -> Option<Entity<TextViewState>> {
-        self.text_view_state_stack.borrow().last().cloned()
-    }
-
-    pub(crate) fn push_text_view_state(&self, state: Entity<TextViewState>) {
-        self.text_view_state_stack.borrow_mut().push(state);
-    }
-
-    pub(crate) fn pop_text_view_state(&self) {
-        self.text_view_state_stack.borrow_mut().pop();
-    }
-
-    /// Enters the table cell being prepainted or painted.
-    pub(crate) fn push_table_cell(&self, bounds: Bounds<Pixels>) {
-        self.table_cell_stack.borrow_mut().push(bounds);
-    }
-
-    pub(crate) fn pop_table_cell(&self) {
-        self.table_cell_stack.borrow_mut().pop();
-    }
-
-    /// The table cell being prepainted or painted, if any.
-    pub(crate) fn table_cell(&self) -> Option<Bounds<Pixels>> {
-        self.table_cell_stack.borrow().last().copied()
-    }
-
     #[doc(hidden)]
     // Kept for compatibility; automatic order now belongs to the window's selection state.
     pub fn begin_selection_frame(&self) {}
@@ -157,24 +118,4 @@ impl GlobalState {
         state.deferred_popovers.push(Rc::downgrade(&token));
         DeferredPopover(token)
     }
-}
-
-/// Confines a selection to its anchor cell and excludes text in other cells.
-pub(crate) fn confine_to_cell(
-    anchor_cell: Option<(Point<Pixels>, Bounds<Pixels>)>,
-    painting: Option<Bounds<Pixels>>,
-    anchor: Point<Pixels>,
-    cursor: Point<Pixels>,
-) -> Option<(Point<Pixels>, Point<Pixels>)> {
-    let Some((_, cell)) = anchor_cell.filter(|(cell_anchor, _)| *cell_anchor == anchor) else {
-        return Some((anchor, cursor));
-    };
-    if painting != Some(cell) {
-        return None;
-    }
-    let cursor = gpui::point(
-        cursor.x.clamp(cell.left(), cell.right()),
-        cursor.y.clamp(cell.top(), cell.bottom()),
-    );
-    Some((anchor, cursor))
 }

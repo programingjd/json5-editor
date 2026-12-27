@@ -7,14 +7,14 @@ use sum_tree::Bias;
 use crate::input::RopeExt as _;
 
 use super::{
-    EditorMode, InputBaseState, cursor::CursorSelection, display_map::RewrapJob,
+    EditorMode, InputBaseState, cursor::CursorSelection, display_map::WrapJob,
     kind::InputModeKind as _, undo_manager::EditIntent,
 };
 
 /// An unpublished document and its incrementally prepared wrapping layout.
 /// Dropping this value cancels preparation without changing the editor.
 pub struct InputPreparation {
-    job: RewrapJob,
+    job: WrapJob,
 }
 
 impl InputPreparation {
@@ -88,10 +88,6 @@ impl InputBaseState<EditorMode> {
         {
             return false;
         }
-        self.rewrap_epoch = self.rewrap_epoch.wrapping_add(1);
-        self.rewrap_task = None;
-        self.pending_rewrap = None;
-
         self.cancel_pending_paste(cx);
         self.cancel_pending_history(cx);
         self.inline_tokens = None;
@@ -150,10 +146,6 @@ impl InputBaseState<EditorMode> {
         {
             return false;
         }
-        self.rewrap_epoch = self.rewrap_epoch.wrapping_add(1);
-        self.rewrap_task = None;
-        self.pending_rewrap = None;
-
         self.cancel_pending_paste(cx);
         self.cancel_pending_history(cx);
         self.inline_tokens = None;

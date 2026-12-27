@@ -32,6 +32,11 @@ use shortcuts::tooltip as search_tooltip;
 mod status_bar;
 mod streaming;
 mod syntax_data;
+mod theme_host;
+use theme_host::{ColorScheme, request_toggle_color_scheme};
+mod theme_import;
+mod theme_picker;
+mod themes;
 mod tree_sitter_highlighter;
 mod web_support;
 use web_support::{decode_font, web_application};
@@ -80,12 +85,6 @@ struct Json5EditorGlobal {
 }
 impl Global for Json5EditorGlobal {}
 
-struct ColorScheme {
-    dark: bool,
-    overridden: bool,
-}
-impl Global for ColorScheme {}
-
 struct Json5EditorApp {
     filename: Entity<filename::Filename>,
     editor: Entity<EditorState>,
@@ -96,7 +95,7 @@ struct Json5EditorApp {
     info_dialogs: Entity<info_dialogs::InfoDialogs>,
     _syntax_observer: gpui_kit::Subscription,
     _filename_observer: gpui_kit::Subscription,
-    _layout_observer: gpui_kit::Subscription,
+    _busy_observer: gpui_kit::Subscription,
     _conversion_observer: gpui_kit::Subscription,
 }
 
@@ -179,7 +178,9 @@ impl Json5EditorApp {
         let syntax_observer = cx.observe(&editor, move |editor, cx| {
             let cursor = editor.read(cx).cursor();
             let snapshot = syntax_for_observer.borrow();
-            let key = (cursor, snapshot.version, cx.theme().is_dark());
+            let palette = palette::get(cx);
+            let colors = (palette.bracket_foreground, palette.bracket_background);
+            let key = (cursor, snapshot.version, colors);
             let mut previous_cursor = previous_cursor.borrow_mut();
             // Collections track edits independently of this observer. A whole
             // document replacement can expand an old one-byte bracket range,
@@ -204,8 +205,8 @@ impl Json5EditorApp {
                             TextDecoration::new(
                                 range,
                                 HighlightStyle {
-                                    color: Some(palette::get(cx).bracket_foreground),
-                                    background_color: Some(palette::get(cx).bracket_background),
+                                    color: Some(colors.0),
+                                    background_color: Some(colors.1),
                                     ..Default::default()
                                 },
                             )
@@ -245,16 +246,10 @@ impl Json5EditorApp {
                 update_document_name(filename.read(cx).as_ref());
             });
             let conversion_observer = cx.observe(&convert_action, |_, _, cx| cx.notify());
-            let mut was_rewrapping = false;
             let mut was_pasting = false;
             let mut was_history_busy = None;
-            let layout_observer = cx.observe(&editor, move |_, editor, cx| {
+            let busy_observer = cx.observe(&editor, move |_, editor, cx| {
                 let state = editor.read(cx);
-                let busy = state.is_rewrapping();
-                if busy != was_rewrapping {
-                    was_rewrapping = busy;
-                    set_layout_busy(busy);
-                }
                 let paste_busy = state.is_paste_busy();
                 if paste_busy != was_pasting {
                     was_pasting = paste_busy;
@@ -280,7 +275,7 @@ impl Json5EditorApp {
                 info_dialogs,
                 _syntax_observer: syntax_observer,
                 _filename_observer: filename_observer,
-                _layout_observer: layout_observer,
+                _busy_observer: busy_observer,
                 _conversion_observer: conversion_observer,
             }
         });
@@ -848,12 +843,19 @@ impl Render for Json5EditorApp {
                                     .with_size(Size::Small)
                                     .custom(button_style.clone())
                                     .rounded(ButtonRounded::Size(px(4.)))
-                                    .icon(Icon::default().data(include_bytes!(
-                                        "../../../assets/icons/build.svg"
-                                    )))
+                                    .icon(
+                                        Icon::default().data(include_bytes!(
+                                            "../../../assets/icons/build.svg"
+                                        )),
+                                    )
                                     .accessibility_label("Repair JSON")
                                     .tooltip_with(|window, cx| {
-                                        shortcuts::tooltip("Repair JSON", shortcuts::REPAIR, window, cx)
+                                        shortcuts::tooltip(
+                                            "Repair JSON",
+                                            shortcuts::REPAIR,
+                                            window,
+                                            cx,
+                                        )
                                     })
                                     .disabled(self.convert_action.read(cx).is_busy())
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -987,7 +989,10 @@ impl Render for Json5EditorApp {
                                     .rounded_none(),
                             ),
                     )
-                    .children(convert_action::ConvertAction::toast(&self.convert_action, cx))
+                    .children(convert_action::ConvertAction::toast(
+                        &self.convert_action,
+                        cx,
+                    ))
                     .child(self.save_overlay.clone())
                     .child(self.info_dialogs.clone()),
             )
@@ -1062,8 +1067,11 @@ fn bordered_action_button(id: &'static str, label: &'static str, cx: &App) -> Bu
         )
 }
 
-fn set_theme(dark: bool, cx: &mut App) {
-    let palette = palette::apply_theme(dark, cx);
+fn set_theme(cx: &mut App) {
+    let scheme = cx.global::<ColorScheme>();
+    let dark = scheme.dark;
+    let palette = theme_picker::palette(scheme.theme(dark), dark, cx);
+    let palette = palette::apply(palette, cx);
     if let Some(editor) = cx
         .try_global::<Json5EditorGlobal>()
         .map(|global| global.editor.clone())
@@ -1084,10 +1092,21 @@ fn set_theme(dark: bool, cx: &mut App) {
     );
 }
 
+fn update_app(update: impl FnOnce(&mut App)) {
+    APPLICATION.with(|application| {
+        if let Some(handle) = application.borrow().as_ref() {
+            handle.update(update);
+        }
+    });
+}
+
 #[wasm_bindgen]
 pub fn run(
     dark: bool,
     overridden: bool,
+    dark_theme: String,
+    light_theme: String,
+    custom_themes: String,
     inter_woff2: Vec<u8>,
     mono_woff2: Vec<u8>,
     inter_italic_woff2: Vec<u8>,
@@ -1111,8 +1130,13 @@ pub fn run(
         cx.text_system()
             .add_fonts(fonts)
             .expect("Failed to register downloaded fonts");
-        cx.set_global(ColorScheme { dark, overridden });
-        set_theme(dark, cx);
+        let scheme = ColorScheme {
+            dark,
+            overridden,
+            dark_theme,
+            light_theme,
+        };
+        theme_host::init(scheme, &custom_themes, cx);
         let window = gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
             Json5EditorApp::new(window, sbom_url.into(), notice_url.into(), cx)
         });
@@ -1195,29 +1219,6 @@ pub fn consume_custom_context_menu() -> bool {
             .as_ref()
             .is_some_and(web_support::consume_custom_context_menu)
     })
-}
-
-// CSS is the source of truth; this only updates GPUI's render snapshot.
-#[wasm_bindgen]
-pub fn set_color_scheme(dark: bool, overridden: bool) {
-    APPLICATION.with(|application| {
-        if let Some(handle) = application.borrow().as_ref() {
-            handle.update(|cx| {
-                let Some(current) = cx.try_global::<ColorScheme>() else {
-                    return;
-                };
-                if current.dark == dark && current.overridden == overridden {
-                    return;
-                }
-                let palette_changed = current.dark != dark;
-                cx.set_global(ColorScheme { dark, overridden });
-                if palette_changed {
-                    set_theme(dark, cx);
-                }
-                cx.refresh_windows();
-            });
-        }
-    });
 }
 
 #[wasm_bindgen]
@@ -1555,13 +1556,12 @@ fn queue_editor_syntax_edit(
 extern "C" {
     fn is_mac_platform() -> bool;
     fn update_document_name(name: &str);
-    fn set_layout_busy(busy: bool);
     fn set_paste_busy(busy: bool);
     fn set_history_busy(activity: &str);
-    fn request_toggle_color_scheme();
     fn open_file_picker();
     fn request_open_document(name: &str, contents: &str);
     fn request_save_file(name: &str, formatting: &str, convert_to_json: bool);
+    fn request_copy_file(formatting: &str, convert_to_json: bool);
     #[allow(dead_code)]
     fn request_convert_to_json();
     #[allow(clippy::too_many_arguments)]

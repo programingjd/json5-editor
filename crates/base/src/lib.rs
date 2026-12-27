@@ -4,7 +4,7 @@
 //! colors, sizing, and motion belong to applications or the
 //! `gpui-component` façade.
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))))]
 compile_error!("The JSON5 editor crates require wasm32-unknown-unknown");
 
 mod a11y_disabled;
@@ -46,7 +46,6 @@ mod scrollbar;
 mod selectable_text;
 mod state_style;
 mod styled;
-pub mod text;
 mod text_boundary;
 mod text_selection;
 mod theme;
@@ -119,12 +118,6 @@ pub use state_style::StateStyle;
 #[cfg(any(feature = "inspector", debug_assertions))]
 pub use styled::styled_ext_reflection_methods;
 pub use styled::{RoleOverride, StyledExt, box_shadow, h_flex, v_flex};
-pub use text::{
-    InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext,
-    MarkdownPlugin, RangeHighlight, RangeHighlightError, RenderedText, SelectionFormat, TableData,
-    TaskToggleEvent, Text, TextView, TextViewDefaults, TextViewMotion, TextViewPlugin,
-    TextViewSelection, TextViewState, TextViewStyle, html, markdown, markdown_ast,
-};
 pub use text_selection::{
     TextSelection, TextSelectionContentKey, TextSelectionCoverage, TextSelectionEndpoint,
     TextSelectionEvent, TextSelectionHandle, TextSelectionLayer, TextSelectionProjection,
@@ -158,7 +151,6 @@ pub fn init(cx: &mut App) {
     popover::init(cx);
     number_input::init(cx);
     input::init(cx);
-    text::init(cx);
     unfocused_cursor::init(cx);
     root::init(cx);
 }

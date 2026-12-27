@@ -7,10 +7,7 @@ use gpui::{
 use crate::{
     ActiveTheme as _,
     highlighter::DiagnosticEntry,
-    input::{
-        EditorState,
-        popovers::Popover,
-    },
+    input::{EditorState, popovers::Popover},
 };
 
 pub struct DiagnosticPopover {

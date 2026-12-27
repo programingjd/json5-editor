@@ -295,7 +295,6 @@ impl Theme {
         let theme = Theme::global(cx).clone();
         let base_theme = theme.base_theme();
         cx.set_global(base_theme);
-        crate::text::install_text_view_defaults(&theme, cx);
     }
 
     #[inline]

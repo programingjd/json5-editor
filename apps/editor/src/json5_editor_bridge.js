@@ -35,6 +35,13 @@ export function request_save_file(name, formatting, convert_to_json) {
   );
 }
 
+export function request_copy_file(formatting, convert_to_json) {
+  // Stay inside the click: browsers only allow a copy right after one.
+  window.dispatchEvent(
+    new CustomEvent('gpui-json5-copy', { detail: { formatting, convert_to_json } }),
+  );
+}
+
 const SAVE_OPTION_PREFIX = 'gpui-json5-editor.save.';
 
 export function load_save_formatting() {
@@ -140,15 +147,6 @@ export function queue_syntax_edit_bytes(revision, start, old_end, replacement_by
     revision, edit: { start, old_end, replacementBytes: ownedBytes, start_row, start_column,
       old_end_row, old_end_column, new_end_row, new_end_column },
   } }));
-}
-
-export function request_toggle_color_scheme() {
-  // Let the Rust click handler unwind before CSS changes are reported to GPUI.
-  queueMicrotask(() => window.dispatchEvent(new Event('gpui-json5-toggle-color-scheme')));
-}
-
-export function set_layout_busy(busy) {
-  window.dispatchEvent(new CustomEvent('gpui-json5-layout-busy', { detail: busy }));
 }
 
 export function set_paste_busy(busy) {

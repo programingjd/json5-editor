@@ -29,9 +29,18 @@ impl WindowStateHost {
         cx.default_global::<WindowStates>()
             .0
             .insert(window_id, state.downgrade());
-        let _release = cx.on_release(move |_, cx| {
+        // A window whose root is replaced builds the new host before the old
+        // one is released: remove the entry only while it is still this
+        // host's own, or the new root is left without its window state.
+        let _release = cx.on_release(move |this, cx| {
             if cx.has_global::<WindowStates>() {
-                cx.global_mut::<WindowStates>().0.remove(&window_id);
+                let states = &mut cx.global_mut::<WindowStates>().0;
+                if states
+                    .get(&window_id)
+                    .is_some_and(|state| state.entity_id() == this.state.entity_id())
+                {
+                    states.remove(&window_id);
+                }
             }
         });
         Self {

@@ -1159,6 +1159,7 @@ impl Render for ResponseCookies {
                                                 rems(0.875),
                                                 cx.theme().foreground,
                                                 !query_empty,
+                                                cx,
                                             ))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.query_input.update(cx, |input, cx| {

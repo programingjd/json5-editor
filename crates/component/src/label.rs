@@ -254,22 +254,6 @@ impl RenderOnce for Label {
     }
 }
 
-/// `text` with every occurrence of the search `query` drawn in the theme's
-/// `list_highlight_foreground` color, matched the way searchable lists filter:
-/// by case-insensitive substring.
-pub(crate) fn highlight_matches(text: SharedString, query: &str, cx: &App) -> StyledText {
-    let style = HighlightStyle {
-        color: Some(cx.theme().list_highlight_foreground),
-        ..Default::default()
-    };
-    let highlights = match_ranges(&text, query)
-        .into_iter()
-        .map(|range| (range, style))
-        .collect::<Vec<_>>();
-
-    StyledText::new(text).with_highlights(highlights)
-}
-
 /// `text` lowercased, with the byte range in `text` of the character behind
 /// every byte of the lowercase form.
 ///
@@ -289,31 +273,4 @@ fn lowercase_with_offsets(text: &str) -> (String, Vec<Range<usize>>) {
     }
     debug_assert_eq!(offsets.len(), lower.len());
     (lower, offsets)
-}
-
-/// The byte ranges of `text` covering each case-insensitive occurrence of
-/// `query`, at whole characters and without overlaps.
-fn match_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
-    let query = query.to_lowercase();
-    let mut ranges = Vec::new();
-    if query.is_empty() {
-        return ranges;
-    }
-
-    let (lower, offsets) = lowercase_with_offsets(text);
-    let mut search_start = 0;
-    while let Some(pos) = lower[search_start..].find(&query) {
-        let start = search_start + pos;
-        let end = start + query.len();
-        ranges.push(offsets[start].start..offsets[end - 1].end);
-
-        // A match can end inside a character whose lowercase expands, so skip
-        // the rest of that character and keep the ranges apart.
-        search_start = end.max(start + 1);
-        while search_start < lower.len() && offsets[search_start] == offsets[search_start - 1] {
-            search_start += 1;
-        }
-    }
-
-    ranges
 }
