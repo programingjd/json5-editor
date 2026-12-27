@@ -28,11 +28,9 @@ Merged upstream GPUI Kit fixes and improvements from 1.0.0 to 1.1.0
 
 ### Features
 
-Theme dialog in the overflow menu, to choose a light and a dark theme. It has Nord, One, GitHub and Dracula themes for each mode, and its search finds VS Code themes in the Open VSX Registry. Darcula and JetBrains Light remain the defaults
+Theme picker in the overflow menu, to choose a light and a dark theme
 
-Import of custom themes made for VS Code (.json, .vsix), JetBrains IDEs (.icls, .xml, .jar, .zip), Zed (.json), TextMate (.tmTheme) and Base16 (.yaml)
-
-Copy to clipboard button in the download dialog, with the same formatting and JSON conversion options
+Copy to clipboard button in the download dialog
 
 Shift+Delete, Ctrl+Insert and Shift+Insert cut, copy and paste
 
